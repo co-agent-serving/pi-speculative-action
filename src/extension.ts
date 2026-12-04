@@ -147,6 +147,7 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 export type SpeculativeActionMetrics = SpeculativeTraceSummary & {
 	/** Reuse on the authoritative Actor path, excluding reuse internal to speculative branches. */
 	readonly actorProcessReuse: WorldReuseMetrics;
+	readonly selfSpeculation?: SelfSpeculationCoordinatorSnapshot;
 };
 type ToolCapabilityRow = Readonly<Record<"replay" | "observe" | "fork", ExecutionWorldHealthState>>;
 export type ExecutionRoutesSnapshot = {
@@ -592,6 +593,7 @@ async function installController(
 	const visibleMetrics = (): SpeculativeActionMetrics => ({
 		...currentMetrics,
 		actorProcessReuse: processWorld.actorMetrics(),
+		selfSpeculation: selfSpeculation.snapshot(),
 	});
 	function renderFooter(): void {
 		if (!ui) return;

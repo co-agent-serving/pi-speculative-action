@@ -98,6 +98,15 @@ const { values } = parseArgs({
 		"speculation-disabled": { type: "boolean", default: false },
 		"pattern-aware": { type: "boolean", default: false },
 		"self-speculation": { type: "boolean", default: false },
+		"self-speculation-endpoint": { type: "string" },
+		"self-speculation-transport": { type: "string" },
+		"self-speculation-profile": { type: "string" },
+		"self-speculation-timeout-ms": { type: "string" },
+		"self-speculation-min-confidence": { type: "string" },
+		"self-speculation-max-draft-tokens": { type: "string" },
+		"self-speculation-max-attempts": { type: "string" },
+		"self-speculation-retry-updates": { type: "string" },
+		"self-speculation-boundary-updates": { type: "string" },
 		"drafter-pattern-hints": { type: "boolean", default: false },
 		"prepare-only": { type: "boolean", default: false },
 		"prepared-run": { type: "string" },
@@ -145,6 +154,28 @@ const options = {
 	patternAware: values["pattern-aware"] ?? false,
 	patternPresets: parsePatternPresets(values["pattern-presets"]),
 	selfSpeculation: values["self-speculation"] ?? false,
+	selfSpeculationTransport:
+		values["self-speculation-transport"] ?? (values["self-speculation-endpoint"] ? "sidecar" : "drafter"),
+	...(values["self-speculation-endpoint"] ? { selfSpeculationEndpoint: values["self-speculation-endpoint"] } : {}),
+	...(values["self-speculation-profile"] ? { selfSpeculationProfile: values["self-speculation-profile"] } : {}),
+	...(values["self-speculation-timeout-ms"]
+		? { selfSpeculationTimeoutMs: numberOption("self-speculation-timeout-ms") }
+		: {}),
+	...(values["self-speculation-min-confidence"]
+		? { selfSpeculationMinConfidence: numberOption("self-speculation-min-confidence", "non-negative number") }
+		: {}),
+	...(values["self-speculation-max-draft-tokens"]
+		? { selfSpeculationMaxDraftTokens: numberOption("self-speculation-max-draft-tokens") }
+		: {}),
+	...(values["self-speculation-max-attempts"]
+		? { selfSpeculationMaxAttempts: numberOption("self-speculation-max-attempts") }
+		: {}),
+	...(values["self-speculation-retry-updates"]
+		? { selfSpeculationRetryUpdates: numberOption("self-speculation-retry-updates") }
+		: {}),
+	...(values["self-speculation-boundary-updates"]
+		? { selfSpeculationBoundaryUpdates: numberOption("self-speculation-boundary-updates") }
+		: {}),
 	drafterPatternHints: values["drafter-pattern-hints"] ?? false,
 	prepareOnly: values["prepare-only"] ?? false,
 	keepSession: values["keep-session"] ?? false,
@@ -257,7 +288,32 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 				enabled: input.patternAware,
 				...(input.patternPresets !== undefined ? { presets: input.patternPresets } : {}),
 			},
-			...(input.selfSpeculation ? { selfSpeculation: { enabled: true, forkTransport: "drafter" } } : {}),
+			...(input.selfSpeculation
+				? {
+						selfSpeculation: {
+							enabled: true,
+							forkTransport: input.selfSpeculationTransport,
+							...(input.selfSpeculationEndpoint ? { endpoint: input.selfSpeculationEndpoint } : {}),
+							...(input.selfSpeculationProfile ? { actorProfile: input.selfSpeculationProfile } : {}),
+							...(input.selfSpeculationTimeoutMs !== undefined ? { timeoutMs: input.selfSpeculationTimeoutMs } : {}),
+							...(input.selfSpeculationMinConfidence !== undefined
+								? { forkActionMinConfidence: input.selfSpeculationMinConfidence }
+								: {}),
+							...(input.selfSpeculationMaxDraftTokens !== undefined
+								? { maxDraftTokens: input.selfSpeculationMaxDraftTokens }
+								: {}),
+							...(input.selfSpeculationMaxAttempts !== undefined
+								? { forkMaxAttempts: input.selfSpeculationMaxAttempts }
+								: {}),
+							...(input.selfSpeculationRetryUpdates !== undefined
+								? { forkRetryStreamUpdates: input.selfSpeculationRetryUpdates }
+								: {}),
+							...(input.selfSpeculationBoundaryUpdates !== undefined
+								? { forkBoundaryStreamUpdates: input.selfSpeculationBoundaryUpdates }
+								: {}),
+						},
+					}
+				: {}),
 			draftModel: `${input.drafter.provider}/${input.drafter.id}`,
 		}),
 	);
@@ -313,7 +369,7 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 	await resourceLoader.reload();
 	if (
 		input.speculationEnabled &&
-		(input.drafterEnabled || input.selfSpeculation) &&
+		(input.drafterEnabled || (input.selfSpeculation && input.selfSpeculationTransport === "drafter")) &&
 		!modelRuntime
 			.getAvailableSnapshot()
 			.some((model) => model.provider === input.drafter.provider && model.id === input.drafter.id)
@@ -452,6 +508,7 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 			...summary,
 			...dimensions,
 			actorProcessReuse: finalMetrics?.[0].actorProcessReuse ?? null,
+			selfSpeculation: finalMetrics?.[0].selfSpeculation ?? null,
 			actualEndToEndMs: taskCompletedAt - taskStartedAt,
 			setupMs: agentStartedAt - taskStartedAt,
 			agentPromptMs: agentCompletedAt - agentStartedAt,
