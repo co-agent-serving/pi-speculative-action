@@ -21,6 +21,27 @@ import { nativeProcessLibrary } from "../src/process-startup.mjs";
 import { ResourceVersionManager, type ResourceVersionToken } from "../src/resource-version.ts";
 
 const linux = test.skipIf(process.platform !== "linux" || !process.env.PI_SPEC_HELD_EXEC);
+test.skipIf(process.platform !== "win32")("a Windows short-name workspace reports edits in the caller's namespace", async () => {
+	const directory = await mkdtemp(path.join(os.tmpdir(), "pi-watched-workspace-"));
+	try {
+		const { stdout } = await promisify(execFile)("cmd.exe", ["/d", "/c", "for %I in (.) do @echo %~fsI"], { cwd: directory });
+		const root = stdout.trim();
+		const manager = new ResourceVersionManager(root);
+		try {
+			const token = await manager.observeChanges();
+			try {
+				await writeFile(path.join(directory, "new.txt"), "new");
+				await expect.poll(() => manager.changesSince(token).paths).toContain(path.join(root, "new.txt"));
+			} finally {
+				await token.release();
+			}
+		} finally {
+			manager.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
 const metadata = async (paths: readonly string[]) =>
 	Promise.all(
 		paths.map(async (target) => {

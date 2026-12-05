@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as evidence from "../src/filesystem-evidence.ts";
-import { copyFile, lstat, mkdir, readFile, readlink, symlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readFile, readlink, realpath, symlink, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -228,12 +228,17 @@ test("publish validates trailing, repeated and out-of-workspace observations and
 	}
 });
 
-test("different step keys borrow the same signed file token until a write or explicit invalidation", async () => {
-	const cwd = await directories.create();
+test("step keys in an aliased workspace share a signed file token until a write or explicit invalidation", async () => {
+	const root = await directories.create();
+	const cwd = path.join(await directories.create(), "workspace");
+	await symlink(root, cwd, process.platform === "win32" ? "junction" : "dir");
 	const store = new ProvenanceCertificateStore(await directories.create());
 	const service = new SubcomputeService(cwd, store, () => 1024 * 1024);
 	const target = path.join(cwd, "source");
 	await writeFile(target, "initial");
+	const outside = await directories.create();
+	await writeFile(path.join(outside, "source"), "private");
+	await symlink(outside, path.join(cwd, "outside"), process.platform === "win32" ? "junction" : "dir");
 	const realNow = Date.now;
 	const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 10_000);
 	const pools = vi.spyOn(ContentChunkPool.prototype, "capture");
@@ -243,9 +248,10 @@ test("different step keys borrow the same signed file token until a write or exp
 		const env = await service.environment();
 		const peer = client(env);
 		try {
-			for (let key = 0; key < 5; key++) {
+			for (let key = 0; key < 6; key++) {
 				if (key === 3) await writeFile(target, "updated");
 				if (key === 4) service.invalidate([target]);
+				if (key === 5) service.invalidate([await realpath(target)]);
 				peer.send({
 					op: "compute", context: env.PI_SUBCOMPUTE_CONTEXT, namespace: "cache", key,
 					inputResources: [{ path: "source", scope: "content" }],
@@ -258,6 +264,11 @@ test("different step keys borrow the same signed file token until a write or exp
 			}
 			expect(new Set(pools.mock.contexts).size).toBe(1);
 			expect(pools.mock.contexts[0]).toMatchObject({ openChunks: 2 });
+			peer.send({
+				op: "compute", context: env.PI_SUBCOMPUTE_CONTEXT, namespace: "cache", key: "escape",
+				inputResources: [{ path: "outside/source", scope: "content" }], includeInputContent: true,
+			});
+			expect(await peer.read()).toMatchObject({ state: "error", error: expect.stringContaining("escapes_workspace") });
 		} finally {
 			peer.close();
 		}

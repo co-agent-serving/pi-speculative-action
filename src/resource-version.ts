@@ -9,6 +9,7 @@ import {
 	readlinkSync,
 	watch,
 } from "node:fs";
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { setImmediate as watcherTurn } from "node:timers/promises";
 import { types } from "node:util";
@@ -228,10 +229,11 @@ export type ResourceChangeSet = {
 	readonly paths: ReadonlyArray<string>;
 };
 export interface ResourceInputPersistence {
-	/** Resolve a local file token using the lstat already taken in the current filesystem view. */
+	/** Capture under the requested name, with the stat and resolved path verified in the current view. */
 	readonly inputs?: (
 		dependency: ResourceDependency,
 		stat: BigIntStats,
+		realPath: string,
 	) => Promise<ResourceVersionToken | undefined>;
 	readonly store: ProvenanceCertificateStore;
 	readonly limits?: Partial<ContentChunkLimits>;
@@ -2158,7 +2160,9 @@ export class ResourceVersionManager {
 					failed,
 				);
 			else {
-				const watcher = watch(this.root, { recursive: true }, (event, filename) =>
+				// Windows reports long names even for an 8.3 watch root.
+				const root = process.platform === "win32" ? await realpath(this.root) : this.root;
+				const watcher = watch(root, { recursive: true }, (event, filename) =>
 					this.changed(filename ? path.resolve(this.root, filename) : this.root, event),
 				);
 				watcher.on("error", failed);
@@ -3483,8 +3487,8 @@ async function fingerprintDependencies(
 		if (parentReal === undefined) assertInside(realRoot, realTarget);
 		const identity = filesystemPathKey(realTarget);
 		const cacheable = (scope === "content" && info.isFile()) || (scope === "names" && info.isDirectory());
-		const token = !providedInputs && cacheable ? await inputs?.({ path: realTarget, scope }, info) : undefined;
-		const hot = token?.view?.snapshotInput(realTarget, view);
+		const token = !providedInputs && cacheable ? await inputs?.({ path: target, scope }, info, realTarget) : undefined;
+		const hot = token?.view?.snapshotInput(target, view);
 		const supplied = providedInputs?.get(filesystemPathKey(target)) ?? hot;
 		const suppliedContent = inputContent(supplied);
 		if (

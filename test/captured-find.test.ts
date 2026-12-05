@@ -1,4 +1,4 @@
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
@@ -13,7 +13,11 @@ const directories = temporaryDirectories("pi-captured-find-");
 afterEach(directories.dispose);
 
 test("different grep expressions consume the same proven selection and recheck names and ignore files", async () => {
-	const cwd = await directories.create();
+	const root = await directories.create();
+	const physical = path.join(root, "workspace");
+	const cwd = path.join(root, "alias");
+	await mkdir(physical);
+	await symlink(physical, cwd, process.platform === "win32" ? "junction" : "dir");
 	await mkdir(path.join(cwd, ".git"));
 	await writeFile(path.join(cwd, ".gitignore"), "hidden.txt\n");
 	await writeFile(path.join(cwd, "a.txt"), "first\nsecond\n");

@@ -184,7 +184,7 @@ export class SubcomputeService {
 	private releaseChunks: () => Promise<void>;
 	private readonly files = new Map<
 		string,
-		{ statSig: string; takenAtMs: number; token: Promise<ResourceVersionToken>; bytes: number }
+		{ realPath: string; statSig: string; takenAtMs: number; token: Promise<ResourceVersionToken>; bytes: number }
 	>();
 	private cacheBytes = 0;
 	private readonly counts = new Map<string, SubcomputeCounts>();
@@ -265,17 +265,19 @@ export class SubcomputeService {
 		this.releaseChunks = this.inputStorage.contents.retain();
 	}
 	invalidate(paths: readonly string[]): void {
-		for (const key of this.files.keys())
-			if (paths.some((target) => containsFilesystemPath(target, key) || containsFilesystemPath(key, target)))
-				this.evict(key);
+		const overlaps = (name: string) =>
+			paths.some((target) => containsFilesystemPath(target, name) || containsFilesystemPath(name, target));
+		for (const [key, entry] of this.files)
+			if (overlaps(key) || (entry.realPath !== key && overlaps(entry.realPath))) this.evict(key);
 	}
-	private readonly inputs: NonNullable<ResourceInputPersistence["inputs"]> = async (dependency, stat) => {
+	private readonly inputs: NonNullable<ResourceInputPersistence["inputs"]> = async (dependency, stat, realPath) => {
+		if (!containsFilesystemPath(this.cwd, dependency.path)) return;
 		const key = filesystemPathKey(dependency.path);
 		const budget = this.maxBytes();
 		if (stat.isFile() && stat.size > budget) return;
-		const statSig = resourceStatSignature(stat, key);
+		const statSig = resourceStatSignature(stat, realPath);
 		let entry = this.files.get(key);
-		if (entry && (entry.statSig !== statSig || !settledFilesystemStat(stat, entry.takenAtMs, dependency.path))) {
+		if (entry && (entry.statSig !== statSig || !settledFilesystemStat(stat, entry.takenAtMs, realPath))) {
 			this.evict(key);
 			entry = undefined;
 		}
@@ -294,7 +296,7 @@ export class SubcomputeService {
 					throw error;
 				}
 			};
-			entry = { statSig, takenAtMs, token: capture(), bytes: 0 };
+			entry = { realPath: filesystemPathKey(realPath), statSig, takenAtMs, token: capture(), bytes: 0 };
 		}
 		this.files.delete(key);
 		this.files.set(key, entry);

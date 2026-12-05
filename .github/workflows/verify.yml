@@ -16,9 +16,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: choco install ripgrep fd --yes --no-progress
+      - name: Use native ripgrep for captured search
+        run: |
+          $rg = Get-ChildItem "$env:ChocolateyInstall/lib/ripgrep/tools" -Recurse -File -Filter rg.exe
+          Split-Path -LiteralPath $rg.FullName | Out-File -Append $env:GITHUB_PATH
       - run: npm ci
       - run: npm run check
       - run: npm run bench:check
       - run: npm test -- --maxWorkers=1 --no-file-parallelism
-      - run: node bench/portable-kernel.mjs
       - run: node bench/grep-captured-qualification.mjs

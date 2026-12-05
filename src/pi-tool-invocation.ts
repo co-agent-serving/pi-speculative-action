@@ -344,7 +344,10 @@ async function walkSearchInputs(
 		if (!(await view.exists!(file))) return undefined;
 		const content = await readSearchInput(view, file, (name, size) => {
 			if ((bytes += size) > limits.maxInputBytes) throw resourceBudgetError("search input byte budget");
-			ruleInputs?.push([name, size]);
+			if (ruleInputs) {
+				const relative = relativeFilesystemPath(target, name);
+				ruleInputs.push([relative === undefined ? name : path.join(original, relative), size]);
+			}
 		});
 		return content.toString("utf8");
 	};
