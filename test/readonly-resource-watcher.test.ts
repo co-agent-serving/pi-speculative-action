@@ -24,7 +24,9 @@ const linux = test.skipIf(process.platform !== "linux" || !process.env.PI_SPEC_H
 test.skipIf(process.platform !== "win32")("a Windows short-name workspace reports edits in the caller's namespace", async () => {
 	const directory = await mkdtemp(path.join(os.tmpdir(), "pi-watched-workspace-"));
 	try {
-		const { stdout } = await promisify(execFile)("cmd.exe", ["/d", "/c", "for %I in (.) do @echo %~fsI"], { cwd: directory });
+		const { stdout } = await promisify(execFile)("cmd.exe", ["/d", "/u", "/c", "for %I in (.) do @echo %~fsI"], {
+			cwd: directory, encoding: "utf16le",
+		});
 		const root = stdout.trim();
 		const manager = new ResourceVersionManager(root);
 		try {
