@@ -22,7 +22,7 @@ import {
 	projectPatternAwareObservation,
 } from "../src/pattern-aware.ts";
 import { createSpeculativeActionExtension } from "@earendil-works/pi-speculative-action/extension";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, expect, expectTypeOf, test, vi } from "vitest";
 import type { SpeculativeActionEvent } from "../src/settlement.ts";
 import { definitionSchemaHashes } from "../src/agent-integration.ts";
 import { temporaryDirectories } from "./filesystem.ts";
@@ -438,6 +438,10 @@ test("registered templates share declared asynchronous children across tools", a
 		id: "example.rows",
 		dependencies: {},
 		run: async ({ fs }, input: { path: string }) => {
+			expectTypeOf(fs).not.toHaveProperty("writeFile");
+			expectTypeOf(fs).not.toHaveProperty("mkdir");
+			expect(fs).not.toHaveProperty("writeFile");
+			expect(fs).not.toHaveProperty("mkdir");
 			loads++;
 			return JSON.parse((await fs.readFile(input.path)).toString("utf8")) as number[];
 		},
@@ -446,6 +450,8 @@ test("registered templates share declared asynchronous children across tools", a
 		id: "example.index",
 		dependencies: { rows },
 		run: async ({ step }, input: { path: string; factor: number }) => {
+			// @ts-expect-error An undeclared name can still arrive from a JavaScript caller.
+			await expect(step("toString", { path: input.path })).rejects.toThrow("Undeclared speculative step");
 			indexes++;
 			return (await step("rows", { path: input.path })).reduce((sum, value) => sum + value * input.factor, 0);
 		},

@@ -81,6 +81,9 @@ export function isSafeCount(value: unknown, minimum = 0, maximum = Number.MAX_SA
 export function isFiniteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
+export function isNonNegativeFinite(value: unknown): value is number {
+	return isFiniteNumber(value) && value >= 0;
+}
 /** Clamp measured values; non-finite and missing evidence contributes zero. */
 export function nonNegativeFinite(value: unknown): number {
 	return isFiniteNumber(value) ? Math.max(0, value) : 0;

@@ -1,5 +1,5 @@
 // node --import tsx bench/pattern-trace-replay.mjs /path/to/task-*/record.session.jsonl
-import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
@@ -172,8 +172,12 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
 const tapes = await Promise.all(positionals.map(transcript));
 if (values["seed-for"] || values["state-dir"]) {
 	if (!values["seed-for"] || !values["state-dir"]) throw new Error("Seeding requires --seed-for REPO and --state-dir DIR");
+	const state = path.resolve(values["state-dir"]);
+	await mkdir(state, { recursive: true });
+	if ((await readdir(state)).length) throw new Error("Pattern seed state directory must be empty");
+	await writeFile(path.join(state, ".seed-for"), values["seed-for"] + "\n", { flag: "wx" });
 	const training = tapes.filter((t) => t.repo !== values["seed-for"]);
-	for (const tape of training) await replay(tape, path.resolve(values["state-dir"]));
+	for (const tape of training) await replay(tape, state);
 	console.log(JSON.stringify({ heldOut: values["seed-for"], trainingSessions: training.length }));
 } else {
 	const repositories = [...new Set(tapes.map((tape) => tape.repo))].sort();

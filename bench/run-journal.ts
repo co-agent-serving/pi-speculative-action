@@ -1,5 +1,6 @@
 import { appendFileSync, createReadStream } from "node:fs";
 import { resolve } from "node:path";
+import { isNonNegativeFinite } from "../src/primitives.ts";
 import type { SpeculativeActionEvent } from "../src/settlement.ts";
 
 type Event = SpeculativeActionEvent<string>;
@@ -50,8 +51,10 @@ export async function recoverRun(path: string) {
 		const action = actions.get(id);
 		const timing = action?.computation;
 		return { id, tool: start.tool, args: start.args, completed: start.end !== undefined,
-			waitMs: (start.end ?? lastAt) - start.at, toolComputeMs: timing?.toolComputeMs ?? null,
-			hiddenComputeMs: timing?.hiddenComputeIncomplete ? null : timing?.hiddenComputeMs ?? null,
+			waitMs: (start.end ?? lastAt) - start.at,
+			toolComputeMs: isNonNegativeFinite(timing?.toolComputeMs) ? timing.toolComputeMs : null,
+			hiddenComputeMs: !timing?.hiddenComputeIncomplete && isNonNegativeFinite(timing?.hiddenComputeMs)
+				? timing.hiddenComputeMs : null,
 			provider: action?.settlement.provider, source: action?.candidate?.source };
 	});
 	const measured = calls.filter((c) => c.toolComputeMs !== null && c.hiddenComputeMs !== null);

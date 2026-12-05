@@ -1,4 +1,5 @@
 import { summarizeSubcomputations, toolSpeedup, type SubcomputeMetrics } from "../src/task-timing.ts";
+import { isNonNegativeFinite as measured } from "../src/primitives.ts";
 
 export interface SuiteBenchmarkSummary {
 	readonly actualEndToEndMs: number;
@@ -143,10 +144,6 @@ function hasTiming(run: SuiteBenchmarkRun): run is MeasuredRun {
 
 function hasToolWait(run: SuiteBenchmarkRun): run is ToolWaitRun {
 	return !!run.summary && measured(run.summary.toolWaitMs);
-}
-
-function measured(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function measuredValue(value: unknown): number[] {
