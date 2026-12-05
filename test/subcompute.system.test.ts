@@ -8,7 +8,6 @@ import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { afterEach, expect, test } from "vitest";
 import { defineSpeculativeTool, subcomputeEnvironment } from "../src/index.ts";
-import { speculativeToolInvocation } from "../src/speculative-tool.ts";
 import { summarizeSpeculativeTrace } from "../src/task-timing.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { temporaryDirectories } from "./filesystem.ts";
@@ -19,21 +18,45 @@ const exec = promisify(execFile);
 const javascript = fileURLToPath(new URL("./subcompute-client.mjs", import.meta.url));
 const python = fileURLToPath(new URL("./subcompute-client.py", import.meta.url));
 
-test("tool identity depends on the name, parameter schema and explicit identity", () => {
-	const identity = (name: string, rule?: object, count = false) => {
-		const tool = defineSpeculativeTool({
+test("the Actor reuses equivalent tool registrations and isolates changed tool contracts", async () => {
+	const cwd = await directories.create();
+	await writeFile(path.join(cwd, "input"), "payload");
+	const register = (name: string, rule: object, numeric = false) =>
+		defineSpeculativeTool({
 			name, label: name, description: name, identity: rule,
-			parameters: Type.Object({ value: count ? Type.Number() : Type.String() }),
-			effect: "observation", steps: {}, execute: async () => ({ content: [], details: {} }),
-		});
-		return speculativeToolInvocation(tool.execute, process.cwd())!;
+			parameters: Type.Object({ value: Type.Optional(numeric ? Type.Number() : Type.String()) }),
+			effect: "observation", steps: {},
+			execute: async ({ fs }) => ({ content: [], details: (await fs.readFile("input")).toString() }),
+		}) as unknown as AgentTool;
+	const tools = [register("count", { a: 1, b: 2 })];
+	const host = systemHost(cwd, tools, { resolveInvocation: () => undefined });
+	const keys: { semanticsEpoch: string; executionFingerprint: string }[] = [];
+	host.host.runtime.subscribe({ actor_materialized: ({ action }) => { keys.push(action); } });
+	const execute = async (tool: AgentTool) => {
+		tools[0] = tool;
+		expect((await host.execute(tool.name, {})).details).toBe("payload");
+		const { provider } = host.actors.at(-1)!.settlement;
+		return provider.kind === "actor" ? provider.origin === "preview" : provider.match.kind === "exact";
 	};
-	const first = identity("count", { a: 1, b: 2 });
-	expect(first.semantics?.epoch).toBe("pi.speculative-tool:count");
-	expect(identity("count", { b: 2, a: 1 }).identity).toBe(first.identity);
-	expect(identity("count", { a: 2, b: 2 }).identity).not.toBe(first.identity);
-	expect(identity("count", { a: 1, b: 2 }, true).identity).not.toBe(first.identity);
-	expect(identity("other", { a: 1, b: 2 }).identity).not.toBe(first.identity);
+	try {
+		await host.start();
+		await host.preview("count", {});
+		await host.ready();
+		expect(await execute(tools[0]!)).toBe(true);
+		expect(await execute(register("count", { b: 2, a: 1 }))).toBe(true);
+		for (const tool of [
+			register("count", { a: 2, b: 2 }),
+			register("count", { a: 1, b: 2 }, true),
+			register("other", { a: 1, b: 2 }),
+		]) {
+			expect(await execute(tool)).toBe(false);
+		}
+		expect(keys[0]!.semanticsEpoch).toBe("pi.speculative-tool:count");
+		expect(keys[1]!.executionFingerprint).toBe(keys[0]!.executionFingerprint);
+		expect(new Set(keys.map((key) => key.executionFingerprint)).size).toBe(4);
+	} finally {
+		await host.dispose();
+	}
 });
 
 test("public tool calls share binary steps across processes, languages and host restarts", async () => {
@@ -107,27 +130,14 @@ test("public tool calls share binary steps across processes, languages and host 
 			{ enabled: false },
 		);
 	let host = open();
+	const run = async (language: "python" | "javascript", mode = "reverse") =>
+		(await host.execute(tool.name, { language, mode })).details;
 	try {
 		await host.start();
-		const cold = await host.execute(tool.name, {
-			language: "javascript",
-			mode: "reverse",
-		});
-		expect(cold.details).toEqual({
-			hit: false,
-			value: {
-				encoding: "base64",
-				value: Buffer.from([72, 12, 255, 0]).toString("base64"),
-			},
-		});
-		const warm = await host.execute(tool.name, {
-			language: "python",
-			mode: "reverse",
-		});
-		expect(warm.details).toEqual({ ...(cold.details as object), hit: true });
-		expect((await host.execute(toolName, { mode: "reverse" })).details).toEqual(
-			(cold.details as { value: unknown }).value,
-		);
+		const value = { encoding: "base64", value: Buffer.from([72, 12, 255, 0]).toString("base64") };
+		expect(await run("javascript")).toEqual({ hit: false, value });
+		expect(await run("python")).toEqual({ hit: true, value });
+		expect((await host.execute(toolName, { mode: "reverse" })).details).toEqual(value);
 		expect(tsBuilds).toBe(0);
 		expect(host.actors.at(-1)?.computation?.subcomputationHits).toBeGreaterThan(0);
 		expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
@@ -138,43 +148,17 @@ test("public tool calls share binary steps across processes, languages and host 
 		await host.dispose();
 		host = open();
 		await host.start();
-		const restored = await host.execute(tool.name, {
-			language: "javascript",
-			mode: "reverse",
-		});
-		expect(restored.details).toEqual(warm.details);
+		expect(await run("javascript")).toEqual({ hit: true, value });
 		await host.execute(toolName, { mode: "reverse" });
 		expect(tsBuilds).toBe(0);
 		expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
 		await writeFile(path.join(cwd, "input.bin"), Buffer.from([1, 2, 3]));
-		const changed = await host.execute(tool.name, {
-			language: "python",
-			mode: "reverse",
-		});
-		expect(changed.details).toEqual({
-			hit: false,
-			value: { encoding: "base64", value: "AwIB" },
-		});
-		const environment = await host.execute(tool.name, {
-			language: "javascript",
-			mode: "other",
-		});
-		expect(environment.details).toMatchObject({ hit: false });
-		const warmEnvironment = await host.execute(tool.name, {
-			language: "python",
-			mode: "other",
-		});
-		expect(warmEnvironment.details).toMatchObject({ hit: true });
+		expect(await run("python")).toEqual({ hit: false, value: { encoding: "base64", value: "AwIB" } });
+		expect(await run("javascript", "other")).toMatchObject({ hit: false });
+		expect(await run("python", "other")).toMatchObject({ hit: true });
 		await host.execute(toolName, { mode: "typescript-produced" });
 		expect(tsBuilds).toBe(1);
-		expect(
-			(
-				await host.execute(tool.name, {
-					language: "python",
-					mode: "typescript-produced",
-				})
-			).details,
-		).toMatchObject({ hit: true });
+		expect(await run("python", "typescript-produced")).toMatchObject({ hit: true });
 		const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), {
 			readOnly: true,
 		});

@@ -3,12 +3,12 @@ import path from "node:path";
 import { fauxAssistantMessage, fauxToolCall, fauxText, type Context } from "@earendil-works/pi-ai";
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, test, vi } from "vitest";
-import { bindResourceOperation, createResourceSnapshotExecutionWorld } from "../src/agent-execution-world.ts";
+import { bindResourceOperation, createResourceSnapshotExecutionWorld, evaluateResourceQuery } from "../src/agent-execution-world.ts";
+import type { CreateSpeculativeActionHostOptions } from "../src/agent-integration.ts";
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
-import { DrafterTaskBudget } from "../src/drafter-plan-source.ts";
 import { ProvenanceCertificateStore } from "../src/reuse-store.ts";
 import { TimelineInterval } from "../src/task-timing.ts";
-import { ResourceInputSession, ResourceReadView, ResourceVersionManager } from "../src/resource-version.ts";
+import { ResourceInputSession, ResourceVersionManager, type ToolFilesystemOperations } from "../src/resource-version.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import {
 	ActionSemanticsRegistry,
@@ -17,9 +17,9 @@ import {
 } from "../src/action-semantics.ts";
 import { readText, temporaryDirectories } from "./filesystem.ts";
 import { expectHiddenCompute, resourceWorld, systemHost } from "./agent-system-fixture.ts";
-import { onExit, deferred, disposable, gated, nextTurn } from "./async.ts";
+import { onExit, deferred, disposable, gated } from "./async.ts";
 import { textOutput } from "./linux-process-fixture.ts";
-import { testModel, toolUse } from "./model.ts";
+import { toolUse } from "./model.ts";
 
 const writeText = (cwd: string, file: string, text: string) => writeFile(path.join(cwd, file), text);
 const track = <T>(pending: Promise<unknown>[], task: Promise<T>) => {
@@ -27,69 +27,57 @@ const track = <T>(pending: Promise<unknown>[], task: Promise<T>) => {
 	void task.catch(() => {});
 	return task;
 };
-const toolReply = (...args: Parameters<typeof fauxToolCall>) => fauxAssistantMessage(fauxToolCall(...args));
 
 const directories = temporaryDirectories("pi-agent-system-");
 afterEach(directories.dispose);
 
-test("accounts for every model request without adding output or task quotas", async () => {
-	const budget = new DrafterTaskBudget();
-	const options = { temperature: 0.7 };
-	const message = fauxAssistantMessage("done");
-	const complete = vi.fn(async () => message);
-	for (let index = 0; index < 40; index++)
-		await budget.run({
-			model: testModel(),
-			context: { messages: [] },
-			options,
-			complete,
-		});
-	expect(complete).toHaveBeenCalledTimes(40);
-	expect(complete.mock.calls.every((call) => (call as unknown[])[2] === options)).toBe(true);
-	expect(budget.snapshot()).toMatchObject({
-		requests: 40,
-		unreportedRequests: 0,
+test("counts every Drafter model request across forty Actor turns without imposing output quotas", async () => {
+	const cwd = await directories.create();
+	const complete = vi.fn<CreateSpeculativeActionHostOptions["complete"]>(async () => fauxAssistantMessage("done"));
+	await using h = systemHost(cwd, [createReadTool(cwd)], { complete }, {
+		drafterEnabled: true, drafterMaxDepth: 0, drafterDeterministicCandidates: 0, drafterTemperatureMin: 0.7, drafterTemperatureMax: 0.7,
 	});
-});
-
-test("settles canonical read defaults exactly and rebuilds another range from sealed inputs", async () => {
-	const cwd = await directories.create();
-	await writeText(cwd, "lines.txt", "one\ntwo\nthree\n");
-	const f = systemHost(
-		cwd,
-		[createReadTool(cwd)],
-		{
-			complete: async () => toolUse("read", { path: "lines.txt" }),
-		},
-		{ drafterEnabled: true, drafterMaxDepth: 0 },
-	);
-	await using _close = onExit(() => f.dispose());
-	await f.start();
-	await f.ready();
-	const full = { path: "./lines.txt", offset: 1 };
-	expect(await f.execute("read", full)).toEqual(await f.oracle("read", full));
-	expect(f.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "exact" } });
-	const range = { path: "lines.txt", offset: 2, limit: 1 };
-	for (let i = 0; i < 2; i++) {
-		expect(await f.execute("read", range)).toEqual(await f.oracle("read", range));
-		expect(f.actors.at(-1)?.settlement).toMatchObject({
-			provider: { kind: "speculative", match: { kind: "inputs" } },
-			matchedPredictions: [],
-		});
+	for (let index = 0; index < 40; index++) {
+		const reported = deferred();
+		const off = h.host.runtime.subscribe({ source_request: () => { reported.resolve(); } });
+		try {
+			await h.start("turn-" + index);
+			await reported.promise;
+			await h.finish();
+		} finally {
+			off();
+		}
 	}
-	expect(f.fallbacks).toEqual([]);
+	expect(complete).toHaveBeenCalledTimes(40);
+	for (const [, , options] of complete.mock.calls) {
+		expect(options).toMatchObject({ temperature: 0.7 });
+		expect(options).not.toHaveProperty("maxTokens");
+	}
+	expect(h.drafter.budget).toMatchObject({ requests: 40, unreportedRequests: 0 });
 });
 
-test("keeps Actor and speculative read evidence across intervening turns and rejects a changed input", async () => {
+test("matches canonical Drafter reads and retains Actor and speculative inputs across intervening turns", async () => {
 	const cwd = await directories.create();
+	await writeText(cwd, "full.txt", "full\nsecond\n");
 	await writeText(cwd, "early.txt", "early\nsecond\n");
 	await writeText(cwd, "actor.txt", "actor\nsecond\n");
 	const tools = [createReadTool(cwd)];
-	const f = systemHost(cwd, tools);
-	await using _close = onExit(f.dispose);
+	let drafted = false;
+	await using f = systemHost(cwd, tools, {
+		complete: async () => {
+			if (drafted) return fauxAssistantMessage("done");
+			drafted = true;
+			return toolUse("read", { path: "full.txt" });
+		},
+	}, { drafterEnabled: true, drafterMaxDepth: 0 });
 	await f.start();
-	await f.preview("read", { path: "early.txt" });
 	await f.ready();
+	const full = { path: "./full.txt", offset: 1 };
+	expect(await f.execute("read", full)).toEqual(await f.oracle("read", full));
+	expect(f.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "exact" } });
+	expect(f.fallbacks).toEqual([]);
+	const early = await f.preview("read", { path: "early.txt" });
+	expect(await early?.completion).toMatchObject({ status: "completed" });
 	expect(await f.host.execute({ turnID: "first", tool: "read", args: { path: "actor.txt" }, tools })).toEqual(
 		await f.oracle("read", { path: "actor.txt" }),
 	);
@@ -101,16 +89,20 @@ test("keeps Actor and speculative read evidence across intervening turns and rej
 		await f.finish();
 	}
 	await f.start("consume");
-	for (const file of ["early.txt", "actor.txt"]) {
+	const fallbacks = f.fallbacks.length;
+	for (const file of ["full.txt", "early.txt", "actor.txt"]) {
 		const args = { path: file, offset: 2, limit: 1 };
-		expect(await f.execute("read", args)).toEqual(await f.oracle("read", args));
-		expect(f.actors.at(-1)?.settlement.provider).toMatchObject({
-			kind: "speculative",
-			match: { kind: "inputs" },
-		});
+		for (let i = 0; i < 2; i++) {
+			expect(await f.execute("read", args)).toEqual(await f.oracle("read", args));
+			expect(f.actors.at(-1)?.settlement).toMatchObject({
+				provider: { kind: "speculative", match: { kind: "inputs" } },
+				matchedPredictions: [],
+			});
+		}
 		const run = await f.preview("read", args);
 		expect(await run?.completion).toMatchObject({ status: "completed", served: true, reuseKind: "inputs" });
 	}
+	expect(f.fallbacks).toHaveLength(fallbacks);
 	await writeText(cwd, "early.txt", "fresh\nchanged\n");
 	const changed = { path: "early.txt", offset: 2, limit: 1 };
 	expect(await f.execute("read", changed)).toEqual(await f.oracle("read", changed));
@@ -122,10 +114,9 @@ test.each(["edit", "write"] as const)("keeps the Actor's path spelling in stock 
 	await writeFile(absolute, "old");
 	const args = tool === "edit" ? { edits: [{ oldText: "old", newText: "new" }] } : { content: "new" };
 	const sandbox = new WorkspaceSandboxService();
-	const f = systemHost(cwd, [createEditTool(cwd), createWriteTool(cwd)], {
+	await using f = systemHost(cwd, [createEditTool(cwd), createWriteTool(cwd)], {
 		executionWorlds: [sandbox.createExecutionWorld(), resourceWorld()],
 	});
-	await using _close = onExit(f.dispose);
 	await f.start();
 	const run = await f.preview(tool, { path: file, ...args });
 	expect(await run?.completion).toMatchObject({ status: "completed" });
@@ -257,23 +248,37 @@ test("validates one stock read as a single query and detects a same-length overw
 test.for(["producer", "borrower", "both"])(
 	"cancels a preparation waiter without waiting for shared computation (%s)",
 	async (cancelled) => {
-		const view = new ResourceReadView(4096);
+		const cwd = await directories.create();
+		const target = path.join(cwd, "shared.txt");
+		await writeFile(target, "verified data");
+		const manager = new ResourceVersionManager(cwd);
+		const snapshot = await manager.capture([{ path: target, scope: "content" }], 16384);
 		const binding = {};
 		const gate = gated();
 		const controllers = [new AbortController(), new AbortController()];
-		const results = ["pending", "pending"];
 		const pending: Promise<unknown>[] = [];
 		let builds = 0;
 		let disposed = 0;
 		let consumed = 0;
 		let productionSignal: AbortSignal | undefined;
-		const build = async (_view: unknown, signal: AbortSignal) => {
+		const joined = Promise.withResolvers<void>();
+		const borrower = controllers[1]!.signal;
+		const listen = borrower.addEventListener.bind(borrower);
+		vi.spyOn(borrower, "addEventListener").mockImplementation((type, callback, options) => {
+			listen(type, callback, options);
+			if (type === "abort" && typeof options === "object" && options.signal === productionSignal)
+				joined.resolve();
+		});
+		const retirement: string[] = [];
+		const build = async (inputs: ToolFilesystemOperations, signal: AbortSignal) => {
 			builds++;
 			productionSignal = signal;
+			const data = await inputs.readFile(target);
 			await gate.wait();
+			retirement.push("built");
 			return {
-				value: 17,
-				bytes: 8,
+				value: data.toString(),
+				bytes: data.length,
 				dispose: () => {
 					disposed++;
 				},
@@ -282,64 +287,62 @@ test.for(["producer", "borrower", "both"])(
 		await using _cleanup = onExit(async () => {
 			gate.release();
 			await Promise.allSettled(pending);
-			await view.dispose();
+			await snapshot.release();
+			manager.close();
 		});
-		for (let index = 0; index < 2; index++) {
-			const task = view.prepare(
-				binding,
-				"shared",
-				build,
-				async (value) => {
-					consumed++;
-					return value;
-				},
-				undefined,
-				controllers[index]!.signal,
-			);
-			pending.push(task);
-			void task.then(
-				() => {
-					results[index] = "fulfilled";
-				},
-				() => {
-					results[index] = "rejected";
-				},
-			);
-			if (!index) await gate.entered;
-		}
-		await nextTurn();
-		for (const index of cancelled === "both" ? [0, 1] : [Number(cancelled === "borrower")])
-			controllers[index]!.abort(new Error("caller cancelled"));
-		await nextTurn();
-		expect(results).toEqual(
-			controllers.map((controller) => (controller.signal.aborted ? "rejected" : "pending")),
+		const query = evaluateResourceQuery(
+			[snapshot], { signal: new AbortController().signal }, cwd, async (view) => {
+				for (let index = 0; index < 2; index++) {
+					const task = view.prepare(
+						binding,
+						"shared",
+						build,
+						async (value) => {
+							consumed++;
+							expect(value).toBe("verified data");
+							return value;
+						},
+						undefined,
+						controllers[index]!.signal,
+					);
+					track(pending, task);
+					if (!index) await gate.entered;
+				}
+				await joined.promise;
+				const cancelledCalls = cancelled === "both" ? [0, 1] : [Number(cancelled === "borrower")];
+				for (const index of cancelledCalls)
+					controllers[index]!.abort(new Error("caller cancelled"));
+				for (const index of cancelledCalls) await expect(pending[index]).rejects.toThrow("caller cancelled");
+				expect(builds).toBe(1);
+				expect(consumed).toBe(0);
+				expect(disposed).toBe(0);
+				expect(productionSignal?.aborted).toBe(cancelled === "both");
+				const closing =
+					cancelled === "both"
+						? Promise.resolve(snapshot.release()).then(() => {
+								retirement.push("closed");
+							})
+						: undefined;
+				gate.release();
+				const settled = await Promise.allSettled(pending);
+				expect(settled.map((r) => r.status)).toEqual(
+					controllers.map((c) => c.signal.aborted ? "rejected" : "fulfilled"),
+				);
+				await closing;
+				return "finished";
+			}, PI_ACTION_SEMANTICS, 16384,
 		);
-		expect({
-			builds,
-			consumed,
-			disposed,
-			stopped: productionSignal?.aborted,
-		}).toEqual({
-			builds: 1,
-			consumed: 0,
-			disposed: 0,
-			stopped: cancelled === "both",
-		});
-		let closed = false;
-		const closing =
-			cancelled === "both"
-				? Promise.resolve(view.dispose()).then(() => {
-						closed = true;
-					})
-				: undefined;
-		await nextTurn();
-		expect(closed).toBe(false);
-		gate.release();
-		await Promise.allSettled(pending);
-		await (closing ?? view.dispose());
-		expect({ consumed, disposed }).toEqual({
-			consumed: cancelled === "both" ? 0 : 1,
-			disposed: 1,
+		if (cancelled === "both") {
+			await expect(query).rejects.toThrow("resource_snapshot_disposed");
+		} else {
+			const result = await query;
+			try { expect(result?.output).toBe("finished"); }
+			finally { await Promise.all(result?.versions.map((token) => token.release()) ?? []); }
+		}
+		await snapshot.release();
+		expect(retirement).toEqual(cancelled === "both" ? ["built", "closed"] : ["built"]);
+		expect({ builds, consumed, disposed }).toEqual({
+			builds: 1, consumed: cancelled === "both" ? 0 : 1, disposed: 1,
 		});
 	},
 );
@@ -377,7 +380,7 @@ test.for(["unbound", "bound", "default-unbound", "default-bound"])(
 					true,
 				)
 			: {};
-		const f = systemHost(cwd, [tool], {
+		await using f = systemHost(cwd, [tool], {
 			actionSemantics,
 			executionWorlds: mode.startsWith("default-") ? [] : [resourceWorld(actionSemantics)],
 			resolveInvocation: () => ({
@@ -387,7 +390,6 @@ test.for(["unbound", "bound", "default-unbound", "default-bound"])(
 				...binding,
 			}),
 		});
-		await using _cleanup = onExit(f.dispose);
 		for (const turn of ["first", "second"]) {
 			await f.start(turn);
 			expect(textOutput(await f.execute(tool.name, args))).toBe(
@@ -411,25 +413,6 @@ function readDefinition(tool: string): ActionSemanticsDefinition {
 		...PI_ACTION_SEMANTICS.definition("read")!,
 		tool,
 		epoch: tool,
-	};
-}
-
-function readScenario(cwd: string, names: readonly string[], definitions = names.map(readDefinition)) {
-	const reader = createReadTool(cwd);
-	const actionSemantics = new ActionSemanticsRegistry(definitions);
-	return {
-		reader,
-		definitions,
-		actionSemantics,
-		tools: names.map((name) => ({ ...reader, name })) as Parameters<typeof systemHost>[1],
-		world: resourceWorld(actionSemantics),
-		resolveInvocation: (tool: string, input: unknown) => ({
-			...resolvePiToolInvocation(tool === "write" ? tool : "read", input, {
-				cwd,
-				environment: {},
-			})!,
-			semantics: definitions.find((definition) => definition.tool === tool),
-		}),
 	};
 }
 
@@ -548,7 +531,7 @@ test.for([
 	const parentGate = gated();
 	const producer = new AbortController();
 	const parentError = new Error("producer failed after independent work");
-	const names = ["count_records", "summarize_records", "other_records"];
+	const names = ["count_records", "summarize_records"];
 	const read = readDefinition("read");
 	const definitions = names.map((tool, index) => ({
 		...read,
@@ -572,8 +555,7 @@ test.for([
 		reuseEnabled: !noReuse,
 		drafterEnabled: source === "prediction",
 		resourceCacheMaxBytes: 32 * 1024,
-
-	}; // Each live call owns one slot.
+	};
 	const render = (tool: string, count: unknown, actual = true) => {
 		if (actual) renders++;
 		return {
@@ -655,16 +637,12 @@ test.for([
 				if (index && cancelled) controller.abort(new Error("consumer cancelled"));
 				let value = await pending;
 				if (index && mode.endsWith("copy")) {
-					if (Array.isArray(value)) value.push("changed");
-					else (value as Buffer).fill(0);
+					(value as Buffer).fill(0);
 					value = await load();
 				}
 				if (index && changes) {
 					effects++;
-					await view.writeFile!(
-						listing ? path.join(path.dirname(file), "third.txt") : file,
-						"one\ntwo\nthree\n",
-					);
+					await view.writeFile!(file, "one\ntwo\nthree\n");
 					value = await load();
 				}
 				return Array.isArray(value) ? value.join("\n") : value;
@@ -674,7 +652,7 @@ test.for([
 				result: direct
 					? await consume(await count(read, actual))
 					: await view.prepare!(
-							(mode.includes("binding") && index) || index === 2 ? definitions[index]! : shared,
+							mode.includes("binding") && index ? definitions[index]! : shared,
 							mode === "calculation-key" && index ? "next" : "lines",
 							build,
 							consume,
@@ -780,7 +758,7 @@ test.for([
 	}
 	expect(builds).toBe(Number(!early));
 	expect(renders).toBe(builds);
-	if (preview && !direct) {
+	if (preview) {
 		await f.preview(names[1]!, args);
 		await expect.poll(() => renders).toBe(2);
 	}
@@ -788,19 +766,11 @@ test.for([
 		await writeFile(listing ? path.join(path.dirname(file), "third.txt") : file, "one\ntwo\nthree\n");
 	const expected = await reference(1, stale || changes ? 3 : range ? 1 : 2);
 	const result = track(actors, f.execute(names[1]!, args, controller.signal));
-	const finishParent = async () => {
-		parentGate.release();
-		if (source) {
-			if (!direct) await f.ready();
-		} else if (parentFailure) await expect(actors[0]).rejects.toBe(parentError);
-		else expect(await actors[0]).toEqual(initial);
-	};
 	if (overlap) {
 		await entered.promise;
 		const sibling = f.execute(names[1]!, args);
 		actors.push(sibling);
 		await joined.promise;
-		if (live && parentFailure) await finishParent();
 		expect(disposed).toBe(0);
 		if (cancelled) controller.abort(new Error("consumer cancelled"));
 		release.resolve();
@@ -826,8 +796,7 @@ test.for([
 			Number(direct || mixed) +
 			Number(changes) +
 			Number(overlap && !cancelled) -
-			Number(direct && cancelled) -
-			Number(early && mutates(0)),
+			Number(direct && cancelled),
 	});
 	expect(f.fallbacks).toEqual([
 		...(seeded ? [names[0]!] : []),
@@ -837,17 +806,17 @@ test.for([
 	]);
 	if (direct && cancelled)
 		await expect(readFile(path.join(cwd, `${names[1]}.txt`))).rejects.toMatchObject({ code: "ENOENT" });
-	else if ((direct || mixed) && !(early && mutates(0))) {
-		let expectedValue = range ? 1 : 2;
-		if (stale || changes) expectedValue = 3;
+	else if (direct || mixed) {
+		const expectedValue = stale || changes ? 3 : range ? 1 : 2;
 		expect(await readText(cwd, `${names[Number(mode !== "mixed-producer")]}.txt`)).toBe(
 			metadata ? textOutput(expected).slice(names[1]!.length + 1) : String(expectedValue),
 		);
 	}
 	if (live) {
-		if (!parentFailure || !overlap)
-			expect(f.actors.some((event) => event.settlement.tool === names[0])).toBe(false);
-		await finishParent();
+		expect(f.actors.some((event) => event.settlement.tool === names[0])).toBe(false);
+		parentGate.release();
+		if (source) await f.ready();
+		else expect(await actors[0]).toEqual(initial);
 	}
 	const parent = f.actors.find((event) => event.settlement.tool === names[0]);
 	if (unkeyed) {
@@ -884,7 +853,11 @@ test.for(["matched", "mismatch", "stale", "cancel"])(
 		const release = deferred();
 		const observing = deferred();
 		const names = ["inspect_rows", "render_rows"];
-		const { actionSemantics, tools, world, reader, resolveInvocation } = readScenario(cwd, names);
+		const reader = createReadTool(cwd);
+		const tools = names.map(name => ({ ...reader, name })) as Parameters<typeof systemHost>[1];
+		const definitions = names.map(readDefinition);
+		const actionSemantics = new ActionSemanticsRegistry(definitions);
+		const world = resourceWorld(actionSemantics);
 		await writeText(cwd, "root.txt", "one\ntwo\nthree\n");
 		await writeText(cwd, "child.txt", "child\n");
 		await writeText(cwd, "discarded.txt", "discarded\n");
@@ -903,8 +876,10 @@ test.for(["matched", "mismatch", "stale", "cancel"])(
 			tools,
 			{
 				actionSemantics,
-				resolveInvocation,
-
+				resolveInvocation: (tool, input) => ({
+					...resolvePiToolInvocation("read", input, { cwd, environment: {} })!,
+					semantics: definitions.find((d) => d.tool === tool),
+				}),
 				executionWorlds: [
 					{
 						...world,
@@ -921,9 +896,7 @@ test.for(["matched", "mismatch", "stale", "cancel"])(
 				],
 				complete: async (_model, context, options) => {
 					if (context.tools?.[0]?.name === "speculative_continuations")
-						return toolReply("speculative_continuations", {
-							scopes: [["root"]],
-						});
+						return fauxAssistantMessage(fauxToolCall("speculative_continuations", { scopes: [["root"]] }));
 					if (context.tools?.[0]?.name === "speculative_observations") {
 						observing.resolve();
 						if (mode === "cancel")

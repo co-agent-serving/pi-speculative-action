@@ -1,12 +1,21 @@
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { appendFile, writeFile } from "node:fs/promises";
 import { afterEach, expect, test } from "vitest";
-import { openRunJournal, recoverRun } from "../bench/run-journal.ts";
+import { openRunJournal } from "../bench/run-journal.ts";
 import type { ToolComputationTiming } from "../src/task-timing.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 
 const dirs = temporaryDirectories("pi-journal-");
 afterEach(dirs.dispose);
+
+async function recoverRun(file: string) {
+	const { stdout } = await promisify(execFile)(process.execPath, [
+		"bench/run-journal.ts", file,
+	], { maxBuffer: 4 * 1024 * 1024 });
+	return JSON.parse(stdout);
+}
 
 test("recovers an interrupted tool wait without inventing compute or hidden time", async () => {
 	const file = path.join(await dirs.create(), "run.jsonl");

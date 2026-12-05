@@ -13,7 +13,7 @@ import { readText } from "./filesystem.ts";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
-import { LinuxProcessReuseBackend } from "../src/linux-process-backend.ts";
+import { LinuxProcessReuseBackend, type CompletedProcessReplayOptions } from "../src/linux-process-backend.ts";
 import { createLinuxProcessExecutionWorld } from "../src/linux-process-world.ts";
 import { PI_OPERATION_TOOLS, resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import {
@@ -247,6 +247,23 @@ export function inspectProcessOwner(create: () => object) {
 	};
 }
 
+export function bindBashFixture(
+	backend: LinuxProcessReuseBackend, sourceRoot: string, environment: () => Readonly<Record<string, string>>,
+	resolve: CompletedProcessReplayOptions["invocation"] = (request) =>
+		resolvePiToolInvocation("bash", { command: request.command }, {
+			cwd: request.cwd, shellPath: "/bin/bash", environment: definedProcessEnvironment(request.environment),
+		})?.process,
+) {
+	const shellPath = "/bin/bash";
+	const host = adaptProcessToolOperations(createControlledBashOperations({ shellPath }));
+	const coordinator = new ProcessExecutionCoordinator(backend.completedReplayExecutor(host, { sourceRoot, invocation: resolve }));
+	const tool: AgentTool = createBashTool(sourceRoot, {
+		shellPath, operations: coordinator.operations, exposeSessionEnvironment: false,
+		spawnHook: (context) => ({ ...context, env: { ...environment() } }),
+	});
+	return { host, coordinator, tool };
+}
+
 export async function createLinuxProcessBenchmark(
 	rootPrefix: string,
 	workspaceDriver?: WorkspaceSandboxDriver,
@@ -268,29 +285,12 @@ export async function createLinuxProcessBenchmark(
 			SHELL: shellPath,
 			LANG: "C.UTF-8",
 		});
-		const executor = (shellPath: string) =>
-			adaptProcessToolOperations(createControlledBashOperations({ shellPath }));
-		const host = executor(shellPath);
 		const backend = new LinuxProcessReuseBackend({
 			storeRoot,
 			...backendOptions,
 		});
 		const { inOwner, dispose: closeInspection } = inspectProcessOwner(() => backend);
-		const coordinator = new ProcessExecutionCoordinator(
-			backend.completedReplayExecutor(host, {
-				sourceRoot: workspace,
-				invocation: (request) =>
-					resolvePiToolInvocation(
-						"bash",
-						{ command: request.command },
-						{
-							cwd: request.cwd,
-							environment: definedProcessEnvironment(request.environment),
-							shellPath,
-						},
-					)?.process,
-			}),
-		);
+		const { host, coordinator, tool } = bindBashFixture(backend, workspace, () => environment);
 		const workspaceSandbox = new WorkspaceSandboxService();
 		const world = createLinuxProcessExecutionWorld({
 			workspaceSandbox,
@@ -299,12 +299,6 @@ export async function createLinuxProcessBenchmark(
 			backend,
 			storeRoot,
 			...(workspaceDriver ? { driver: workspaceDriver } : {}),
-		});
-		const tool: AgentTool = createBashTool(workspace, {
-			operations: coordinator.operations,
-			shellPath,
-			exposeSessionEnvironment: false,
-			spawnHook: (context) => ({ ...context, env: { ...environment } }),
 		});
 		let disposal: Promise<void> | undefined;
 		let executionFingerprint: string | undefined;
@@ -327,7 +321,7 @@ export async function createLinuxProcessBenchmark(
 			world,
 			workspaceSandbox,
 			invocation,
-			tool: tool as AgentTool, // Preserve a portable type across nested schema packages.
+			tool,
 			compile: compileBenchmarkHelper.bind(undefined, workspace),
 			commit: commitBenchmarkFixture.bind(undefined, workspace),
 			write: (

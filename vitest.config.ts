@@ -9,6 +9,8 @@ const domainTests = [
 	"linux-environment",
 	"linux-reuse-chain",
 	"process-provenance.system",
+	"process-reuse.system",
+	"sandlock-contracts.e2e",
 ].map((suite) => `test/${suite}.test.ts`);
 
 export default defineConfig({

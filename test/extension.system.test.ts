@@ -1,3 +1,4 @@
+import { createFixtureSession, printMode } from "../bench/sdk-session.ts";
 import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -6,11 +7,8 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall, fauxText } from "@ear
 import {
 	AgentSession,
 	convertToLlm,
-	createAgentSession,
 	DefaultResourceLoader,
-	ModelRuntime,
 	SessionManager,
-	SettingsManager,
 	type ExtensionAPI,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -165,36 +163,12 @@ test
 			};
 		},
 	});
-	const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
-	const loader = new DefaultResourceLoader({
-		cwd,
-		agentDir,
-		settingsManager,
-		noExtensions: true,
-		extensionFactories: [extension],
-	});
-	await loader.reload();
 	const actor = fauxProvider({
 		provider: "default-bash",
 		models: [{ id: "actor" }],
 		tokensPerSecond: 4_000,
 	});
-	const modelRuntime = await ModelRuntime.create({
-		authPath: path.join(agentDir, "auth.json"),
-		modelsPath: null,
-		refreshOnCreate: false,
-	});
-	modelRuntime.registerNativeProvider(actor.provider);
-	const { session } = await createAgentSession({
-		cwd,
-		agentDir,
-		model: actor.getModel(),
-		modelRuntime,
-		settingsManager,
-		resourceLoader: loader,
-		sessionManager: SessionManager.inMemory(cwd),
-		tools: ["bash"],
-	});
+	const { session } = await createFixtureSession(cwd, agentDir, actor, ["bash"], [extension]);
 	await using _session = onExit(async () => {
 		try {
 			await session.extensionRunner.emit({
@@ -210,12 +184,7 @@ test
 	await using _collector = onExit(async () => {
 		if (retiredSocket) await rename(`${retiredSocket}.retired`, retiredSocket);
 	});
-	await session.bindExtensions({
-		mode: "print",
-		onError: (error) => {
-			throw error;
-		},
-	});
+	await session.bindExtensions(printMode);
 	if (mode === "shared-root")
 		expect(await host.executionWorldDiagnostics(true)).toEqual(
 			expect.arrayContaining([
@@ -407,50 +376,25 @@ test.each(["off", "on"])(
 				return host;
 			},
 		});
-		const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
-		const resourceLoader = new DefaultResourceLoader({
-			cwd,
-			agentDir,
-			settingsManager,
-			noExtensions: true,
-			extensionFactories: [
-				(pi) => {
-					api = pi;
-					registerSpeculativeTool(pi, callback("format_rows"));
-					pi.on("tool_call", (event) => {
-						if (!("text" in event.input)) return;
-						hooks.push("before:" + event.toolCallId);
-						if (event.toolCallId === "blocked") return { block: true, reason: "blocked-on-purpose" };
-					});
-					pi.on("tool_result", (event) => {
-						if (!event.input.text) return;
-						hooks.push("after:" + event.toolCallId);
-						return {
-							content: [fauxText("hook:" + (event.content[0] as { text: string }).text)],
-						};
-					});
-				},
-				extension,
-			],
-		});
-		await resourceLoader.reload();
-		const modelRuntime = await ModelRuntime.create({
-			authPath: path.join(agentDir, "auth.json"),
-			modelsPath: null,
-			refreshOnCreate: false,
-		});
-		modelRuntime.registerNativeProvider(actor.provider);
-		const sessionManager = SessionManager.inMemory(cwd);
-		const { session } = await createAgentSession({
-			cwd,
-			agentDir,
-			model: actor.getModel(),
-			modelRuntime,
-			settingsManager,
-			resourceLoader,
-			sessionManager,
-			tools,
-		});
+		const { session, settingsManager, modelRuntime } = await createFixtureSession(cwd, agentDir, actor, tools, [
+			(pi) => {
+				api = pi;
+				registerSpeculativeTool(pi, callback("format_rows"));
+				pi.on("tool_call", (event) => {
+					if (!("text" in event.input)) return;
+					hooks.push("before:" + event.toolCallId);
+					if (event.toolCallId === "blocked") return { block: true, reason: "blocked-on-purpose" };
+				});
+				pi.on("tool_result", (event) => {
+					if (!event.input.text) return;
+					hooks.push("after:" + event.toolCallId);
+					return {
+						content: [fauxText("hook:" + (event.content[0] as { text: string }).text)],
+					};
+				});
+			},
+			extension,
+		]);
 		const originalPrompt = session.agent.prompt;
 		const originalContinue = session.agent.continue;
 		const toolResults = (owner = session) =>
@@ -470,12 +414,7 @@ test.each(["off", "on"])(
 				events.filter((event) => event.type === "candidate" && event.candidate.source === "pattern_aware"),
 			).toEqual([]);
 		});
-		await session.bindExtensions({
-			mode: "print",
-			onError: (error) => {
-				throw error;
-			},
-		});
+		await session.bindExtensions(printMode);
 
 		const registeredTools = session.agent.state.tools;
 		await session.prompt("Read notes.txt, write and edit result.txt, then read the final file.");

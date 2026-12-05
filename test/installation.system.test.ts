@@ -15,15 +15,51 @@ test.skipIf(process.platform !== "linux").each(["mirror", "source", "descendant"
 		const repo = path.join(root, "source");
 		const bin = path.join(root, "bin");
 		const work = path.join(root, "verification");
-		await Promise.all([mkdir(path.join(repo, "scripts"), { recursive: true }), mkdir(bin)]);
-		await writeFile(path.join(bin, "npm"), "#!/bin/sh\nexit 0\n", {
-			mode: 0o755,
-		});
-		await writeFile(
-			path.join(bin, "node"),
-			'#!/bin/sh\nset -eu\n[ "$1" != ./src/setup-linux-process-backend.mjs ] || exit 0\n[ "$2" = --run ]\n[ "$(command -v fusermount3)" = "$(dirname "$PI_SPEC_HELD_EXEC")/fusermount3" ]\n[ "$PI_SPEC_HELD_EXEC_OBSERVER" = "$PI_SPEC_HELD_EXEC.observer" ]\necho verified-helpers\n',
-			{ mode: 0o755 },
-		);
+		await Promise.all(["scripts", "src", "test"].map((name) => mkdir(path.join(repo, name), { recursive: true })));
+		await mkdir(bin);
+		await writeFile(path.join(repo, "package.json"), JSON.stringify({
+			name: "installation-fixture",
+			scripts: { prepare: "node build.mjs", build: "node build.mjs" },
+		}));
+		execFileSync("npm", ["install", "--package-lock-only", "--ignore-scripts", "--offline", "--no-audit", "--no-fund"], { cwd: repo });
+		await writeFile(path.join(repo, "build.mjs"), `
+			import { mkdirSync, copyFileSync } from "node:fs";
+			mkdirSync("node_modules/vitest", { recursive: true });
+			copyFileSync("test/runner.mjs", "node_modules/vitest/vitest.mjs");
+			copyFileSync("tracked", "built");
+		`);
+		await writeFile(path.join(repo, "src/setup-linux-process-backend.mjs"), "");
+		await writeFile(path.join(repo, "test/execution-domain-quota.mjs"), `
+			import assert from "node:assert/strict";
+			import { copyFileSync, realpathSync } from "node:fs";
+			import path from "node:path";
+			const [action, directory] = process.argv.slice(2);
+			assert.equal(realpathSync(process.argv[1]), path.join(process.cwd(), "test/execution-domain-quota.mjs"));
+			const domain = path.join(path.dirname(process.env.PI_SPEC_HELD_EXEC), "pi-speculative-domain");
+			const limited = path.join(directory, "collector");
+			if (action === "calibrate") {
+				assert.equal(process.env.TEST_COLLECTOR, domain);
+				copyFileSync(domain, limited);
+			} else {
+				assert.equal(action, "verify");
+				assert.equal(process.env.TEST_COLLECTOR, limited);
+			}
+			console.log("verified-" + action);
+		`);
+		await writeFile(path.join(repo, "test/runner.mjs"), `
+			import assert from "node:assert/strict";
+			import { execFileSync } from "node:child_process";
+			import { readFileSync } from "node:fs";
+			import path from "node:path";
+			const helper = process.env.PI_SPEC_HELD_EXEC;
+			assert.equal(process.argv[2], "--run");
+			assert.equal(process.env.HOME, path.resolve(path.dirname(helper), "../.."));
+			assert.equal(process.env.TEST_COLLECTOR, path.join(path.dirname(helper), "pi-speculative-domain"));
+			assert.equal(execFileSync("sh", ["-c", "command -v fusermount3"], {encoding: "utf8"}).trim(), path.join(path.dirname(helper), "fusermount3"));
+			assert.equal(process.env.PI_SPEC_HELD_EXEC_OBSERVER, helper + ".observer");
+			assert.equal(readFileSync("built", "utf8"), readFileSync("tracked", "utf8"));
+			console.log("verified-helpers");
+		`);
 		await writeFile(path.join(bin, "sudo"), '#!/bin/sh\nset -eu\n[ "$1" = -- ]\nshift\nexec env -i "$@"\n', {
 			mode: 0o755,
 		});
@@ -34,7 +70,7 @@ test.skipIf(process.platform !== "linux").each(["mirror", "source", "descendant"
 		});
 		await writeFile(
 			path.join(helpers, "pi-speculative-domain"),
-			'#!/bin/sh\nset -eu\n[ "$1" = --user ]\n[ "$2" = "$(id -u)" ]\nshift 2\necho verified-user\nexec "$@"\n',
+			'#!/bin/sh\nset -eu\n[ "$1" = --user ]\n[ "$2" = "$(id -u)" ]\nshift 2\nexport TEST_COLLECTOR="$0"\necho verified-user\nexec "$@"\n',
 			{ mode: 0o755 },
 		);
 		const git = (...args: string[]) =>
@@ -79,15 +115,19 @@ test.skipIf(process.platform !== "linux").each(["mirror", "source", "descendant"
 				timeout: 30_000,
 			});
 		if (mode === "mirror") {
-			expect(run()).toContain("verified-user\nverified-helpers");
-			expect(await readText(checkout, "tracked")).toBe("modified");
+			const stages = "verified-user\nverified-calibrate\nverified-user\nverified-verify\nverified-user\nverified-helpers";
+			expect(run()).toContain(stages);
+			await writeFile(path.join(repo, "tracked"), "updated build");
+			expect(run()).toContain(stages);
+			expect(await readText(checkout, "built")).toBe("updated build");
+			expect(await readText(checkout, "tracked")).toBe("updated build");
 			expect(await readText(checkout, added)).toBe("new source");
 		} else {
 			expect(run).toThrow();
 			if (mode === "foreign") expect(await readText(checkout, "user-file")).toBe("keep");
 		}
 		expect(git("status", "--porcelain")).toBe(before);
-		expect(await readText(repo, "tracked")).toBe("modified");
+		expect(await readText(repo, "tracked")).toBe(mode === "mirror" ? "updated build" : "modified");
 		expect(await readText(repo, added)).toBe("new source");
 	},
 );

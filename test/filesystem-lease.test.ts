@@ -7,7 +7,7 @@ import path from "node:path";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
 import { ResourceVersionManager } from "../src/resource-version.ts";
-import { deferred, nextTurn } from "./async.ts";
+import { disposable, gated, onExit } from "./async.ts";
 import { temporaryDirectories, readText } from "./filesystem.ts";
 import { createReadTool, createWriteTool, createEditTool } from "@earendil-works/pi-coding-agent";
 import { SpeculativeConfiguration } from "../src/config-schema.ts";
@@ -39,39 +39,34 @@ test.skipIf(process.platform !== "win32").for(["missing", "store-stub"])(
 				objectLeaseRetryMs: 30000,
 			},
 		});
-		const service = configuration.run(() => new WorkspaceSandboxService());
+		await using service = disposable(configuration.run(() => new WorkspaceSandboxService()));
 		const world = service.createExecutionWorld({ inPlaceMutations: false });
-		const host = systemHost(cwd, [createReadTool(cwd), createWriteTool(cwd), createEditTool(cwd)], {
+		await using host = disposable(systemHost(cwd, [createReadTool(cwd), createWriteTool(cwd), createEditTool(cwd)], {
 			configuration,
 			executionWorlds: [world],
-		});
+		}));
 		await writeFile(path.join(cwd, "input.txt"), "base");
-		try {
-			await host.start();
-			let failures = 0;
-			for (const [tool, args, expected] of [
-				["write", { path: "input.txt", content: "changed" }, "changed"],
-				["edit", { path: "input.txt", edits: [{ oldText: "changed", newText: "final" }] }, "final"],
-			] as const) {
-				await host.preview(tool, args);
-				await expect
-					.poll(
-						() =>
-							host.events.filter((event) => event.type === "candidate" && event.state.status === "failed")
-								.length,
-					)
-					.toBe(++failures);
-				await host.execute(tool, args);
-				expect(await readText(cwd, "input.txt")).toBe(expected);
-				const read = await host.execute("read", { path: "input.txt" });
-				expect(JSON.stringify(read.content)).toContain(expected);
-			}
-			if (mode === "store-stub") expect(await readText(starts)).toBe("start\n");
-			expect(windowsFilesystem().processIDs()).toEqual([]);
-		} finally {
-			await host.dispose();
-			await service.dispose();
+		await host.start();
+		let failures = 0;
+		for (const [tool, args, expected] of [
+			["write", { path: "input.txt", content: "changed" }, "changed"],
+			["edit", { path: "input.txt", edits: [{ oldText: "changed", newText: "final" }] }, "final"],
+		] as const) {
+			await host.preview(tool, args);
+			await expect
+				.poll(
+					() =>
+						host.events.filter((event) => event.type === "candidate" && event.state.status === "failed")
+							.length,
+				)
+				.toBe(++failures);
+			await host.execute(tool, args);
+			expect(await readText(cwd, "input.txt")).toBe(expected);
+			const read = await host.execute("read", { path: "input.txt" });
+			expect(JSON.stringify(read.content)).toContain(expected);
 		}
+		if (mode === "store-stub") expect(await readText(starts)).toBe("start\n");
+		expect(windowsFilesystem().processIDs()).toEqual([]);
 	},
 );
 
@@ -79,12 +74,10 @@ test.for(["fresh", "stale", "closing", "alias", "alias-stale", "binary"])(
 	"transfers workspace inputs through their owner (%s)",
 	async (mode) => {
 		const root = await directories.create();
-		const service = new WorkspaceSandboxService();
+		await using service = disposable(new WorkspaceSandboxService());
 		const target = path.join(root, "input");
-		const entered = deferred<void>();
-		const release = deferred<void>();
-		let disposed = 0;
-		let closed = false;
+		const validation = gated();
+		let validated = false, disposed = 0;
 		const before = Buffer.from(mode === "binary" ? [0, 1, 255] : "before");
 		const after = Buffer.from(mode === "binary" ? [0, 2, 254] : "after");
 		await writeFile(target, before);
@@ -97,12 +90,7 @@ test.for(["fresh", "stale", "closing", "alias", "alias-stale", "binary"])(
 				return output;
 			},
 		});
-		const action = PI_ACTION_SEMANTICS.buildKey(
-			"write",
-			{ path: "input", content: "after" },
-			root,
-			"input-transfer",
-		)!;
+		const action = PI_ACTION_SEMANTICS.buildKey("write", { path: "input", content: "after" }, root, "input-transfer")!;
 		const branch = service.branch(
 			{ cwd: root, action },
 			{
@@ -120,9 +108,10 @@ test.for(["fresh", "stale", "closing", "alias", "alias-stale", "binary"])(
 						this: ResourceVersionManager,
 						token,
 					) {
-						entered.resolve();
-						await release.promise;
-						return validate.call(this, token);
+						await validation.wait();
+						const verdict = await validate.call(this, token);
+						validated = true;
+						return verdict;
 					})
 				: undefined;
 		let inputs: Awaited<ReturnType<NonNullable<typeof branch.takeReadInputs>>>;
@@ -131,19 +120,10 @@ test.for(["fresh", "stale", "closing", "alias", "alias-stale", "binary"])(
 				await writeFile(mode === "alias-stale" ? path.join(root, "alias") : target, "changed");
 			const reading = branch.takeReadInputs!(1024 * 1024);
 			if (mode === "closing") {
-				await Promise.race([
-					entered.promise,
-					reading.then(() => {
-						throw new Error("input capture ended before validation");
-					}),
-				]);
-				const closing = Promise.resolve(branch.dispose()).then(() => {
-					closed = true;
-				});
-				await nextTurn();
-				expect(closed).toBe(false);
+				await validation.entered;
+				const closing = Promise.resolve(branch.dispose()).then(() => expect(validated).toBe(true));
 				expect(disposed).toBe(0);
-				release.resolve();
+				validation.release();
 				await closing;
 			}
 			inputs = await reading;
@@ -162,84 +142,51 @@ test.for(["fresh", "stale", "closing", "alias", "alias-stale", "binary"])(
 			}
 			expect(await branch.takeReadInputs!(1024 * 1024)).toBeUndefined();
 		} finally {
-			release.resolve();
+			validation.release();
 			spy?.mockRestore();
 			await inputs?.dispose();
 			await branch.dispose();
 			await branch.dispose();
-			await service.dispose();
 		}
 		expect(disposed).toBe(1);
 	},
 );
 
-test.for([false, true])(
-	"adopts a renamed private directory and its checkpoint successor (checkpoint=%s)",
-	async (checkpoint) => {
-		const bare = await directories.create();
+test.for(["in_memory", "checkpoint", "git"] as const)(
+	"adopts a renamed private directory and preserves its hardlinks (%s)",
+	async mode => {
 		const root = await directories.create();
-		const service = new WorkspaceSandboxService();
-		const setup = async (cwd: string) => {
-			await mkdir(path.join(cwd, "directory"));
-			await writeFile(path.join(cwd, "directory/input"), "base");
-			await link(path.join(cwd, "directory/input"), path.join(cwd, "alias"));
-		};
-		const operate = async (cwd: string) => {
-			await rename(path.join(cwd, "directory"), path.join(cwd, "moved"));
-			await writeFile(path.join(cwd, "moved/input"), "changed");
-		};
-		await setup(bare);
-		await setup(root);
-		await operate(bare);
-		try {
-			const captured = await service.capture({
-				cwd: root,
-				driver: "in_memory",
-				execute: async (workspace) => {
-					await operate(workspace.sandboxRoot);
-					return output;
-				},
-			});
-			expect(await readText(root, "directory/input")).toBe("base");
-			expect(await readdir(root)).not.toContain("moved");
-			const action = PI_ACTION_SEMANTICS.buildKey(
-				"write",
-				{ path: "moved/input", content: "changed" },
-				root,
-				"lease",
-			)!;
-			const branch = service.branch({ cwd: root, action }, captured);
-			try {
-				const successor = checkpoint
-					? await service.capture(
-							{
-								cwd: root,
-								driver: "in_memory",
-								execute: async (workspace) => {
-									expect(await readText(workspace.sandboxRoot, "moved/input")).toBe("changed");
-									await writeFile(path.join(workspace.sandboxRoot, "moved/input"), "successor");
-									return output;
-								},
-							},
-							service.checkpoint(branch.checkpoint, root),
-						)
-					: undefined;
-				await branch.commit();
-				await branch.commit();
-				for (const name of ["moved/input", "alias"])
-					expect(await readText(root, name)).toBe(await readText(bare, name));
-				expect((await lstat(path.join(root, "moved/input"), { bigint: true })).ino).toBe(
-					(await lstat(path.join(root, "alias"), { bigint: true })).ino,
-				);
-				if (successor) {
-					await service.commitDelta(successor);
-					expect(await readText(root, "alias")).toBe("successor");
-				}
-			} finally {
-				await branch.dispose();
-			}
-		} finally {
-			await service.dispose();
+		await using service = disposable(new WorkspaceSandboxService());
+		const options = mode === "git" ? { driver: "git", gitBinary: "not-installed" } as const : { driver: "in_memory" } as const;
+		if (mode === "git") expect(await service.qualify(options)).toEqual(await service.qualify({ driver: "in_memory" }));
+		await mkdir(path.join(root, "directory"));
+		await writeFile(path.join(root, "directory/input"), "base");
+		await link(path.join(root, "directory/input"), path.join(root, "alias"));
+		const action = PI_ACTION_SEMANTICS.buildKey("write", { path: "moved/input", content: "changed" }, root, "lease")!;
+		const capture = (apply: (dir: string) => Promise<void>, base?: Parameters<typeof service.capture>[1]) =>
+			service.capture({ cwd: root, ...options, execute: async ({ sandboxRoot }) => {
+				await apply(sandboxRoot);
+				return output;
+			} }, base);
+		await using branch = disposable(service.branch({ cwd: root, action }, await capture(async dir => {
+			await rename(path.join(dir, "directory"), path.join(dir, "moved"));
+			await writeFile(path.join(dir, "moved/input"), "changed");
+		})));
+		expect(await readText(root, "directory/input")).toBe("base");
+		expect(await readdir(root)).not.toContain("moved");
+		const successor = mode === "checkpoint" ? await capture(async dir => {
+			expect(await readText(dir, "moved/input")).toBe("changed");
+			await writeFile(path.join(dir, "moved/input"), "successor");
+		}, service.checkpoint(branch.checkpoint, root)) : undefined;
+		await using _successor = onExit(async () => { await successor?.dispose?.(); });
+		await branch.commit();
+		await branch.commit();
+		for (const name of ["moved/input", "alias"]) expect(await readText(root, name)).toBe("changed");
+		const identity = async (name: string) => (await lstat(path.join(root, name), { bigint: true })).ino;
+		expect(await identity("moved/input")).toBe(await identity("alias"));
+		if (successor) {
+			await service.commitDelta(successor);
+			expect(await readText(root, "alias")).toBe("successor");
 		}
 	},
 );
@@ -264,28 +211,34 @@ test.skipIf(process.platform !== "win32")(
 	},
 );
 
-test("the legacy git driver selects the same immutable snapshot without a Git executable", async () => {
-	const service = new WorkspaceSandboxService();
-	try {
-		const legacy = await service.qualify({ driver: "git", gitBinary: "not-installed" }, process.cwd());
-		expect(legacy).toEqual(await service.qualify({ driver: "in_memory" }));
-		expect(legacy.driver).toBe("in_memory");
-	} finally {
-		await service.dispose();
-	}
-});
-
-test("closes every acquired sandbox lease even when concurrency is 1 and the first close fails", async () => {
+test("a sandbox closes all seven pinned files and removes its private tree after one close fails", async () => {
 	const fsEvidence = await import("../src/filesystem-evidence.ts");
-	let closed = 0;
-	const configuration = new SpeculativeConfiguration({ filesystem: { concurrency: 1 } });
-	await expect(
-		configuration.run(() =>
-			fsEvidence.settleFilesystem([0, 1, 2, 3, 4, 5, 6], async (index) => {
-				closed++;
-				if (index === 0) throw new Error("first lease close failed");
-			}),
-		),
-	).rejects.toThrow("first lease close failed");
-	expect(closed).toBe(7);
+	const pin = fsEvidence.pinFilesystemObject;
+	const closed: string[] = [];
+	const pins = vi.spyOn(fsEvidence, "pinFilesystemObject").mockImplementation(async (file) => {
+		const lease = await pin(file);
+		return { ...lease, close: async () => {
+			await lease.close();
+			closed.push(path.basename(file));
+			if (closed.length === 1) throw new Error("first lease close failed");
+		} };
+	});
+	const cwd = await directories.create();
+	const files = Array.from({ length: 7 }, (_, i) => String(i));
+	const config = new SpeculativeConfiguration({ filesystem: { concurrency: 1 } });
+	const sandbox = config.run(() => new WorkspaceSandboxService());
+	let privateRoot: string | undefined;
+	try {
+		await Promise.all(files.map((name) => writeFile(path.join(cwd, name), name)));
+		await expect(sandbox.withWorkspace(cwd, async (workspace) => {
+			privateRoot = workspace.sandboxRoot;
+			expect((await readdir(privateRoot)).sort()).toEqual(files);
+		})).rejects.toMatchObject({ disposition: "poisoned", message: "first lease close failed" });
+		expect(closed.sort()).toEqual(files);
+		await expect(lstat(privateRoot!)).rejects.toMatchObject({ code: "ENOENT" });
+		expect((await readdir(cwd)).sort()).toEqual(files);
+	} finally {
+		pins.mockRestore();
+		await sandbox.dispose();
+	}
 });

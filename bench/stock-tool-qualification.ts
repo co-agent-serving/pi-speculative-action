@@ -1,3 +1,4 @@
+import { createFixtureSession, printMode } from "./sdk-session.ts";
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -11,10 +12,6 @@ import {
 	createReadToolDefinition,
 	createWriteToolDefinition,
 	createAgentSession,
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { createSpeculativeActionHost } from "../src/agent-integration.ts";
 import { createSpeculativeActionExtension } from "../src/extension.ts";
@@ -126,42 +123,13 @@ export async function qualifyStockTool(
 				};
 			},
 		});
-		const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
-		const resourceLoader = new DefaultResourceLoader({
-			cwd,
-			agentDir,
-			settingsManager,
-			noExtensions: true,
-			extensionFactories: [extension],
-		});
-		await resourceLoader.reload();
 		const provider = fauxProvider({
 			provider: "stock-qualification",
 			models: [{ id: "actor" }],
 			tokensPerSecond: 4000,
 		});
-		const modelRuntime = await ModelRuntime.create({
-			authPath: path.join(agentDir, "auth.json"),
-			modelsPath: null,
-			refreshOnCreate: false,
-		});
-		modelRuntime.registerNativeProvider(provider.provider);
-		({ session } = await createAgentSession({
-			cwd,
-			agentDir,
-			model: provider.getModel(),
-			modelRuntime,
-			settingsManager,
-			resourceLoader,
-			sessionManager: SessionManager.inMemory(cwd),
-			tools: [name],
-		}));
-		await session.bindExtensions({
-			mode: "print",
-			onError: (error) => {
-				throw error;
-			},
-		});
+		({ session } = await createFixtureSession(cwd, agentDir, provider, [name], [extension]));
+		await session.bindExtensions(printMode);
 		let failure: unknown;
 		provider.setResponses([
 			async () => {

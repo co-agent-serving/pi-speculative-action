@@ -1,13 +1,9 @@
+import { createFixtureSession, printMode } from "../bench/sdk-session.ts";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Type } from "typebox";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import {
-	createAgentSession,
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -26,7 +22,7 @@ import { afterEach, expect, expectTypeOf, test, vi } from "vitest";
 import type { SpeculativeActionEvent } from "../src/settlement.ts";
 import { definitionSchemaHashes } from "../src/agent-integration.ts";
 import { temporaryDirectories } from "./filesystem.ts";
-import { deferred, onExit } from "./async.ts";
+import { deferred } from "./async.ts";
 import { inspectDataset, writeDatasetReport } from "../examples/speculative-tool.ts";
 
 const directories = temporaryDirectories("pi-template-");
@@ -63,6 +59,7 @@ async function fixture(
 		tokensPerSecond: 4000,
 	});
 	const events: SpeculativeActionEvent<string>[] = [];
+	const previews: Parameters<ReturnType<typeof createSpeculativeActionHost>["previewActorCall"]>[0][] = [];
 	let host!: ReturnType<typeof createSpeculativeActionHost>;
 	let turn!: Parameters<typeof host.startTurn>[0];
 	let reuse = true;
@@ -82,6 +79,10 @@ async function fixture(
 			});
 			return {
 				...host,
+				previewActorCall: (input, signal) => {
+					previews.push(input);
+					return host.previewActorCall(input, signal);
+				},
 				startTurn: async (input, signal) => {
 					turn = input;
 					return host.startTurn(input, signal);
@@ -89,46 +90,21 @@ async function fixture(
 			};
 		},
 	});
-	const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
-	const resourceLoader = new DefaultResourceLoader({
-		cwd,
-		agentDir,
-		settingsManager,
-		noExtensions: true,
-		extensionFactories: [
-			(pi) => {
-				for (const tool of tools) registerSpeculativeTool(pi, tool);
-			},
-			extension,
-		],
-	});
-	await resourceLoader.reload();
-	const modelRuntime = await ModelRuntime.create({
-		authPath: path.join(agentDir, "auth.json"),
-		modelsPath: null,
-		refreshOnCreate: false,
-	});
-	modelRuntime.registerNativeProvider(provider.provider);
-	const { session } = await createAgentSession({
-		cwd,
-		agentDir,
-		model: provider.getModel(),
-		modelRuntime,
-		settingsManager,
-		resourceLoader,
-		sessionManager: SessionManager.inMemory(cwd),
-		tools: tools.map((tool) => tool.name),
-	});
-	await session.bindExtensions({
-		mode: "print",
-		onError: (error) => {
-			throw error;
+	const { session } = await createFixtureSession(cwd, agentDir, provider, tools.map((tool) => tool.name), [
+		(pi) => {
+			for (const tool of tools) registerSpeculativeTool(pi, tool);
 		},
-	});
+		extension,
+	]);
+	await session.bindExtensions(printMode);
 	let sequence = 0;
 	return {
 		cwd,
 		events,
+		previews,
+		ready: () => expect.poll(() => events.some((event) =>
+			event.type === "candidate" && event.state.status === "succeeded")).toBe(true),
+		runner: session.extensionRunner,
 		abort: () => session.abort(),
 		setReuse: (value: boolean) => {
 			reuse = value;
@@ -171,7 +147,7 @@ async function fixture(
 			expect(result.isError, JSON.stringify(result)).toBe(error);
 			return result;
 		},
-		dispose: async () => {
+		async [Symbol.asyncDispose]() {
 			try {
 				await session.abort();
 				await session.extensionRunner.emit({
@@ -190,6 +166,31 @@ const parameters = Type.Object({
 	factor: Type.Number(),
 	label: Type.String(),
 });
+test("SDK streaming delivers one complete preview per turn across escaped and nested JSON", async () => {
+	await using f = await fixture([inspectDataset], true);
+	const args = { path: "data/rows.json", title: 'a\\b"}', multiplier: 2, nested: [{ text: "[{" }] };
+	const toolCall = fauxToolCall(inspectDataset.name, args, { id: "stream" });
+	const partial = fauxAssistantMessage(toolCall);
+	const emit = (assistantMessageEvent: import("@earendil-works/pi-ai").AssistantMessageEvent) =>
+		f.runner.emit({ type: "message_update", message: partial, assistantMessageEvent });
+	const end = { type: "toolcall_end", contentIndex: 0, toolCall, partial } as const;
+	await f.runner.emitContext([]);
+	const json = JSON.stringify(args);
+	for (const delta of json.slice(0, -1))
+		await emit({ type: "toolcall_delta", contentIndex: 0, delta, partial });
+	expect(f.previews).toHaveLength(0);
+	await emit({ type: "toolcall_delta", contentIndex: 0, delta: "}", partial });
+	expect(f.previews).toMatchObject([{ id: "stream", tool: inspectDataset.name, args }]);
+	await emit(end);
+	expect(f.previews).toHaveLength(1);
+	await f.runner.emit({ type: "turn_end", turnIndex: 0, message: partial, toolResults: [] });
+	await f.runner.emitContext([]);
+	await emit(end);
+	expect(f.previews).toHaveLength(2);
+	expect(f.previews[1]).toMatchObject({ id: "stream", args });
+	expect(f.previews[1]!.turnID).not.toBe(f.previews[0]!.turnID);
+});
+
 test("public computeStep retains async binary results above one MiB using the configured byte budget", async () => {
 	let builds = 0;
 	const tool = defineSpeculativeTool({
@@ -222,21 +223,12 @@ test("public computeStep retains async binary results above one MiB using the co
 			return { content: [], details };
 		},
 	});
-	const f = await fixture([tool], false, {
+	await using f = await fixture([tool], false, {
 		subcomputation: { maxStepResultBytes: 3 * 1024 * 1024 },
 		filesystem: { chunkBytes: 16384 },
 	});
-	await using _cleanup = onExit(f.dispose);
-	expect((await f.execute(tool.name, { tag: "cold" })).details).toEqual({
-		tag: "cold",
-		bytes: 2 * 1024 * 1024,
-		first: 71,
-	});
-	expect((await f.execute(tool.name, { tag: "warm" })).details).toEqual({
-		tag: "warm",
-		bytes: 2 * 1024 * 1024,
-		first: 71,
-	});
+	for (const tag of ["cold", "warm"])
+		expect((await f.execute(tool.name, { tag })).details).toEqual({ tag, bytes: 2 * 1024 * 1024, first: 71 });
 	expect(builds).toBe(1);
 });
 
@@ -283,15 +275,10 @@ test.for([
 				return { content: [], details: { first, second } };
 			},
 		});
-		const f = await fixture([tool], true);
-		await using _cleanup = onExit(f.dispose);
+		await using f = await fixture([tool], true);
 		const result = await f.execute(tool.name, { text: "actual", output: "actual.txt" }, async (preview) => {
 			await preview({ text: "private", output: "discarded.txt" });
-			await expect
-				.poll(() => f.events.filter((event) => event.type === "candidate").map((event) => event.state), {
-					message: "transaction candidate must complete",
-				})
-				.toContainEqual(expect.objectContaining({ status: "succeeded" }));
+			await f.ready();
 			expect(stepBuilds).toBe(warm ? 2 : 1);
 			expect(computeBuilds).toBe(1);
 			expect(await readFile(path.join(f.cwd, target), "utf8").catch(() => undefined)).toBe(
@@ -339,13 +326,10 @@ test("a rejected outer mutation retains baseline steps after unrelated private w
 			return { content: [], details: result };
 		},
 	});
-	const f = await fixture([tool], true);
-	await using _cleanup = onExit(f.dispose);
+	await using f = await fixture([tool], true);
 	const result = await f.execute(tool.name, { output: "actual.txt" }, async (preview) => {
 		await preview({ output: "discarded.txt" });
-		await expect
-			.poll(() => f.events.some((event) => event.type === "candidate" && event.state.status === "succeeded"))
-			.toBe(true);
+		await f.ready();
 		expect(await readFile(path.join(f.cwd, "scratch.txt")).catch(() => undefined)).toBeUndefined();
 	});
 	expect(result.details).toBe(5);
@@ -415,13 +399,10 @@ test.each(["parent", "sibling"])("a dirty %s preserves clean nested steps after 
 			return { content: [], details: value };
 		},
 	});
-	const f = await fixture([tool], true);
-	await using _cleanup = onExit(f.dispose);
+	await using f = await fixture([tool], true);
 	const result = await f.execute(tool.name, { output: "actual.txt" }, async (preview) => {
 		await preview({ output: "discarded.txt" });
-		await expect
-			.poll(() => f.events.some((event) => event.type === "candidate" && event.state.status === "succeeded"))
-			.toBe(true);
+		await f.ready();
 	});
 	expect(result.details).toBe("[2,3]");
 	expect({ cleanBuilds, parentBuilds }).toEqual({ cleanBuilds: 1, parentBuilds: 2 });
@@ -487,77 +468,27 @@ test("registered templates share declared asynchronous children across tools", a
 			},
 		}),
 	);
-	const f = await fixture(tools);
-	await using _cleanup = onExit(f.dispose);
+	await using f = await fixture(tools);
 	const input = { path: "data/rows.json", factor: 2, label: "first" };
-	expect((await f.execute(tools[0]!.name, input)).details).toEqual({
-		total: 10,
-		label: "first",
-	});
-	const second = await f.execute(tools[1]!.name, input);
-	expect(second.details).toEqual({ total: 10, label: "first" });
-	expect({ loads, indexes, reports, effects }).toEqual({
-		loads: 1,
-		indexes: 1,
-		reports: 1,
-		effects: 2,
-	});
+	const check = async (tool: number, args: typeof input, total: number, counts: [loads: number, indexes: number, reports: number, effects: number]) => {
+		const result = await f.execute(tools[tool]!.name, args);
+		expect(result.details).toEqual({ label: args.label, total });
+		expect([loads, indexes, reports, effects]).toEqual(counts);
+		return result.details as { total: number };
+	};
+	await check(0, input, 10, [1, 1, 1, 1]);
+	const shared = await check(1, input, 10, [1, 1, 1, 2]);
 	expect(await readFile(path.join(f.cwd, "template_export.txt"), "utf8")).toBe("2");
-	(second.details as { total: number }).total = -1;
-	expect((await f.execute(tools[0]!.name, input)).details).toEqual({
-		total: 10,
-		label: "first",
-	});
-	expect({ loads, indexes, reports, effects }).toEqual({
-		loads: 1,
-		indexes: 1,
-		reports: 1,
-		effects: 3,
-	});
+	shared.total = -1;
+	await check(0, input, 10, [1, 1, 1, 3]);
 	const changed = { ...input, label: "second" };
-	expect((await f.execute(tools[1]!.name, changed)).details).toEqual({
-		total: 10,
-		label: "second",
-	});
-	expect({ loads, indexes, reports, effects }).toEqual({
-		loads: 1,
-		indexes: 1,
-		reports: 2,
-		effects: 4,
-	});
+	await check(1, changed, 10, [1, 1, 2, 4]);
 	changed.factor = 3;
-	expect((await f.execute(tools[0]!.name, changed)).details).toEqual({
-		total: 15,
-		label: "second",
-	});
-	expect({ loads, indexes, reports, effects }).toEqual({
-		loads: 1,
-		indexes: 2,
-		reports: 3,
-		effects: 5,
-	});
+	await check(0, changed, 15, [1, 2, 3, 5]);
 	await writeFile(path.join(f.cwd, input.path), "[5,7]");
-	expect((await f.execute(tools[0]!.name, changed)).details).toEqual({
-		total: 36,
-		label: "second",
-	});
-	expect({ loads, indexes, reports, effects }).toEqual({
-		loads: 2,
-		indexes: 3,
-		reports: 4,
-		effects: 6,
-	});
+	await check(0, changed, 36, [2, 3, 4, 6]);
 	f.setReuse(false);
-	expect((await f.execute(tools[0]!.name, changed)).details).toEqual({
-		total: 36,
-		label: "second",
-	});
-	expect({ loads, indexes, reports, effects }).toEqual({
-		loads: 3,
-		indexes: 4,
-		reports: 5,
-		effects: 7,
-	});
+	await check(0, changed, 36, [3, 4, 5, 7]);
 });
 
 test("cancelled registered work publishes no result and leaves subsequent calls usable", async () => {
@@ -591,8 +522,7 @@ test("cancelled registered work publishes no result and leaves subsequent calls 
 			return { content: [], details: result };
 		},
 	});
-	const f = await fixture([tool]);
-	await using _cleanup = onExit(f.dispose);
+	await using f = await fixture([tool]);
 	const cancelled = f.execute(tool.name, { value: 7 }, undefined, true);
 	await Promise.race([
 		entered.promise,
@@ -680,16 +610,11 @@ test.each(["observation", "workspace_mutation", "actor"] as const)(
 				return { content: [{ type: "text", text: value }], details: {} };
 			},
 		});
-		const f = await fixture([tool], true);
-		await using _cleanup = onExit(f.dispose);
+		await using f = await fixture([tool], true);
 		await f.execute(tool.name, { path: "data/rows.json" }, async (preview) => {
 			await preview();
 			if (effect !== "actor")
-				await expect
-					.poll(() =>
-						f.events.some((event) => event.type === "candidate" && event.state.status === "succeeded"),
-					)
-					.toBe(true);
+				await f.ready();
 			expect(await readFile(path.join(f.cwd, "effect.txt"), "utf8").catch(() => "missing")).toBe("missing");
 			expect(runs).toBe(effect === "actor" ? 0 : 1);
 		});
@@ -743,8 +668,7 @@ test("registered SDK tools route a learned transition through declared identitie
 		execute: async ({ fs }, input) => rows((await fs.readFile(input.path)).toString()),
 	});
 	const plans = vi.spyOn(store, "predictAfterBatch");
-	const f = await fixture([catalog, open], true, {}, store);
-	await using _cleanup = onExit(f.dispose);
+	await using f = await fixture([catalog, open], true, {}, store);
 	await f.execute(catalog.name, {});
 	await expect
 		.poll(() => plans.mock.results.flatMap((entry) => entry.value ?? []))

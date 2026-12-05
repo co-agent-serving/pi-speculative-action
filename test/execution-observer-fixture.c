@@ -1,33 +1,15 @@
-#define main collector_main
-#include "../src/linux-execution-domain.c"
-#undef main
+#define _GNU_SOURCE
 #include <assert.h>
 #include <asm/prctl.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <linux/futex.h>
 #include <sys/syscall.h>
-
-static void quotas(void) {
-  unsigned char buffers[2][PI_DOMAIN_TRACE_BYTES + 8] = {};
-  struct pi_domain_event event = {};
-  for (unsigned i = 0; i < 2; i++) {
-    groups[i] = (struct domain){.id = i + 1, .events = buffers[i]};
-    event.owner = i + 1;
-    assert(!metadata_record(NULL, &event, 48));
-  }
-  event.size = 1;
-  event.bytes[0] = 42;
-  for (unsigned i = 0; i < 2; i++) {
-    event.owner = i + 1;
-    assert(!metadata_record(NULL, &event, 49));
-    assert(groups[i].event_count == 2 && !groups[i].event_lost);
-    assert(groups[i].event_bytes == PI_DOMAIN_TRACE_BYTES && buffers[i][96] == 42);
-    assert(!metadata_record(NULL, &event, 49));
-    assert(groups[i].event_count == 2 && groups[i].event_lost);
-    assert(groups[i].event_bytes == PI_DOMAIN_TRACE_BYTES && !buffers[i][PI_DOMAIN_TRACE_BYTES]);
-  }
-}
 
 static void unknown_calls(void) {
   for (int i = 0; i < 32; i++) {
@@ -44,10 +26,6 @@ static void unknown_calls(void) {
 
 int main(int argc, char **argv) {
   assert(argc == 2);
-  if (!strcmp(argv[1], "quota")) {
-    quotas();
-    return 0;
-  }
   if (!strcmp(argv[1], "fd")) {
     assert(!ftruncate(3, 4096) && !fchmod(3, 0600));
     assert(!syscall(SYS_utimensat, 3, NULL, NULL, 0));

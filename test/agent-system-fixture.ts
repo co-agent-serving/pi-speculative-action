@@ -18,11 +18,6 @@ type SystemEvent<Type extends SpeculativeActionEvent<string>["type"]> = Extract<
 	{ type: Type }
 >;
 
-export const idleResources = (cpuCount: number) => ({
-	initial: { cpuCount, idleCpuCount: cpuCount },
-	sample: () => new Promise<never>(() => {}),
-});
-
 export const resourceWorld = (semantics = PI_ACTION_SEMANTICS, maxBytes = () => 1024 * 1024) =>
 	createResourceSnapshotExecutionWorld(semantics, { maxBytes });
 
@@ -114,9 +109,7 @@ export function systemHost(
 		get actors(): SystemEvent<"actor_action">[] {
 			return ofType("actor_action");
 		},
-		get predictions(): SystemEvent<"prediction">[] {
-			return ofType("prediction");
-		},
+		[Symbol.asyncDispose]: () => host.dispose(),
 		start: (id = "first") =>
 			host.startTurn({
 				turnID: (turnID = id),

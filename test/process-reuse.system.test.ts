@@ -1,7 +1,6 @@
-import { writeFile } from "node:fs/promises";
-import * as filesystem from "node:fs/promises";
+import { appendFile, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
 import { sha256Digest } from "../src/process-reuse.ts";
 import {
@@ -11,29 +10,46 @@ import {
 	hashExecutableFile,
 	settledFilesystemStat,
 } from "../src/filesystem-evidence.ts";
-import { executionRecords, observeExecution, traceTail, writesWithin } from "../src/execution-observer.ts";
+import * as observer from "../src/execution-observer.ts";
+import os from "node:os";
+import { loadOutputEvents } from "../src/linux-process-effects.ts";
+import { systemHost } from "./agent-system-fixture.ts";
+import { createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture.ts";
+import { executionRecords, observeExecution, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
+import { disposable, gated } from "./async.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 import { effectCommitFailure } from "../src/execution-world.ts";
 import {
 	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
+	ProcessReusePlanner,
+	captureAbsenceDependency,
+	captureFileDependency,
+	validateDynamicDependencyCertificate,
 	ProvenanceCertificateStore,
+	digestObject,
+	processWeakKey,
 	sealProcessCertificate,
 	type ProcessResultRecord,
 } from "../src/process-reuse.ts";
 import { forkedProcessScheduling } from "../src/process-context.mjs";
 import { PROCESS_CERTIFICATE } from "./process-fixture.ts";
 
-vi.mock("node:fs/promises", { spy: true });
 const directories = temporaryDirectories("pi-reuse-system-");
-const cleanup: (() => unknown)[] = [];
+const contract = { sink: "buffered" as const, orderedJournal: true, transactionalEffects: true };
 afterEach(async () => {
-	await Promise.all(cleanup.splice(0).map((close) => close()));
 	vi.restoreAllMocks();
 	await directories.dispose();
 });
 
-test("rejects malformed process exit outcomes at the public certificate boundary", () => {
+test("only complete exit outcomes can be published and recovered from the process store", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	const planner = new ProcessReusePlanner({ store });
+	const publish = async (exit: unknown) => planner.publishCompleted(sealProcessCertificate({
+		...PROCESS_CERTIFICATE, result: { ...PROCESS_CERTIFICATE.result, exit } as ProcessResultRecord,
+	}));
+	const request = { weakKey: PROCESS_CERTIFICATE.weakKey, executablePath: PROCESS_CERTIFICATE.prototype.executablePath,
+		contract };
 	for (const exit of [
 		{ kind: "code", code: -1 },
 		{ kind: "code", code: 256 },
@@ -42,19 +58,26 @@ test("rejects malformed process exit outcomes at the public certificate boundary
 		{ kind: "signal", signal: 9 },
 		{ kind: "unknown", code: 0 },
 	])
-		expect(() =>
-			sealProcessCertificate({
-				...PROCESS_CERTIFICATE,
-				result: { ...PROCESS_CERTIFICATE.result, exit } as ProcessResultRecord,
-			}),
-		).toThrow("invalid process exit outcome");
+		await expect(publish(exit)).rejects.toThrow("invalid process exit outcome");
+	expect(await planner.plan(request)).toMatchObject({ kind: "miss" });
+	expect((await store.stats()).certificates).toBe(0);
+	for (const exit of [{ kind: "code", code: 255 }, { kind: "signal", signal: 64, coreDumped: true }]) {
+		expect(await publish(exit)).toBe(true);
+		const plan = await planner.plan(request);
+		try {
+			expect(plan).toMatchObject({ kind: "completed_replay", certificate: { result: { exit } } });
+		} finally {
+			if (plan.kind === "completed_replay") await plan.artifacts.dispose();
+		}
+		await store.clear();
+	}
 });
 
 function executionTrace() {
 	const frames: Buffer[] = [];
 	const native = executionRecords(() => frames.splice(0), "/private");
 	const tail = traceTail(native, "/work");
-	cleanup.push(() => tail[Symbol.asyncDispose]());
+	onTestFinished(() => tail[Symbol.asyncDispose]());
 	let id = 0;
 	let stamp = 0;
 	const frame = (kind: number, key: number, data: Buffer, pid = 101) => {
@@ -104,9 +127,75 @@ function executionTrace() {
 		frame(14, ++id, Buffer.concat([head, Buffer.from(name + "\0")]), pid);
 	};
 	const exit = (pid = 101) => frame(15, ++id, Buffer.alloc(4), pid);
-	return { frame, tail, begin, finish, image, exit };
+	return { frame, frames, source: native, tail, begin, finish, image, exit };
 }
 
+/** Feed additional fault evidence into the native Actor, preserving its entire observed execution. */
+async function verifyActorDenial(fault: ExecutionObservation, reason: string) {
+	if (process.platform !== "linux") return;
+	await using fixture = disposable(await createLinuxProcessBenchmark("pi-wire-refusal-", "in_memory", {}, os.homedir()));
+	await using host = disposable(systemHost(fixture.workspace, [fixture.tool], {
+		executionWorlds: [fixture.world],
+		config: { processReuse: { replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"] } },
+		resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
+	}, { enabled: false, prepareObservedOperations: false }));
+	const observe = observer.observeExecution;
+	const injected = vi.spyOn(observer, "observeExecution").mockImplementation(async (...args) => {
+		const native = await observe(...args);
+		return {
+			...native, complete: native.complete && fault.complete,
+			incompleteReasons: [...native.incompleteReasons, ...fault.incompleteReasons],
+			taints: [...native.taints, ...fault.taints], paths: [...native.paths, ...fault.paths],
+			written: [...native.written ?? [], ...fault.written ?? []],
+			metadataChanges: [...native.metadataChanges ?? [], ...fault.metadataChanges ?? []],
+		};
+	});
+	try {
+		await fixture.prepare();
+		await host.start();
+		for (let iteration = 0; iteration < 2; iteration++)
+			expect(textOutput(await host.execute("bash", { command: "printf native" }))).toBe("native");
+		expect(fixture.backend.actorMetrics()).toMatchObject({
+			wholeCommandPublished: 0, wholeCommandHits: 0, lastError: expect.stringContaining(reason),
+		});
+	} finally {
+		injected.mockRestore();
+	}
+}
+/** External read-only worker fixture. Its only filesystem input is its installed image. */
+async function consumeObservedProcess(image: string, observed: ExecutionObservation) {
+	expect(observed.paths).toEqual([{ path: image, role: "executable" }]);
+	for (const effects of [observed.written, observed.external, observed.locks, observed.metadataChanges])
+		expect(effects ?? []).toHaveLength(0);
+	const root = await directories.create();
+	const executable = path.join(root, "program");
+	await writeFile(executable, "wire fixture");
+	const { dependency } = await captureFileDependency(executable, image, "executable");
+	await using store = disposable(new ProvenanceCertificateStore(path.join(root, "receipts")));
+	const planner = new ProcessReusePlanner({ store });
+	const journal = await Promise.all((observed.output ?? []).map(async ({ fd, data }, sequence) => ({
+		kind: "output" as const, sequence, fd, data: await store.artifacts.put(data),
+	})));
+	const prototype = { ...PROCESS_CERTIFICATE.prototype, executablePath: image, executableDigest: dependency.contentDigest };
+	const certificate = sealProcessCertificate({
+		...PROCESS_CERTIFICATE, prototype, dependencyCertificate: {
+			complete: observed.complete, dependencies: [dependency], taints: observed.taints,
+		},
+		result: { ...PROCESS_CERTIFICATE.result, streamMetadataObserved: observed.streamMetadataObserved, journal },
+	});
+	const accepted = ["clock", "random"] as const;
+	return await withSpeculativeConfig(resolveSpeculativeConfig({ processReuse: { replayAcceptedTaints: [...accepted] } }), async () => {
+		const published = await planner.publishCompleted(certificate, accepted);
+		const plan = await planner.plan({
+			weakKey: certificate.weakKey, executablePath: image,
+			contract,
+			validation: { acceptedTaints: [...accepted], resolvePath: name => name === image ? executable : undefined },
+		});
+		if (plan.kind !== "completed_replay") return { published, served: false };
+		await using artifacts = disposable(plan.artifacts);
+		return { published, served: true, output: loadOutputEvents(artifacts, plan.certificate.result.journal) };
+	});
+}
 test("attributes domain-interned syscalls to each image that uses them", async () => {
 	const { tail, frame, image, exit } = executionTrace();
 	image("/tools/launcher");
@@ -127,6 +216,7 @@ test("attributes domain-interned syscalls to each image that uses them", async (
 	expect(result.complete, result.incompleteReasons.join(",")).toBe(true);
 	expect(result.taints).toContain("unsupported_syscall");
 	expect(result.unsupportedSyscalls).toEqual(["mprotect", "syscall_70000", "syscall_70001"]);
+	expect(await consumeObservedProcess("/tools/child", result)).toEqual({ published: false, served: false });
 });
 
 test("matches the observed uname bytes against the replay platform", async () => {
@@ -142,12 +232,16 @@ test("matches the observed uname bytes against the replay platform", async () =>
 	exit();
 	const observe = (platformFingerprint: string) =>
 		observeExecution(tail, "/tools/shell", "/work", { platformFingerprint });
-	expect((await observe(sha256Digest(uts))).taints).not.toContain("unsupported_syscall");
+	const exact = await observe(sha256Digest(uts));
+	expect(exact.taints).not.toContain("unsupported_syscall");
+	expect(await consumeObservedProcess("/tools/shell", exact)).toMatchObject({ published: true, served: true });
 	uts[65] = 1;
-	expect((await observe(sha256Digest(uts))).unsupportedSyscalls).toEqual(["uname"]);
+	const different = await observe(sha256Digest(uts));
+	expect(different.unsupportedSyscalls).toEqual(["uname"]);
+	expect(await consumeObservedProcess("/tools/shell", different)).toEqual({ published: false, served: false });
 });
 
-test.for([false, true])("resolves fd writes when the broker confirms the open later (read early=%s)", async (early) => {
+test.for([false, true])("resolves fd writes when the broker confirms the open later (read early=%s)", { timeout: 60000 }, async (early) => {
 	const { tail, frame, image, begin, finish, exit } = executionTrace();
 	image("/tools/writer");
 	const opening = begin(257, 0x1021, [-100, 0, 0], ["marker"]);
@@ -174,11 +268,12 @@ test.for([false, true])("resolves fd writes when the broker confirms the open la
 	expect(observation.complete, observation.incompleteReasons.join(",")).toBe(true);
 	expect(observation.written).toEqual(["marker"]);
 	expect(observation.taints).not.toContain("untracked_fd");
+	await verifyActorDenial(observation, "unsealed_writes");
 });
 
 test.for([
 	[77, "ftruncate"], [91, "fchmod"], [93, "fchown"], [280, "utimensat"], [9, "mmap"],
-] as const)("requires a resolved path for a successful inherited fd mutation (%s)", async ([nr]) => {
+] as const)("requires a resolved path for a successful inherited fd mutation (%s)", { timeout: 60000 }, async ([nr]) => {
 	const { tail, image, begin, finish, exit } = executionTrace();
 	image("/tools/writer");
 	const layout = nr === 9 ? 0x5001 : nr === 280 ? 0x1021 : 0x1001;
@@ -200,6 +295,7 @@ test.for([
 	expect(after.complete).toBe(false);
 	expect(after.taints).toContain("untracked_fd");
 	expect(after.incompleteReasons).toEqual(["unresolved_fd_write"]);
+	await verifyActorDenial(after, "unresolved_fd_write");
 });
 
 test.for([undefined, "/tmp/other/socket", "/tmp/pi-step-test/socket"])(
@@ -217,6 +313,7 @@ test.for([undefined, "/tmp/other/socket", "/tmp/pi-step-test/socket"])(
 		const observation = await observeExecution(tail, "/tools/client", "/work", { controlledSocket });
 		const authenticated = controlledSocket === "/tmp/pi-step-test/socket";
 		expect(observation.taints.includes("network")).toBe(!authenticated);
+		expect(await consumeObservedProcess("/tools/client", observation)).toMatchObject({ published: authenticated, served: authenticated });
 		if (authenticated) {
 			expect(observation.complete, observation.incompleteReasons.join(",")).toBe(true);
 			expect(observation.paths.some((input) => input.path.includes("pi-step-test"))).toBe(false);
@@ -240,7 +337,7 @@ test("distinguishes adding a sibling from removing and restoring a pathname bind
 
 	image("/tools/parent");
 	image("/tools/child", 102);
-	const child = traceTail(tail, "/work", { execution: { pid: 102, start: 1 } });
+	await using child = traceTail(tail, "/work", { execution: { pid: 102, start: 1 } });
 	finish(begin(257, 0x1021, [-100, 0, 65], ["foreign"]), 5);
 	const data = Buffer.alloc(70_000, "x");
 	const writing = begin(1, 0x1001, [1, 0, data.length], [], 21, 102);
@@ -261,7 +358,8 @@ test("distinguishes adding a sibling from removing and restoring a pathname bind
 	expect(observation.written).toEqual(["owned"]);
 	expect((await child.read()).unsafe).toBe(false);
 	expect(writesWithin(child.writes, new Set(["/work/foreign"]), 0, Infinity)).toBe(false);
-});
+	await verifyActorDenial(observation, "unsealed_writes");
+}, 60000);
 
 test.each([
 	{ reason: "unmodeled_metadata:getdents64:101" },
@@ -306,7 +404,9 @@ test.each([
 			expect(observed.complete).toBe(false);
 			expect(observed.taints).toContain("trace_incomplete");
 		}
+		await verifyActorDenial(observed, metadata ? "metadata_changed" : reason);
 	},
+	60000,
 );
 
 test("keeps lookup errno, cwd and the forked child's exit proof in one journal", async () => {
@@ -332,7 +432,31 @@ test("keeps lookup errno, cwd and the forked child's exit proof in one journal",
 			{ path: "/work/inside/absent", role: "input", lookupFailure: "ENOENT" },
 		]),
 	);
-});
+	const root = await directories.create();
+	const resolve = (name: string) => path.join(root, name.slice(1));
+	const regular = "/work/inside/subdirectory/regular";
+	await mkdir(path.dirname(resolve(regular)), { recursive: true });
+	await writeFile(resolve(regular), "blocks traversal");
+	const negative = complete.paths.filter(input => input.role !== "metadata" && input.lookupFailure);
+	const absent = negative.find(input => input.path.endsWith("/absent"))!;
+	const absentProof = await captureAbsenceDependency(resolve(absent.path), absent.path, false);
+	if (!absentProof) throw new Error("expected a missing file");
+	const blocked = negative.find(input => input.path.endsWith("/regular/missing"))!;
+	const blocker = path.posix.dirname(blocked.path);
+	const { dependency: blockerProof } = await captureFileDependency(resolve(blocker), blocker, "input");
+	const validateReceipts = () => validateDynamicDependencyCertificate({
+		complete: true, dependencies: [absentProof, blockerProof], taints: [],
+	}, { resolvePath: resolve });
+	expect((await validateReceipts()).status).toBe("valid");
+	await writeFile(resolve(absent.path), "now present");
+	expect(await validateReceipts()).toMatchObject({ status: "stale", changed: [absent.path] });
+	await unlink(resolve(absent.path));
+	await unlink(resolve(blocker));
+	await mkdir(resolve(blocker));
+	await writeFile(resolve(blocked.path), "now reachable");
+	expect((await validateReceipts()).status).not.toBe("valid");
+	await verifyActorDenial(pending, "process_exit_unproven:102");
+}, 60000);
 
 test("marks a successful unmodeled file ioctl as unsupported even when it returns a value", async () => {
 	const { tail, begin, finish, image, exit } = executionTrace();
@@ -342,6 +466,7 @@ test("marks a successful unmodeled file ioctl as unsupported even when it return
 	const observation = await observeExecution(tail, "/tools/device", "/work");
 	expect(observation.taints).toContain("unsupported_syscall");
 	expect(observation.unsupportedSyscalls).toEqual(["ioctl"]);
+	expect(await consumeObservedProcess("/tools/device", observation)).toEqual({ published: false, served: false });
 	expect((await tail.read()).unsafe).toBe(true);
 });
 
@@ -363,42 +488,39 @@ test("uses the kernel order and returned length for writes through output aliase
 		outputEndpoints: ["socket:[21]", "socket:[23]"],
 	});
 	expect(result.complete).toBe(true);
-	expect(result.output?.map(({ fd, data }) => [fd, data.toString()])).toEqual([
+	const delivered = await consumeObservedProcess("/tools/emit", result);
+	expect(delivered).toMatchObject({ published: true, served: true });
+	expect(delivered.output?.map(({ fd, data }) => [fd, data.toString()])).toEqual([
 		[1, "one"],
 		[2, "two"],
 		[1, "three"],
 	]);
 });
 
-test("decodes split frames and revokes every retained record on an exhausted journal", () => {
-	const exit = Buffer.alloc(56);
-	exit.writeBigUInt64LE(1n, 8);
-	exit.writeBigUInt64LE(1n, 24);
-	exit.writeBigUInt64LE(15n, 32);
-	exit.writeUInt32LE(4, 40);
-	const chunks = [exit.subarray(0, 9), exit.subarray(9, 49), exit.subarray(49), exit];
-	const records = executionRecords(() => chunks.splice(0));
-	withSpeculativeConfig(resolveSpeculativeConfig({ processReuse: { maxTraceRecords: 2 } }), () => {
-		records.read();
-		expect(records.journal.map((record) => record.name)).toEqual(["terminated", "terminated"]);
-		chunks.push(exit);
-		expect(() => records.read()).toThrow("execution_record_limit");
-		expect(records.journal).toHaveLength(0);
-		expect(() => records.inputs).toThrow("execution_record_limit");
-		expect(() => records.read()).toThrow("execution_record_limit");
+test.for(["quota", "orphan", "truncated"])("consumes a fragmented exit then rejects all observations after %s", async (fault) => {
+	const { image, exit, frame, frames, source, tail } = executionTrace();
+	image("/child");
+	exit();
+	const packet = frames.pop()!;
+	frames.push(packet.subarray(0, 9), packet.subarray(9, 49), packet.subarray(49));
+	await withSpeculativeConfig(resolveSpeculativeConfig({ processReuse: { maxTraceRecords: fault === "quota" ? 2 : 4 } }), async () => {
+		const observe = () => observeExecution(tail, "/child", "/work");
+		const whole = await observe();
+		expect(whole).toMatchObject({ complete: true, tracedProcesses: 1 });
+		expect(await consumeObservedProcess("/child", whole)).toMatchObject({ published: true, served: true });
+		if (fault === "quota") exit();
+		else {
+			frame(20, 9, Buffer.alloc(0));
+			if (fault === "truncated") frames.push(frames.pop()!.subarray(0, 47));
+		}
+		const diagnostic = fault === "quota" ? "execution_record_limit"
+			: fault === "orphan" ? "no matching entry" : "truncated execution record";
+		const consume = async () => consumeObservedProcess("/child", await observe());
+		await expect(consume()).rejects.toThrow(diagnostic);
+		expect(source.journal).toHaveLength(0);
+		expect(() => source.inputs).toThrow(diagnostic);
+		await expect(consume()).rejects.toThrow(diagnostic);
 	});
-});
-
-test("rejects orphan and truncated binary records before they can qualify an execution", () => {
-	const orphan = Buffer.alloc(48);
-	orphan.writeBigUInt64LE(1n, 8);
-	orphan.writeBigUInt64LE(1n, 24);
-	orphan.writeBigUInt64LE(20n, 32);
-	for (const bytes of [orphan, orphan.subarray(0, 47)]) {
-		const records = executionRecords(() => [bytes]);
-		expect(() => records.read()).toThrow();
-		expect(() => records.read()).toThrow();
-	}
 });
 
 test("keeps file admission and change detection after a digest is cached", async () => {
@@ -415,7 +537,7 @@ test("keeps file admission and change detection after a digest is cached", async
 	});
 	if (process.platform === "linux") {
 		const alias = `${input}-alias`;
-		await filesystem.symlink(input, alias);
+		await symlink(input, alias);
 		await expect(captureFileDigest(alias)).rejects.toThrow("not_regular_file");
 		expect(await hashExecutableFile(alias)).toBe(`sha256:${captured.hash}`);
 	}
@@ -427,8 +549,52 @@ test("keeps file admission and change detection after a digest is cached", async
 	);
 });
 
-test("a whole handoff waits for all child claims and only retries recoverable commits", async () => {
-	const owner = new ProcessHandoffOwnership();
+async function publishOutput(
+	store: ProvenanceCertificateStore, registry: ProcessHandoffRegistry, text: string,
+) {
+	const data = await store.artifacts.put(text);
+	const certificate = sealProcessCertificate({
+		...PROCESS_CERTIFICATE,
+		prototype: { ...PROCESS_CERTIFICATE.prototype, argvDigest: sha256Digest(text) },
+		result: { ...PROCESS_CERTIFICATE.result, journal: [{ kind: "output", sequence: 0, fd: 1, data }] },
+	});
+	const scope = { sessionID: "s1", turnID: "t1" };
+	const key = certificate.weakKey;
+	const work = await registry.acquire({
+		key, scope, lookup: async () => undefined,
+		producer: { executablePath: certificate.prototype.executablePath, ownership: new ProcessHandoffOwnership() },
+	});
+	if (work.kind !== "work") throw new Error("expected a new producer");
+	expect(await registry.publish(key, work.work, certificate)).toBe(true);
+	const planner = new ProcessReusePlanner({ store });
+	return async (onValidate?: () => Promise<void>) => {
+		const hit = await registry.acquire({
+			key, scope, join: false,
+			lookup: async (candidates, _excluded, artifacts) => {
+				if (!candidates?.length) return;
+				await onValidate?.();
+				const plan = await planner.plan({
+					weakKey: key, executablePath: certificate.prototype.executablePath,
+					contract,
+					live: { certificate: candidates, acceptedTaints: [], artifacts },
+				});
+				if (plan.kind === "completed_replay") return plan;
+			},
+		});
+		if (hit.kind !== "hit" || !hit.producer) throw new Error("expected a validated live handoff");
+		const event = hit.plan.certificate.result.journal[0];
+		if (event?.kind !== "output") throw new Error("expected a buffered output");
+		return { owner: hit.producer.ownership, output: hit.plan.artifacts.read(event.data), settle: hit.settle };
+	};
+}
+
+test("shared child claims hold a replayed whole output until exactly one sink commit succeeds", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
+	const sink = path.join(await directories.create(), "stdout");
+	await writeFile(sink, "");
+	const consume = await publishOutput(store, registry, "42");
+	const { owner, output, settle } = await consume();
 	const first = owner.claimChild()!;
 	const second = owner.claimChild()!;
 	first(false);
@@ -440,32 +606,54 @@ test("a whole handoff waits for all child claims and only retries recoverable co
 			throw effectCommitFailure(new Error("stale"), "recoverable");
 		}),
 	).rejects.toThrow();
-	const result = Promise.withResolvers<number>();
-	const apply = vi.fn(() => result.promise);
+	expect(await readFile(sink, "utf8")).toBe("");
+	const result = Promise.withResolvers<void>();
+	const apply = async () => {
+		await result.promise;
+		await appendFile(sink, output);
+		return Number(output.toString());
+	};
 	const runs = [owner.commit(apply), owner.commit(apply)];
 	expect(owner.claimChild()).toBeUndefined();
 	expect(owner.pendingWhole).toBeDefined();
-	result.resolve(42);
+	result.resolve();
 	expect(await Promise.all(runs)).toEqual([42, 42]);
-	expect(apply).toHaveBeenCalledTimes(1);
+	expect(await readFile(sink, "utf8")).toBe("42");
 	expect(owner.pendingWhole).toBeUndefined();
 	expect(owner.wholeClaimed).toBe(true);
-	const partial = new ProcessHandoffOwnership();
-	partial.claimChild()!(true);
-	await expect(partial.commit(apply)).rejects.toThrow("partially consumed");
+	settle?.(true);
+	const partial = await (await publishOutput(store, registry, "partial"))();
+	partial.owner.claimChild()!(true);
+	await expect(partial.owner.commit(apply)).rejects.toThrow("partially consumed");
+	expect(await readFile(sink, "utf8")).toBe("42");
+	partial.settle?.(false);
 });
 
-test("verifies sched_getparam, sched_getscheduler, reset-on-fork inheritance, and pins validating handoffs against eviction", async () => {
+test("a consumer with the inherited scheduling context finds its producer's persisted stdout", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	const planner = new ProcessReusePlanner({ store });
 	const base = { cpus: "0", memoryNodes: "0" };
-	expect([0x40000003, 0x40000000, 0x40000001, 0x40000002].map((policy) =>
-		forkedProcessScheduling({ ...base, policy, priority: policy & 3 ? 10 : 0, nice: -5 }),
-	)).toEqual([
-		{ ...base, policy: 3, priority: 0, nice: 0 },
-		{ ...base, policy: 0, priority: 0, nice: 0 },
-		{ ...base, policy: 0, priority: 0, nice: 0 },
-		{ ...base, policy: 0, priority: 0, nice: 0 },
-	]);
+	for (const policy of [0x40000003, 0x40000000, 0x40000001, 0x40000002]) {
+		const parent = { ...base, policy, priority: policy & 3 ? 10 : 0, nice: -5 };
+		const prototype = { ...PROCESS_CERTIFICATE.prototype, argvDigest: sha256Digest(String(policy)),
+			processContextDigest: digestObject(forkedProcessScheduling(parent)) };
+		const data = await store.artifacts.put(String(policy));
+		await planner.publishCompleted(sealProcessCertificate({ ...PROCESS_CERTIFICATE, prototype,
+			result: { ...PROCESS_CERTIFICATE.result, journal: [{ sequence: 0, kind: "output", fd: 1, data }] } }));
+		const effective = { ...base, policy: policy === 0x40000003 ? 3 : 0, priority: 0, nice: 0 };
+		const consume = (state: typeof parent) => planner.plan({
+			weakKey: processWeakKey({ ...prototype, processContextDigest: digestObject(state) }),
+			executablePath: prototype.executablePath, contract,
+		});
+		expect(await consume(parent)).toMatchObject({ kind: "miss" });
+		const plan = await consume(effective);
+		if (plan.kind !== "completed_replay") throw new Error("inherited scheduling context did not match");
+		await using artifacts = disposable(plan.artifacts);
+		expect(artifacts.read(data).toString()).toBe(String(policy));
+	}
+});
 
+test("observed scheduler requests determine which process results can be published", async () => {
 	for (const [nr, targetPid, result, lock, scheduling, childPid, expected] of [
 		[143, 0, 0, 0, { policy: 0, priority: 0 }, 101, ["clock", "random"]],
 		[145, 0, 3, -1, { policy: 3, priority: 0 }, 101, ["clock", "random"]],
@@ -489,47 +677,24 @@ test("verifies sched_getparam, sched_getscheduler, reset-on-fork inheritance, an
 		exit(101);
 		const observed = await observeExecution(tail, "/usr/bin/python3", "/work", { scheduling });
 		expect(observed.taints).toEqual([...expected]);
-	}
-
-	const store = new ProvenanceCertificateStore(await directories.create());
-	const registry = new ProcessHandoffRegistry(store, 1024 * 1024);
-	registry.configure(1);
-	cleanup.push(() => registry.dispose(), () => store.dispose());
-	const scope = { sessionID: "s1", turnID: "t1" };
-	const keyA = sha256Digest("key-a");
-	const keyB = sha256Digest("key-b");
-	const publishOne = async (key: typeof keyA, code: number) => {
-		const work = await registry.acquire({
-			key,
-			scope,
-			producer: { executablePath: "/bin/echo", ownership: new ProcessHandoffOwnership() },
-			lookup: async () => undefined,
+		const replayable = expected.every((taint) => taint === "clock" || taint === "random");
+		expect(await consumeObservedProcess("/usr/bin/python3", observed)).toMatchObject({
+			published: replayable, served: replayable,
 		});
-		expect(work.kind).toBe("work");
-		if (work.kind === "work")
-			await registry.publish(key, work.work, {
-				...PROCESS_CERTIFICATE,
-				result: { ...PROCESS_CERTIFICATE.result, exit: { kind: "code", code } },
-			});
-	};
-	await publishOne(keyA, 0);
-	const lookupEntered = Promise.withResolvers<void>();
-	const lookupContinue = Promise.withResolvers<void>();
-	const acquiringA = registry.acquire({
-		key: keyA,
-		scope,
-		join: false,
-		lookup: async (candidates) => {
-			if (!candidates?.length) return undefined;
-			lookupEntered.resolve();
-			await lookupContinue.promise;
-			return { certificate: candidates[0]! };
-		},
-	});
-	await lookupEntered.promise;
-	await publishOne(keyB, 1);
-	lookupContinue.resolve();
+	}
+});
+
+test("a consumer can deliver verified output when a competing handoff fills the cache during validation", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
+	registry.configure(1);
+	const consumeA = await publishOutput(store, registry, "first");
+	const lookup = gated();
+	const acquiringA = consumeA(lookup.wait);
+	await lookup.entered;
+	await publishOutput(store, registry, "second");
+	lookup.release();
 	const hitA = await acquiringA;
-	expect(hitA.kind).toBe("hit");
-	if (hitA.kind === "hit") hitA.settle?.(true);
+	expect(hitA.output.toString()).toBe("first");
+	hitA.settle?.(true);
 });

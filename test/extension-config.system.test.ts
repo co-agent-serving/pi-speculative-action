@@ -1,13 +1,7 @@
+import { createFixtureSession, printMode } from "../bench/sdk-session.ts";
 import path from "node:path";
 import { writeFile } from "node:fs/promises";
 import { fauxProvider } from "@earendil-works/pi-ai";
-import {
-	createAgentSession,
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
-} from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, test, vi } from "vitest";
 import { createSpeculativeActionExtension } from "../src/extension.ts";
 import { createSpeculativeActionHost } from "../src/agent-integration.ts";
@@ -48,39 +42,10 @@ test("extension storage GC retains accepted clock certificates and setSettings r
 			return createSpeculativeActionHost(id, options);
 		},
 	});
-	const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
-	const loader = new DefaultResourceLoader({
-		cwd,
-		agentDir,
-		settingsManager,
-		noExtensions: true,
-		extensionFactories: [extension],
-	});
-	await loader.reload();
 	const actor = fauxProvider({ provider: "config-test", models: [{ id: "actor" }] });
-	const modelRuntime = await ModelRuntime.create({
-		authPath: path.join(agentDir, "auth.json"),
-		modelsPath: null,
-		refreshOnCreate: false,
-	});
-	modelRuntime.registerNativeProvider(actor.provider);
-	const { session } = await createAgentSession({
-		cwd,
-		agentDir,
-		model: actor.getModel(),
-		modelRuntime,
-		settingsManager,
-		resourceLoader: loader,
-		sessionManager: SessionManager.inMemory(cwd),
-		tools: ["read"],
-	});
+	const { session } = await createFixtureSession(cwd, agentDir, actor, ["read"], [extension]);
 	try {
-		await session.bindExtensions({
-			mode: "print",
-			onError: (error) => {
-				throw error;
-			},
-		});
+		await session.bindExtensions(printMode);
 		const certificate = sealProcessCertificate({
 			...PROCESS_CERTIFICATE,
 			dependencyCertificate: { ...PROCESS_CERTIFICATE.dependencyCertificate, taints: ["clock"] },

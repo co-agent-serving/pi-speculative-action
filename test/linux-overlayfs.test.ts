@@ -1,7 +1,7 @@
 import { readText } from "./filesystem.ts";
 import { execHostText } from "../src/primitives.ts";
 import { onExit } from "./async.ts";
-import { chmod, link, mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -101,12 +101,22 @@ describe("Linux OverlayFS workspace substrate", () => {
 	);
 });
 
-it("closing the OverlayFS registry invalidates a probe already in flight", async () => {
+it("closing the driver during mount admission leaves the private directory empty and lower files intact", async () => {
+	const root = await mkdtemp(path.join(os.tmpdir(), "pi-overlay-admission-"));
+	await using _cleanup = onExit(() => rm(root, { recursive: true, force: true }));
+	const lowerRoot = path.join(root, "lower");
+	const privateRoot = path.join(root, "private");
+	await Promise.all([mkdir(lowerRoot), mkdir(privateRoot)]);
+	await writeFile(path.join(lowerRoot, "original"), "private input");
 	const registry = new LinuxOverlayfsCapabilityRegistry();
-	const probe = registry.capability({
-		overlayfsBinary: path.join(os.tmpdir(), "absent-pi-overlayfs-binary"),
-	});
+	const mount = () => mountLinuxOverlayfs({
+		lowerRoot, privateRoot, capabilityRegistry: registry,
+		options: { overlayfsBinary: path.join(root, "absent-overlayfs") },
+	}).then((mounted) => mounted.close());
+	const pending = mount();
 	registry.dispose();
-	await expect(probe).rejects.toThrow("registry is disposed");
-	await expect(registry.capability()).rejects.toThrow("registry is disposed");
+	await expect(pending).rejects.toThrow("registry is disposed");
+	await expect(mount()).rejects.toThrow("registry is disposed");
+	expect(await readdir(privateRoot)).toEqual([]);
+	expect(await readText(lowerRoot, "original")).toBe("private input");
 });

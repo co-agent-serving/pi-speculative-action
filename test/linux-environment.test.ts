@@ -9,6 +9,7 @@ import {
 	WorkspaceSandboxService,
 } from "../src/workspace-sandbox.ts";
 import { inspectLinuxEnvironment, privateReplay } from "../src/linux-process-backend.ts";
+import { sandboxPolicyArguments } from "../src/linux-process-effects.ts";
 import {
 	executionDomainCollector,
 	executionDomainProof,
@@ -17,6 +18,14 @@ import {
 import { nativeProcessLibrary } from "../src/process-startup.mjs";
 import { execHostFile, sha256Digest } from "../src/primitives.ts";
 import { speculativeConfig } from "../src/config-schema.ts";
+
+async function readPrivateBranch(cwd: string, storage: string, script: string) {
+	const { stdout } = await execHostFile(process.env.PI_SPEC_SANDLOCK ?? "pi-speculative-sandlock", [
+		...sandboxPolicyArguments(cwd, [], [], [], [], storage),
+		"--", "/bin/sh", "-ec", script,
+	], { encoding: "utf8" });
+	return stdout;
+}
 
 test.skipIf(!process.env.PI_SPEC_DOMAIN_SOCKET || process.platform !== "linux")(
 	"continues sealing and detects new writes after the kernel object history fills", async () => {
@@ -150,6 +159,7 @@ test.skipIf(process.platform !== "linux")(
 			expect(await readFile(upper(added))).toEqual(after);
 			expect(await readFile(upper(primary))).toEqual(after);
 			expect((await stat(upper(primary))).ino).toBe((await stat(upper(alias))).ino);
+			expect(await readPrivateBranch(root, storage, 'test original -ef alias && cat new original')).toBe("editededited");
 			expect(await readFile(primary)).toEqual(before);
 			await expect(stat(added)).rejects.toMatchObject({ code: "ENOENT" });
 			await expect(
@@ -158,6 +168,7 @@ test.skipIf(process.platform !== "linux")(
 			await privateReplay(service, storage, [{ ...address(primary), before: after }], view);
 			const log = await readFile(path.join(storage, "writes", "deleted.log"), "utf8");
 			expect(log.split("\n")).toContain(primary.slice(1));
+			expect(await readPrivateBranch(root, storage, 'test ! -e original && cat alias')).toBe("edited");
 			await privateReplay(service, storage, [{ ...address(primary), after: before }], view);
 			expect(await readFile(upper(alias))).toEqual(after);
 		} finally {
@@ -200,6 +211,7 @@ test.skipIf(process.platform !== "linux").each(["create", "copy-up"])(
 			} as const;
 			await privateReplay(service, storage, [change], view);
 			expect((await stat(upper)).mode & 0o777).toBe(after.mode);
+			expect((await readPrivateBranch(root, storage, "stat -c %a dir")).trim()).toBe(after.mode.toString(8));
 			await privateReplay(
 				service,
 				storage,
@@ -212,6 +224,7 @@ test.skipIf(process.platform !== "linux").each(["create", "copy-up"])(
 			);
 			expect((await stat(upper)).mode & 0o777).toBe(0o700);
 			expect(await readSandboxDirectoryState(target)).toEqual(before);
+			expect((await readPrivateBranch(root, storage, "stat -c %a dir")).trim()).toBe("700");
 		} finally {
 			await service.dispose();
 			await rm(root, { recursive: true, force: true });
@@ -271,6 +284,9 @@ test.skipIf(process.platform !== "linux").each(["shadowed", "whiteout"])(
 				const log = await readFile(path.join(storage, "writes", "deleted.log"), "utf8");
 				expect(log.split("\n")).toContain(alias.slice(1));
 			}
+			const readAlias = kind === "shadowed" ? "cat alias" : "test ! -e alias";
+			expect(await readPrivateBranch(root, storage, `test primary -ef sibling; cat primary; ${readAlias}`))
+				.toBe(after.toString() + (kind === "shadowed" ? shadow.toString() : ""));
 			for (const name of [primary, sibling, alias]) expect(await readFile(name)).toEqual(before);
 		} finally {
 			await service.dispose();

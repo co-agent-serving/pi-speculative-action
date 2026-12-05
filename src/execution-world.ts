@@ -203,7 +203,12 @@ export class EffectTransactionCoordinator<Output> {
 						await branch.dispose();
 						throw new Error("input_only_capture_required");
 					}
-					return await this.seal(owned, branch);
+					const transaction = await this.seal(owned, branch);
+					if (output !== undefined && !branch.inputsOnly && owned.descriptor.route.reuse === "exclusive_branch") {
+						// The authoritative executor applied these effects before sealing its receipt.
+						this.transition(owned, "sealed", "committed");
+					}
+					return transaction;
 				} catch (error) {
 					owned.stateValue = "failed";
 					await capture.dispose();
@@ -424,6 +429,7 @@ function sealEffectTransaction<Output>(
 			if (sealed.inputsOnly) throw effectCommitFailure(new Error("input_only_branch"), "recoverable");
 			// An admitted effect keeps its original settlement, including during/after retirement.
 			if (commit.result) return shared ? cloneSharedData(await commit.result) : commit.result;
+			if (attempt.stateValue === "committed") return sealed.output;
 			if (lifecycle.sealed)
 				throw effectCommitFailure(new Error("effect transaction resources are retired"), "recoverable");
 			if (!validationPromise && validation?.status !== "valid") {

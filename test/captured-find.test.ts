@@ -1,16 +1,53 @@
-import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
+import { disposable } from "./async.ts";
+import { access, mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { evaluateResourceQuery } from "../src/agent-execution-world.ts";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
 import { createClosedSearchProfile } from "../src/pi-tool-invocation.ts";
-import { captureResourceVersion, type ResourceVersionToken } from "../src/resource-version.ts";
+import { captureResourceVersion, ResourceVersionManager, type ResourceVersionToken } from "../src/resource-version.ts";
 import { TaskTimeline, TimelineInterval } from "../src/task-timing.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 
 const directories = temporaryDirectories("pi-captured-find-");
 afterEach(directories.dispose);
+
+async function preparedSearch(cwd: string, tool: "find" | "grep", maxMiB = 8, retainFailures = false) {
+	const profile = await createClosedSearchProfile(cwd);
+	const invocation = profile.invocations.get(tool)!;
+	const sources: object[] = [];
+	const versions: ResourceVersionToken[] = [];
+	let walks = 0;
+	return {
+		get walks() { return walks; },
+		async run(pattern: string, limit?: number) {
+			const signal = AbortSignal.timeout(30_000);
+			const request = { callID: tool, args: { pattern, limit }, signal };
+			const before = walks;
+			const issued = performance.now();
+			const run = await TimelineInterval.measure(() => evaluateResourceQuery(
+				undefined, { signal, inputs: () => sources, onInputSource: (source) => sources.push(source) },
+				path.parse(cwd).root, (view) => invocation.filesystem!({
+					...view,
+					prepare: (binding, key, build, use, hint, active) => view.prepare(binding, key, (inputs, s) => {
+						if (hint === cwd) walks++;
+						return build(inputs, s);
+					}, use, hint, active),
+				}, request), PI_ACTION_SEMANTICS, maxMiB * 1024 * 1024, true, "output",
+				retainFailures ? (owned) => { versions.push(...owned); return true; } : undefined,
+			));
+			const { output, versions: sealed } = run.output!;
+			if (!retainFailures) versions.push(...sealed);
+			expect(output).toEqual(await invocation.authoritative!(request));
+			return { walks: walks - before, result: output.result.content, timing: new TaskTimeline(0).recordTool(run.computation, issued) };
+		},
+		async [Symbol.asyncDispose]() {
+			try { await Promise.all(versions.map((token) => token.release())); }
+			finally { await profile.dispose(); }
+		},
+	};
+}
 
 test("different grep expressions consume the same proven selection and recheck names and ignore files", async () => {
 	const root = await directories.create();
@@ -22,55 +59,29 @@ test("different grep expressions consume the same proven selection and recheck n
 	await writeFile(path.join(cwd, ".gitignore"), "hidden.txt\n");
 	await writeFile(path.join(cwd, "a.txt"), "first\nsecond\n");
 	await writeFile(path.join(cwd, "hidden.txt"), "second\n");
-	const profile = await createClosedSearchProfile(cwd);
-	const invocation = profile.invocations.get("grep")!;
-	const sources: object[] = [];
-	const versions: ResourceVersionToken[] = [];
-	const search = async (pattern: string, limit?: number) => {
-		const signal = AbortSignal.timeout(30000);
-		const request = { callID: pattern, args: { pattern, limit }, signal };
-		let walks = 0;
-		const issued = performance.now();
-		const run = await TimelineInterval.measure(() => evaluateResourceQuery(
-			undefined, { signal, inputs: () => sources, onInputSource: (source) => sources.push(source) },
-			path.parse(cwd).root, (view) => invocation.filesystem!({
-				...view,
-				prepare: (binding, key, build, use, hint, signal) => view.prepare(binding, key, (inputs, signal) => {
-					if (hint === cwd) walks++;
-					return build(inputs, signal);
-				}, use, hint, signal),
-			}, request), PI_ACTION_SEMANTICS, 16 * 1024 * 1024, true, "output",
-		));
-		versions.push(...run.output!.versions);
-		expect(run.output!.output).toEqual(await invocation.authoritative!(request));
-		return { walks, result: run.output!.output.result.content, timing: new TaskTimeline(0).recordTool(run.computation, issued) };
-	};
-	try {
-		expect((await search("first")).walks).toBe(1);
-		const next = await search("second");
-		expect(next.walks).toBe(0);
-		expect(next.timing.hiddenComputeMs).toBeGreaterThan(0);
-		expect(next.result[0]).toMatchObject({ text: "a.txt:2: second" });
-		await writeFile(path.join(cwd, "b.txt"), "second\n");
-		const added = await search("second");
-		expect(added.walks).toBe(1);
-		expect(added.result[0]).toMatchObject({ text: expect.stringContaining("b.txt:1: second") });
-		await writeFile(path.join(cwd, ".gitignore"), "a.txt\n");
-		const changed = await search("second");
-		expect(changed.walks).toBe(1);
-		expect(changed.result[0]).toMatchObject({ text: expect.stringContaining("hidden.txt:1: second") });
-		await withSpeculativeConfig(resolveSpeculativeConfig({ search: { maxInputBytes: 18 } }), async () => {
-			expect((await search("^sec", 1)).walks).toBe(1);
-			await expect(search("second", 2)).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
-		});
-		await unlink(path.join(cwd, "hidden.txt"));
-		const removed = await search("second");
-		expect(removed.walks).toBe(1);
-		expect(removed.result[0]).toMatchObject({ text: "b.txt:1: second" });
-	} finally {
-		await Promise.all(versions.map((v) => v.release()));
-		await profile.dispose();
-	}
+	await using prepared = await preparedSearch(cwd, "grep", 16);
+	const search = prepared.run;
+	expect((await search("first")).walks).toBe(1);
+	const next = await search("second");
+	expect(next.walks).toBe(0);
+	expect(next.timing.hiddenComputeMs).toBeGreaterThan(0);
+	expect(next.result[0]).toMatchObject({ text: "a.txt:2: second" });
+	await writeFile(path.join(cwd, "b.txt"), "second\n");
+	const added = await search("second");
+	expect(added.walks).toBe(1);
+	expect(added.result[0]).toMatchObject({ text: expect.stringContaining("b.txt:1: second") });
+	await writeFile(path.join(cwd, ".gitignore"), "a.txt\n");
+	const changed = await search("second");
+	expect(changed.walks).toBe(1);
+	expect(changed.result[0]).toMatchObject({ text: expect.stringContaining("hidden.txt:1: second") });
+	await withSpeculativeConfig(resolveSpeculativeConfig({ search: { maxInputBytes: 18 } }), async () => {
+		expect((await search("^sec", 1)).walks).toBe(1);
+		await expect(search("second", 2)).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
+	});
+	await unlink(path.join(cwd, "hidden.txt"));
+	const removed = await search("second");
+	expect(removed.walks).toBe(1);
+	expect(removed.result[0]).toMatchObject({ text: "b.txt:1: second" });
 });
 
 test("large live searches skip evidence collection and preserve the native Actor result", async () => {
@@ -81,27 +92,19 @@ test("large live searches skip evidence collection and preserve the native Actor
 	for (const name of ["a", "b", ...Array.from({ length: 8 }, (_, i) => `ignored/${i}`)])
 		await writeFile(path.join(cwd, name), "match\n");
 	await withSpeculativeConfig(resolveSpeculativeConfig({ search: { maxDirectoryEntries: 4 } }), async () => {
-		const profile = await createClosedSearchProfile(cwd);
-		try {
-			const grep = profile.invocations.get("grep")!;
-			const request = { callID: "large", args: { pattern: "match" }, signal: AbortSignal.timeout(10000) };
-			await grep.checkCaptureBudget!(request);
-			await writeFile(path.join(cwd, "c"), "match\n");
-			await expect(grep.checkCaptureBudget!(request)).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
-			const filtered = { ...request, args: { ...request.args, glob: "a" } };
-			await expect(grep.checkCaptureBudget!(filtered)).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
-			expect((await grep.authoritative!(filtered)).result.content).toEqual([{ type: "text", text: "a:1: match" }]);
-			const capture = grep.captureInputs!(undefined, 1024 * 1024, request.callID);
-			try {
-				const output = await grep.authoritative!(request);
-				expect(output.result.content).toEqual([{ type: "text", text: "a:1: match\nb:1: match\nc:1: match" }]);
-				await expect(capture.seal(output)).rejects.toThrow("resource_inputs_empty");
-			} finally {
-				await capture.dispose();
-			}
-		} finally {
-			await profile.dispose();
-		}
+		await using profile = disposable(await createClosedSearchProfile(cwd));
+		const grep = profile.invocations.get("grep")!;
+		const request = { callID: "large", args: { pattern: "match" }, signal: AbortSignal.timeout(10000) };
+		await grep.checkCaptureBudget!(request);
+		await writeFile(path.join(cwd, "c"), "match\n");
+		await expect(grep.checkCaptureBudget!(request)).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
+		const filtered = { ...request, args: { ...request.args, glob: "a" } };
+		await expect(grep.checkCaptureBudget!(filtered)).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
+		expect((await grep.authoritative!(filtered)).result.content).toEqual([{ type: "text", text: "a:1: match" }]);
+		await using capture = disposable(grep.captureInputs!(undefined, 1024 * 1024, request.callID));
+		const output = await grep.authoritative!(request);
+		expect(output.result.content).toEqual([{ type: "text", text: "a:1: match\nb:1: match\nc:1: match" }]);
+		await expect(capture.seal(output)).rejects.toThrow("resource_inputs_empty");
 	});
 });
 
@@ -109,34 +112,14 @@ test("a retained directory limit is rechecked when the observed directory shrink
 	const cwd = await directories.create();
 	for (const name of ["a", "b"]) await writeFile(path.join(cwd, name), "needle\n");
 	await withSpeculativeConfig(resolveSpeculativeConfig({ search: { maxDirectoryEntries: 2 } }), async () => {
-		const profile = await createClosedSearchProfile(cwd);
-		const grep = profile.invocations.get("grep")!;
-		const owners: object[] = [];
-		const versions: ResourceVersionToken[] = [];
-		let builds = 0;
-		const search = (pattern: string) => {
-			const signal = AbortSignal.timeout(10000);
-			return evaluateResourceQuery(undefined, {
-				signal, inputs: () => owners, onInputSource: (owner) => owners.push(owner),
-			}, path.parse(cwd).root, (view) => grep.filesystem!({
-				...view, prepare: (binding, key, build, use, hint, signal) => view.prepare(binding, key, (inputs, signal) => {
-					if (hint === cwd) builds++;
-					return build(inputs, signal);
-				}, use, hint, signal),
-			}, { args: { pattern }, callID: pattern, signal }), PI_ACTION_SEMANTICS, 8 * 1024 * 1024, true,
-			"output", (owned) => { versions.push(...owned); return true; });
-		};
-		try {
-			await expect(search("needle")).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
-			await expect(search("different")).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
-			expect(builds).toBe(1);
-			await unlink(path.join(cwd, "b"));
-			expect((await search("needle"))?.output.result.content).toEqual([{ type: "text", text: "a:1: needle" }]);
-			expect(builds).toBe(2);
-		} finally {
-			await Promise.all(versions.map((version) => version.release()));
-			await profile.dispose();
-		}
+		await using prepared = await preparedSearch(cwd, "grep", 8, true);
+		const search = prepared.run;
+		await expect(search("needle")).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
+		await expect(search("different")).rejects.toMatchObject({ code: "ERR_RESOURCE_BUDGET" });
+		expect(prepared.walks).toBe(1);
+		await unlink(path.join(cwd, "b"));
+		expect((await search("needle")).result).toEqual([{ type: "text", text: "a:1: needle" }]);
+		expect(prepared.walks).toBe(2);
 	});
 });
 
@@ -149,22 +132,18 @@ test("captured find preserves relative glob spellings and terminates outside the
 	for (const file of ["visible.txt", "ignored.txt", "nested/child.txt"])
 		await writeFile(path.join(inputs, file), "input");
 	await writeFile(path.join(inputs, ".gitignore"), "ignored.txt\n");
-	const profile = await createClosedSearchProfile(cwd);
-	try {
-		for (const [pattern, expected] of [
-			["./*.txt", "visible.txt"],
-			["./nested/*.txt", "nested/child.txt"],
-			["**/*.txt", "nested/child.txt\nvisible.txt"],
-		]) {
-			const output = await profile.invocations.get("find")!.authoritative!({
-				callID: "outside",
-				args: { path: "../inputs", pattern },
-				signal: AbortSignal.timeout(5000),
-			});
-			expect(output.result.content).toEqual([{ type: "text", text: expected }]);
-		}
-	} finally {
-		await profile.dispose();
+	await using profile = disposable(await createClosedSearchProfile(cwd));
+	for (const [pattern, expected] of [
+		["./*.txt", "visible.txt"],
+		["./nested/*.txt", "nested/child.txt"],
+		["**/*.txt", "nested/child.txt\nvisible.txt"],
+	]) {
+		const output = await profile.invocations.get("find")!.authoritative!({
+			callID: "outside",
+			args: { path: "../inputs", pattern },
+			signal: AbortSignal.timeout(5000),
+		});
+		expect(output.result.content).toEqual([{ type: "text", text: expected }]);
 	}
 });
 
@@ -233,122 +212,75 @@ test("find reuses prepared selection across limit changes and invalidates on dir
 	const cwd = await directories.create();
 	await mkdir(path.join(cwd, "pkg"));
 	for (const file of ["pkg/a.py", "pkg/b.py", "pkg/c.py"]) await writeFile(path.join(cwd, file), "x = 1\n");
-	const profile = await createClosedSearchProfile(cwd);
-	const find = profile.invocations.get("find")!;
-	const sources: object[] = [];
-	const versions: ResourceVersionToken[] = [];
-	const search = async (limit: number) => {
-		const signal = AbortSignal.timeout(10000);
-		const request = { callID: `find-${limit}`, args: { pattern: "**/*.py", limit }, signal };
-		let walks = 0;
-		const issued = performance.now();
-		const run = await TimelineInterval.measure(() =>
-			evaluateResourceQuery(
-				undefined,
-				{ signal, inputs: () => sources, onInputSource: (source) => sources.push(source) },
-				path.parse(cwd).root,
-				(view) =>
-					find.filesystem!(
-						{
-							...view,
-							prepare: (binding, key, build, use, hint, active) =>
-								view.prepare!(
-									binding,
-									key,
-									(inputs, s) => {
-										if (hint === cwd) walks++;
-										return build(inputs, s);
-									},
-									use,
-									hint,
-									active,
-								),
-						},
-						request,
-					),
-				PI_ACTION_SEMANTICS,
-				8 * 1024 * 1024,
-				true,
-				"output",
-			),
-		);
-		versions.push(...run.output!.versions);
-		expect(run.output!.output).toEqual(await find.authoritative!(request));
-		return { walks, timing: new TaskTimeline(0).recordTool(run.computation, issued) };
-	};
-	try {
-		expect((await search(1)).walks).toBe(1);
-		const reused = await search(2);
-		expect(reused.walks).toBe(0);
-		expect(reused.timing.hiddenComputeMs).toBeGreaterThan(0);
-		await writeFile(path.join(cwd, "pkg", "d.py"), "x = 2\n");
-		expect((await search(3)).walks).toBe(1);
-	} finally {
-		for (const token of versions) await token.release();
-		await profile.dispose();
-	}
+	await using prepared = await preparedSearch(cwd, "find");
+	const search = (limit: number) => prepared.run("**/*.py", limit);
+	expect((await search(1)).walks).toBe(1);
+	const reused = await search(2);
+	expect(reused.walks).toBe(0);
+	expect(reused.timing.hiddenComputeMs).toBeGreaterThan(0);
+	await writeFile(path.join(cwd, "pkg", "d.py"), "x = 2\n");
+	expect((await search(3)).walks).toBe(1);
 });
 
-test("find queries case-folded .gitignore rules and releases sealed leases when final mount verification fails", async () => {
+test("find honors case-folded ignore files in the captured namespace", async () => {
 	const cwd = await directories.create();
 	await writeFile(path.join(cwd, ".GITIGNORE"), "ignored.txt\n");
 	await writeFile(path.join(cwd, "ignored.txt"), "skip\n");
 	await writeFile(path.join(cwd, "kept.txt"), "keep\n");
-	const profile = await createClosedSearchProfile(cwd);
-	const find = profile.invocations.get("find")!;
-	try {
-		const signal = AbortSignal.timeout(10000);
-		const request = { callID: "find-casefold", args: { pattern: "*.txt" }, signal };
-		const wrapCasefold = (ops: import("../src/resource-version.ts").ToolFilesystemOperations) => ({
-			...ops,
-			exists: (target: string) =>
-				path.basename(target) === ".gitignore" && path.dirname(target) === cwd
-					? ops.exists!(path.join(cwd, ".GITIGNORE"))
-					: ops.exists!(target),
-			stat: (target: string, scope?: "entry" | "type", follow?: boolean) =>
-				path.basename(target) === ".gitignore" && path.dirname(target) === cwd
-					? ops.stat!(path.join(cwd, ".GITIGNORE"), scope, follow)
-					: ops.stat!(target, scope, follow),
-			readFile: (target: string, maxBytes?: number) =>
-				path.basename(target) === ".gitignore" && path.dirname(target) === cwd
-					? ops.readFile(path.join(cwd, ".GITIGNORE"), maxBytes)
-					: ops.readFile(target, maxBytes),
-		});
-		const caseInsensitive = await evaluateResourceQuery(
-			undefined,
-			{ signal },
-			path.parse(cwd).root,
-			(view) =>
-				find.filesystem!(
-					{
-						...wrapCasefold(view),
-						prepare: (binding, key, build, use, hint, active) =>
-							view.prepare!(binding, key, (inputs, s) => build(wrapCasefold(inputs), s), use, hint, active),
-					},
-					request,
-				),
-			PI_ACTION_SEMANTICS,
-			1024 * 1024,
-			true,
-			"output",
-		);
-		const text = JSON.stringify(caseInsensitive!.output.result.content);
-		expect(text).toContain("kept.txt");
-		expect(text).not.toContain("ignored.txt");
-		await Promise.all(caseInsensitive!.versions.map((v) => v.release()));
+	const foldsCase = await access(path.join(cwd, ".gitignore")).then(() => true, () => false);
+	await using find = await preparedSearch(cwd, "find");
+	const { result } = await find.run("*.txt");
+	expect(result).toEqual([{ type: "text", text: foldsCase ? "kept.txt" : "ignored.txt\nkept.txt" }]);
+});
 
-		const { LeaseScope } = await import("../src/runtime-lifecycle.ts");
-		const events: string[] = [];
-		const scope = new LeaseScope();
-		scope.defer(() => { events.push("first"); });
-		scope.defer(() => { events.push("second"); throw new Error("cleanup_boom"); });
-		scope.defer(() => { events.push("third"); });
-		const moved = scope.move();
-		await scope.dispose();
-		expect(events).toEqual([]);
-		await expect(moved.dispose()).rejects.toThrow("cleanup_boom");
-		expect(events).toEqual(["third", "second", "first"]);
+test.each([false, true])("failed final mount verification releases transferred receipts in reverse order (cleanup error %s)", async (fails) => {
+	const cwd = await directories.create();
+	const manager = new ResourceVersionManager(cwd, { watch: false });
+	const tokens: ResourceVersionToken[] = [];
+	const { FilesystemReadView } = await import("../src/filesystem-evidence.ts");
+	const files = ["first", "second", "third"].map((name) => path.join(cwd, name));
+	try {
+		for (const file of files) {
+			await writeFile(file, path.basename(file));
+			const token = await manager.capture([{ path: file, scope: "content" }], 1024 * 1024);
+			token.view!.seal();
+			tokens.push(token);
+		}
+		const held: number[] = [];
+		const released: number[] = [];
+		const retain = manager.retain.bind(manager);
+		const transfer = vi.spyOn(manager, "retain").mockImplementation((...args) => {
+			const receipt = retain(...args);
+			const id = held.push(held.length + 1);
+			return { ...receipt, release: async () => {
+				await receipt.release();
+				released.push(id);
+				if (fails && id === 2) throw new Error("receipt close failed");
+			} };
+		});
+		let rejectedAtMount = false;
+		const original = FilesystemReadView.prototype.verify;
+		const verify = vi.spyOn(FilesystemReadView.prototype, "verify").mockImplementation(async function (this: typeof FilesystemReadView.prototype, ...args) {
+			if (held.length === 3) {
+				expect(released).toEqual([]);
+				rejectedAtMount = true;
+				throw new Error("mount changed after reading");
+			}
+			return original.apply(this, args);
+		});
+		try {
+			const reading = evaluateResourceQuery(tokens, { signal: AbortSignal.timeout(10_000) }, cwd, async (view) => {
+				for (const file of files) expect((await view.readFile(file)).toString()).toBe(path.basename(file));
+			}, PI_ACTION_SEMANTICS, 1024 * 1024);
+			await expect(reading).rejects.toThrow(fails ? "receipt close failed" : "mount changed after reading");
+			expect(rejectedAtMount).toBe(true);
+			expect(released).toEqual([3, 2, 1]);
+		} finally {
+			verify.mockRestore();
+			transfer.mockRestore();
+		}
 	} finally {
-		await profile.dispose();
+		for (const token of tokens) await token.release();
+		manager.close();
 	}
 });

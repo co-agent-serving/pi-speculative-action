@@ -1,203 +1,221 @@
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
+import { text } from "node:stream/consumers";
+import type { AddressInfo } from "node:net";
+import { disposable } from "./async.ts";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { createReadTool } from "@earendil-works/pi-coding-agent";
+import { temporaryDirectories } from "./filesystem.ts";
+import { systemHost } from "./agent-system-fixture.ts";
 import { afterEach, expect, test, vi } from "vitest";
-import { createActorForkPlanSource, EvidenceLedger } from "../src/self-speculation.ts";
 import { SelfSpeculationCoordinator, normalizeSelfSpeculationSettings } from "../src/self-speculation.ts";
-import { nextTurn } from "./async.ts";
+import { SpeculativeConfiguration } from "../src/config-schema.ts";
+import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { testModel } from "./model.ts";
 
 afterEach(() => vi.unstubAllEnvs());
 
-test("expires calibration contexts and reverses old successes as recent trials drift", () => {
-	const ledger = new EvidenceLedger(2, 1, 3);
-	const cold = { tool: "cold" },
-		active = { tool: "active" };
-	ledger.observe(cold, 20, 20);
-	ledger.observe(active, 2, 2);
-	ledger.observe(active, 2, 2);
-	expect(ledger.probability([active])).toBeCloseTo(5 / 6);
-	for (let i = 0; i < 3; i++) ledger.observe(active, 2, 0);
-	expect(ledger.probability([cold])).toBe(0.5);
-	expect(ledger.probability([active])).toBeCloseTo(1 / 8);
-	expect(ledger.snapshot()).toEqual({ contexts: 1, observations: 3, trials: 6, successes: 0 });
-	for (let i = 0; i < 20; i++) ledger.observe({ i }, 1, 1);
-	expect(ledger.snapshot()).toEqual({ contexts: 3, observations: 3, trials: 3, successes: 3 });
-	expect(ledger.probability([active])).toBe(0.5);
+const defaults = normalizeSelfSpeculationSettings({ enabled: true, forkTransport: "sidecar", forkMaxAttempts: 1 });
+const delta = { type: "text_delta" as const, contentIndex: 0, delta: "Inspect the file.", partial: undefined as never };
+
+type SidecarRequest<T> = { path: string; auth?: string; body: T };
+async function sidecar<T = Record<string, unknown>>(
+	handle: (request: SidecarRequest<T>, response: ServerResponse) => void,
+) {
+	const server = createServer(async (request, response) => {
+		response.setHeader("content-type", "application/json");
+		handle({ path: request.url!, auth: request.headers.authorization, body: JSON.parse(await text(request) || "{}") as T }, response);
+	});
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+	return {
+		endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+		closeConnections: () => server.closeAllConnections(),
+		async [Symbol.asyncDispose]() {
+			server.closeAllConnections();
+			await server[Symbol.asyncDispose]();
+		},
+	};
+}
+
+function forkReply(file: string, minimumProbability = 0.99) {
+	const candidate = {
+		sources: ["self-speculation"],
+		tool_calls: [{ name: "read", arguments: { path: file } }],
+		fork: { logprobs: { token_count: 2, mean: -0.03, tool_name: { minimum_probability: minimumProbability } } },
+	};
+	return JSON.stringify({ details: { bundle: { candidates: [candidate] } } });
+}
+const capabilities = JSON.stringify({ capabilities: { fork: true, logprobs: true, provider: true } });
+
+test("verified token batches change the probabilities sent to a sidecar and expire across turns", async () => {
+	type Candidate = { id: string; score: { decoder_acceptance_probability: number } };
+	let received = Promise.withResolvers<Candidate>();
+	let verified: { drafted_tokens: number; accepted_tokens: number; candidate_id: string } | undefined;
+	await using http = await sidecar<{ candidates: Candidate[] }>(({ path, body }, response) => {
+		if (path === defaults.candidatePath) received.resolve(body.candidates[0]!);
+		response.end(JSON.stringify(path === defaults.capabilitiesPath ? { capabilities: { candidates: true } } :
+			path === defaults.clearPath ? { verification: { steps: verified ? [verified] : [] } } : {}));
+	});
+	await using coordinator = disposable(new SpeculativeConfiguration({ prediction: {
+		calibrationWindow: 3, decoderEvidenceCapacity: 2, decoderEvidenceMinimum: 1,
+	} }).run(() => new SelfSpeculationCoordinator({ settings: () => ({ ...defaults, endpoint: http.endpoint }) })));
+	let sequence = 0;
+	const sample = async (source: string, trials?: number, successes = 0) => {
+		const turnID = String(++sequence);
+		const input = { path: "file.txt" };
+		received = Promise.withResolvers<Candidate>();
+		coordinator.startTurn(turnID, testModel(), { messages: [] }, sequence);
+		coordinator.addCandidate({
+			sessionID: "session", turnID, tool: "read", source, actionID: turnID, proposalID: turnID,
+			targetDecision: sequence, lastDecision: sequence, input,
+			predictedAction: PI_ACTION_SEMANTICS.buildKey("read", input, process.cwd())!,
+		});
+		coordinator.decorateActorPayload({});
+		const candidate = await received.promise;
+		verified = trials === undefined ? undefined : {
+			drafted_tokens: trials, accepted_tokens: successes, candidate_id: candidate.id,
+		};
+		const before = coordinator.snapshot().verificationRequests;
+		coordinator.endTurn();
+		await expect.poll(() => coordinator.snapshot().verificationRequests).toBe(before + 1);
+		return candidate.score.decoder_acceptance_probability;
+	};
+	expect(await sample("cold", 20, 20)).toBe(0.5);
+	expect(await sample("active", 2, 2)).toBe(0.5);
+	await sample("active", 2, 2);
+	expect(await sample("active", 2)).toBeCloseTo(5 / 6);
+	await sample("active", 2);
+	await sample("active", 2);
+	expect(coordinator.snapshot()).toMatchObject({ decoderEvidenceContexts: 1, decoderVerificationSteps: 3 });
+	expect(await sample("cold")).toBe(0.5);
+	expect(await sample("active")).toBeCloseTo(1 / 8);
+	for (let i = 0; i < 20; i++) await sample("source-" + i, 1, 1);
+	expect(coordinator.snapshot()).toMatchObject({ decoderEvidenceContexts: 3, decoderVerificationSteps: 3 });
+	expect(await sample("active")).toBe(0.5);
 });
 
 test.each(["valid", "low confidence", "HTTP failure"])(
 	"runs a sidecar fork over HTTP and drains the request (%s)",
 	async (mode) => {
-		const defaults = normalizeSelfSpeculationSettings({});
-		const requests: {
-			path: string;
-			auth: string | undefined;
-			body: Record<string, unknown>;
-		}[] = [];
-		const server = createServer(async (request, response) => {
-			const parts: Buffer[] = [];
-			for await (const part of request) parts.push(Buffer.from(part));
-			const bytes = Buffer.concat(parts).toString();
-			requests.push({
-				path: request.url!,
-				auth: request.headers.authorization,
-				body: bytes ? JSON.parse(bytes) : {},
-			});
-			response.setHeader("content-type", "application/json");
-			const fork = request.url === defaults.forkPath;
-			if (fork && mode === "HTTP failure") {
-				response.writeHead(503);
-				response.end("{}");
-				return;
-			}
-			response.end(
-				JSON.stringify(
-					fork
-						? {
-								details: {
-									bundle: {
-										candidates: [
-											{
-												sources: ["self-speculation"],
-												tool_calls: [{ name: "read", arguments: { path: "notes.txt" } }],
-												fork: {
-													logprobs: {
-														token_count: 2,
-														mean: -0.03,
-														tool_name: {
-															minimum_probability: mode === "low confidence" ? 0.1 : 0.95,
-														},
-													},
-												},
-											},
-										],
-									},
-								},
-							}
-						: {
-								capabilities: { fork: true, logprobs: true, provider: true },
-								ok: true,
-							},
-				),
-			);
+		const requests: SidecarRequest<Record<string, unknown>>[] = [];
+		await using http = await sidecar((request, response) => {
+			requests.push(request);
+			if (request.path !== defaults.forkPath) response.end(capabilities);
+			else if (mode === "HTTP failure") response.writeHead(503).end("{}");
+			else response.end(forkReply("notes.txt", mode === "low confidence" ? 0.1 : 0.95));
 		});
-		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-		const address = server.address();
-		if (!address || typeof address === "string") throw new Error("missing HTTP address");
 		vi.stubEnv("PI_TEST_SIDECAR_TOKEN", "test-only-token");
-		const source = createActorForkPlanSource({ maxAttempts: 1 });
-		const settings = {
-			...defaults,
-			enabled: true,
-			forkTransport: "sidecar" as const,
-			forkMaxAttempts: 1,
-			endpoint: `http://127.0.0.1:${address.port}`,
-			apiKeyEnv: "PI_TEST_SIDECAR_TOKEN",
-		};
-		const coordinator = new SelfSpeculationCoordinator({
+		const settings = { ...defaults, endpoint: http.endpoint, apiKeyEnv: "PI_TEST_SIDECAR_TOKEN" };
+		await using coordinator = disposable(new SelfSpeculationCoordinator({
 			settings: () => settings,
-			actorForkPlanSource: source,
 			requestID: () => "actor-request",
+		}));
+		coordinator.startTurn(
+			"turn",
+			testModel("actor", { baseUrl: "https://hosted.example.invalid/v1" }),
+			{ messages: [] },
+			1,
+		);
+		const batches = coordinator.actorForkPlanSource.waitForBatches("turn", new AbortController().signal);
+		const payload = {
+			model: "actor",
+			messages: [{ role: "user", content: "inspect notes" }],
+		};
+		expect(coordinator.decorateActorPayload(payload)).toEqual(payload);
+		coordinator.observeActorOutput(delta);
+		const calls = (await batches).flatMap((batch) =>
+			batch.calls.map(({ tool, input }) => ({ tool, input })),
+		);
+		expect(calls).toEqual(mode === "valid" ? [{ tool: "read", input: { path: "notes.txt" } }] : []);
+		await coordinator.dispose();
+		const fork = requests.find((request) => request.path === settings.forkPath);
+		expect(fork?.body).toMatchObject({
+			request_id: "actor-request",
+			context: { provider_payload: payload },
 		});
-		try {
-			coordinator.startTurn(
-				"turn",
-				testModel("actor", { baseUrl: "https://hosted.example.invalid/v1" }),
-				{ messages: [] },
-				1,
-			);
-			const batches = source.waitForBatches("turn", new AbortController().signal);
-			const payload = {
-				model: "actor",
-				messages: [{ role: "user", content: "inspect notes" }],
-			};
-			expect(coordinator.decorateActorPayload(payload)).toEqual(payload);
-			coordinator.observeActorOutput({
-				type: "text_delta",
-				contentIndex: 0,
-				delta: "Inspect the file.",
-				partial: undefined as never,
-			});
-			const calls = (await batches).flatMap((batch) =>
-				batch.calls.map(({ tool, input }) => ({ tool, input })),
-			);
-			expect(calls).toEqual(mode === "valid" ? [{ tool: "read", input: { path: "notes.txt" } }] : []);
-			settings.enabled = false;
-			coordinator.reset();
-			coordinator.observePredictionSettlement({
-				sessionID: "session",
-				turnID: "turn",
-				tool: "read",
-				settlement: {
-					prediction: {
-						id: "prediction",
-						source: "self-speculation",
-						proposalID: "proposal",
-						actionID: "action",
-					},
-					observation: "observed",
-					actorAction: {
-						id: "call",
-						sequence: 1,
-						decisionSequence: 1,
-						turnID: "turn",
-					},
-					match: { matched: false },
-				},
-			});
-			expect(coordinator.snapshot().actionEvidenceObservations).toBe(1);
-			await coordinator.dispose();
-			const fork = requests.find((request) => request.path === settings.forkPath);
-			expect(fork?.body).toMatchObject({
-				request_id: "actor-request",
-				context: { provider_payload: payload },
-			});
-			expect(requests.map(({ body }) => Object.hasOwn(body, "version"))).not.toContain(true);
-			expect(requests.every((request) => request.auth === "Bearer test-only-token")).toBe(true);
-			expect(requests.at(-1)).toMatchObject({
-				path: settings.clearPath,
-				body: { request_id: "actor-request" },
-			});
-		} finally {
-			await coordinator.dispose();
-			server.closeAllConnections();
-			await new Promise<void>((resolve) => server.close(() => resolve()));
-		}
+		expect(requests.map(({ body }) => Object.hasOwn(body, "version"))).not.toContain(true);
+		expect(requests.every((request) => request.auth === "Bearer test-only-token")).toBe(true);
+		expect(requests.at(-1)).toMatchObject({
+			path: settings.clearPath,
+			body: { request_id: "actor-request" },
+		});
 	},
 );
 
 test.each(["resolve", "reject"])(
-	"a late %s cannot settle a replacement fork with the same turn ID",
+	"a late HTTP %s leaves the replacement request as the only fork the Actor consumes",
 	async (outcome) => {
-		const pending = [0, 1].map(() =>
-			Promise.withResolvers<{ tool: string; input: { revision: number } }[]>(),
-		);
-		let calls = 0;
-		const coordinator = new SelfSpeculationCoordinator({
-			settings: () => normalizeSelfSpeculationSettings({ enabled: true, forkTransport: "drafter" }),
-			draftFork: () => pending[calls++]!.promise,
+		const roots = temporaryDirectories("pi-sidecar-replacement-");
+		const cwd = await roots.create();
+		const first = Promise.withResolvers<ServerResponse>();
+		const second = Promise.withResolvers<ServerResponse>();
+		const drained = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		await using http = await sidecar(({ path, body }, response) => {
+			if (path === defaults.forkPath) {
+				(body.request_id === "first" ? first : second).resolve(response);
+			} else {
+				if (path === defaults.clearPath && body.request_id === "first") drained.resolve();
+				response.end(capabilities);
+			}
 		});
-		const begin = (revision: number) => {
+		const settings = { ...defaults, endpoint: http.endpoint };
+		const coordinator = new SelfSpeculationCoordinator({
+			settings: () => settings,
+			fetch(url, init) {
+				if (String(url).endsWith(settings.forkPath) && JSON.parse(String(init?.body)).request_id === "first") {
+					// The accepted remote request can complete despite local cancellation.
+					init!.signal!.addEventListener("abort", () => aborted.resolve(), { once: true });
+					return fetch(url, { ...init, signal: undefined });
+				}
+				return fetch(url, init);
+			},
+		});
+		const host = systemHost(cwd, [createReadTool(cwd)], {
+			actorForkPlanSource: coordinator.actorForkPlanSource,
+		}, { selfSpeculation: settings });
+		host.host.runtime.subscribe({
+			prediction_settled: (feedback) => coordinator.observePredictionSettlement(feedback),
+		});
+		const start = async (requestID: string, revision: number) => {
 			coordinator.startTurn("same", testModel("actor"), { messages: [] }, revision);
-			coordinator.decorateActorPayload({});
-			coordinator.observeActorOutput({
-				type: "text_delta",
-				contentIndex: 0,
-				delta: "read",
-				partial: undefined as never,
-			});
-			return coordinator.actorForkPlanSource.waitForBatches("same", new AbortController().signal);
+			await host.start("same");
+			coordinator.decorateActorPayload({ request_id: requestID });
+			coordinator.observeActorOutput(delta);
 		};
+
 		try {
-			const old = begin(1);
-			const current = begin(2);
-			await expect(old).resolves.toEqual([]);
-			if (outcome === "resolve") pending[0]!.resolve([{ tool: "read", input: { revision: 1 } }]);
-			else pending[0]!.reject(new Error("retired request"));
-			await nextTurn();
-			pending[1]!.resolve([{ tool: "read", input: { revision: 2 } }]);
-			expect(await current).toMatchObject([{ calls: [{ input: { revision: 2 } }] }]);
+			await writeFile(path.join(cwd, "old.txt"), "obsolete contents");
+			await writeFile(path.join(cwd, "current.txt"), "replacement contents");
+			await start("first", 1);
+			const obsolete = await first.promise;
+			const oldBatch = coordinator.actorForkPlanSource.waitForBatches("same", new AbortController().signal);
+			await start("second", 2);
+			const replacement = await second.promise;
+			await aborted.promise;
+			await expect(oldBatch).resolves.toEqual([]);
+			if (outcome === "reject") obsolete.writeHead(503);
+			obsolete.end(forkReply("old.txt"));
+			// Clear is issued after the original request and its settlement handler finish.
+			await drained.promise;
+			replacement.end(forkReply("current.txt"));
+			const batch = await coordinator.actorForkPlanSource.waitForBatches("same", new AbortController().signal);
+			expect(batch.flatMap(group => group.calls.map(call => call.input))).toEqual([{ path: "current.txt" }]);
+			await host.ready(["current.txt"], "self-speculation");
+			settings.enabled = false;
+			coordinator.reset();
+			expect(await host.execute("read", { path: "current.txt" })).toMatchObject({
+				content: [{ type: "text", text: "replacement contents" }],
+			});
+			expect(host.fallbacks).toEqual([]);
+			expect(coordinator.snapshot().actionEvidenceObservations).toBe(1);
+			expect(host.completed(undefined, "self-speculation").map(event => JSON.parse(event.candidate.predictedAction).input))
+				.toEqual([{ path: "current.txt", offset: 1 }]);
 		} finally {
-			await coordinator.dispose();
+			http.closeConnections();
+			coordinator.endTurn();
+			await Promise.all([host.dispose(), coordinator.dispose()]);
+			await roots.dispose();
 		}
 	},
 );

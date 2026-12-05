@@ -1,5 +1,3 @@
-/// <reference lib="es2024.promise" />
-/// <reference lib="es2024.promise" />
 export { setImmediate as nextTurn } from "node:timers/promises";
 
 /** Release test resources at their lexical ownership boundary, including assertion failures. */

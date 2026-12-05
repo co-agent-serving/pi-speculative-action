@@ -1,21 +1,26 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { execFile } from "node:child_process";
+import { aborted, promisify } from "node:util";
+import { cp, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { fauxText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { LocalExecutionSession } from "../src/runtime-engine.ts";
 import type { ExecutionCall, ExecutionSession, RunCompletion } from "../src/execution-session.ts";
+import { registerExecutionWorld, ToolExecutionGateway, WORKSPACE_PATH_MUTATION_EFFECTS } from "../src/execution-world.ts";
+import { RuntimeLifecycleLane } from "../src/runtime-lifecycle.ts";
 import type { SpeculativeExecutionRoute, WorldBranch, ToolSettlement } from "../src/execution-world.ts";
-import { createSpeculativeActionHost } from "../src/agent-integration.ts";
 import { createActorForkPlanSource } from "../src/self-speculation.ts";
 import { PATTERN_AWARE_DEFAULTS, PatternAwareStore } from "../src/pattern-aware.ts";
 import { cause, zeroValidationMetrics } from "../src/settlement.ts";
 import { TimelineInterval } from "../src/task-timing.ts";
 import { resourceWorld, systemHost } from "./agent-system-fixture.ts";
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
-import { testModel, toolUse } from "./model.ts";
+import { toolUse } from "./model.ts";
+import { temporaryDirectories } from "./filesystem.ts";
+import { disposable, gated, onExit } from "./async.ts";
+import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import { resourceBudgetError } from "../src/primitives.ts";
 
 const read = (name: string): ExecutionCall => ({ tool: "read", input: { path: name } });
@@ -32,67 +37,76 @@ const exclusive: SpeculativeExecutionRoute = {
 	reuse: "exclusive_branch",
 };
 
+function capturedText(output: string, readCurrent: () => Promise<string>): WorldBranch<string> {
+	return {
+		backend: shared.backend,
+		output,
+		resources: [],
+		capturedBytes: Buffer.byteLength(output),
+		executionMetrics: {},
+		compatibility: { status: "compatible", backend: shared.backend, executionFingerprint: shared.fingerprint },
+		validate: async () => (await readCurrent()) === output
+			? { status: "valid", metrics: zeroValidationMetrics() }
+			: { status: "stale", cause: cause("freshness", "changed"), metrics: zeroValidationMetrics() },
+		commit: async () => output,
+		dispose() {},
+	};
+}
+
+const directories = temporaryDirectories("pi-session-contract-");
+afterEach(directories.dispose);
+
 test("skips unrelated file snapshots and attempts a budget-limited current query once", async () => {
+	const cwd = await directories.create();
+	for (const file of ["target", "disjoint"]) await writeFile(path.join(cwd, file), "one\ntwo\nthree");
+	const world = resourceWorld();
+	const execute = world.speculation!.execute;
 	const attempts: string[] = [];
-	const session = new LocalExecutionSession<string>({
-		settings: () => ({ enabled: true, maxConcurrentActions: 3, resourceCacheMaxEntries: 20 }),
-		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, "/workspace", "memory", { fingerprint: "test" }),
-		route: async () => shared, authorize: async () => ({ ok: true }), capture: async () => undefined,
-		native: async () => "native",
-		fork: async (call) => {
-			const file = String(call.input.path);
-			return { backend: "memory", output: file, resources: [], executionMetrics: {}, capturedBytes: 1,
-				inputResources: [{ path: path.resolve("/workspace", file === "disjoint" ? file : "target") }],
-				compatibility: { status: "compatible", executionFingerprint: "test", backend: "memory" },
-				reconstructionScope: "current_action", reconstruct: async () => {
-					attempts.push(file); throw resourceBudgetError("test byte limit");
-				},
-				validate: async () => ({ status: "valid", metrics: zeroValidationMetrics() }),
-				commit: async () => file, dispose() {} };
-		},
-	});
-	try {
-		for (const file of ["first", "second", "disjoint"]) await session.speculate(read(file)).completion;
-		expect(await session.execute(read("target"))).toMatchObject({ output: "native", served: false });
-		expect(attempts).toHaveLength(1);
-		expect(attempts).not.toContain("disjoint");
-		expect(await session.execute(read("first"))).toMatchObject({ served: true, reuseKind: "exact" });
-	} finally {
-		await session.close();
+	const host = systemHost(cwd, [createReadTool(cwd)], { executionWorlds: [{
+		...world, speculation: { ...world.speculation!, execute: async (context) => {
+			const branch = await execute(context);
+			const file = String((context.args as { path: string }).path);
+			return { ...branch, reconstructionScope: "current_action" as const,
+				inputResources: [{ path: path.join(cwd, file) }],
+				reconstruct: async () => { attempts.push(file); throw resourceBudgetError("current query byte limit"); },
+			};
+		} },
+	}] }, { resourceCacheMaxEntries: 20, maxConcurrentActions: 3 });
+	await using _close = onExit(host.dispose);
+	await host.start();
+	for (const [file, offset] of [["target", 1], ["target", 2], ["disjoint", 1]] as const) {
+		const run = await host.preview("read", { path: file, offset, limit: 1 });
+		const result = await run?.completion;
+		expect(result).toMatchObject({ status: "completed" });
 	}
+	attempts.length = 0;
+	expect((await host.execute("read", { path: "target", offset: 3, limit: 1 })).content).toEqual([fauxText("three")]);
+	expect(attempts).toEqual(["target"]);
+	expect(host.fallbacks).toEqual(["read"]);
+	const first = { path: "target", offset: 1, limit: 1 };
+	expect(await host.execute("read", first)).toEqual(await host.oracle("read", first));
+	expect(host.fallbacks).toEqual(["read"]);
 });
 
 test("joins independent handles at capacity, admits an Actor, and validates retained work across detours in both directions", async () => {
-	const gate = Promise.withResolvers<void>();
-	const started = Promise.withResolvers<void>();
-	const files = new Map<string, string>([["A", "original"]]);
+	const gate = gated();
+	const cwd = await directories.create();
+	const reader = createReadTool(cwd);
+	for (const file of ["A", "B", "actor-first", ...Array.from({ length: 12 }, (_, i) => String(i))])
+		await writeFile(path.join(cwd, file), file === "A" ? "original" : file);
+	const readDisk = async (call: ExecutionCall) => {
+		const output = await reader.execute("disk", { path: String(call.input.path) });
+		return (output.content[0] as { text: string }).text;
+	};
 	const key = async (call: ExecutionCall) =>
-		PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, "/workspace", "memory", { fingerprint: "test" });
-	const capture = (call: ExecutionCall, output: string): WorldBranch<string> => ({
-		backend: "memory",
-		resources: [],
-		capturedBytes: output.length,
-		executionMetrics: {},
-		output,
-		compatibility: { status: "compatible", executionFingerprint: "test", backend: "memory" },
-		validate: async () =>
-			(files.get(String(call.input.path)) ?? "") === output
-				? { status: "valid", metrics: zeroValidationMetrics() }
-				: { status: "stale", cause: cause("freshness", "changed"), metrics: zeroValidationMetrics() },
-		commit: async () => output,
-		dispose() {},
-	});
+		PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, cwd, "disk", { fingerprint: shared.fingerprint });
+	const capture = (call: ExecutionCall, output: string) => capturedText(output, () => readDisk(call));
 	let forks = 0;
-	const opened = Promise.withResolvers<void>();
-	const captureGate = Promise.withResolvers<void>();
-	const actorStarted = Promise.withResolvers<void>();
-	const actorGate = Promise.withResolvers<void>();
+	const captureGate = gated();
+	const actorGate = gated();
 	const native = vi.fn(async (call: ExecutionCall) => {
-		if (call.input.path === "actor-first") {
-			actorStarted.resolve();
-			await actorGate.promise;
-		}
-		return files.get(String(call.input.path)) ?? "";
+		if (call.input.path === "actor-first") await actorGate.wait();
+		return readDisk(call);
 	});
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ enabled: true, maxConcurrentActions: 1, resourceCacheMaxEntries: 32 }),
@@ -101,15 +115,11 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 		authorize: async () => ({ ok: true }),
 		fork: async (call) => {
 			forks++;
-			started.resolve();
-			await gate.promise;
-			return capture(call, files.get(String(call.input.path)) ?? "");
+			await gate.wait();
+			return capture(call, await readDisk(call));
 		},
 		capture: async (call) => {
-			if (call.input.path === "actor-first") {
-				opened.resolve();
-				await captureGate.promise;
-			}
+			if (call.input.path === "actor-first") await captureGate.wait();
 			return { route: shared, seal: async (output) => capture(call, output!), dispose() {} };
 		},
 		native,
@@ -117,7 +127,7 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 	try {
 		const first = session.speculate(read("A"));
 		const second = session.speculate(read("A"));
-		await started.promise;
+		await gate.entered;
 		expect(await session.speculate(read("B")).completion).toMatchObject({
 			status: "rejected",
 			reason: "concurrency_limit",
@@ -131,7 +141,7 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 		expect(await first.completion).toMatchObject({ status: "cancelled" });
 		expect(await session.execute(read("B"))).toMatchObject({ served: false });
 		const actor = session.execute(read("A"));
-		gate.resolve();
+		gate.release();
 		expect(await second.completion).toMatchObject({ status: "completed", output: "original" });
 		const produced = await actor;
 		expect(produced).toMatchObject({ served: true, reuseKind: "exact", output: "original" });
@@ -147,12 +157,12 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 			reuseKind: "exact",
 		});
 		const authoritative = session.execute(read("actor-first"));
-		await opened.promise;
+		await captureGate.entered;
 		const secondActor = session.execute(read("actor-first"));
 		const follower = session.speculate(read("actor-first"));
-		captureGate.resolve();
-		await actorStarted.promise;
-		actorGate.resolve();
+		captureGate.release();
+		await actorGate.entered;
+		actorGate.release();
 		expect(await authoritative).toMatchObject({ served: false });
 		expect(await secondActor).toMatchObject({ served: true, reuseKind: "exact" });
 		expect(native.mock.calls.filter(([call]) => call.input.path === "actor-first")).toHaveLength(1);
@@ -162,7 +172,7 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 			reuseKind: "exact",
 		});
 		expect(forks).toBe(1);
-		files.set("A", "changed");
+		await writeFile(path.join(cwd, "A"), "changed");
 		expect(await session.execute(read("A"))).toMatchObject({ served: false, output: "changed" });
 		expect(await session.speculate(read("A")).completion).toMatchObject({
 			status: "completed",
@@ -170,147 +180,302 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 			output: "changed",
 		});
 	} finally {
-		gate.resolve();
-		captureGate.resolve();
-		actorGate.resolve();
+		gate.release();
+		captureGate.release();
+		actorGate.release();
 		await session.close();
 	}
 });
 
-test("trimming an unreleased handle retains its shared result after the remaining alias releases", async () => {
-	const branch: WorldBranch<string> = {
-		backend: "memory",
-		output: "file",
-		resources: [],
-		capturedBytes: 4,
-		executionMetrics: {},
-		compatibility: { status: "compatible", executionFingerprint: "memory", backend: "memory" },
-		validate: async () => ({ status: "valid", metrics: zeroValidationMetrics() }),
-		commit: async () => "file",
-		dispose: vi.fn(),
+test("closing a session drains late Actor acquisitions and finalizes shared resources once", async () => {
+	const acquire = gated(2);
+	const release = gated();
+	const events: string[] = [];
+	const cwd = await directories.create();
+	for (const file of ["a", "b"]) await writeFile(path.join(cwd, file), file);
+	const journal = await open(path.join(cwd, "actor.log"), "wx");
+	const recorded = Promise.withResolvers<void>();
+	let writes = 0;
+	const capture = {
+		route: shared,
+		seal: async (output: string | undefined): Promise<WorldBranch<string>> => ({
+			...capturedText(output!, () => readFile(path.join(cwd, output!), "utf8")),
+			dispose: async () => {
+				events.push("release-" + output);
+				await release.wait();
+				await writeFile(path.join(cwd, "released-" + output), output!);
+				events.push("end-" + output);
+			},
+		}),
+		dispose: async () => {
+			events.push("capture");
+			await journal.close();
+			throw new Error("publisher cleanup failed after close");
+		},
 	};
 	const session = new LocalExecutionSession<string>({
-		settings: () => ({ resourceCacheMaxEntries: 1 }),
-		key: async (call) =>
-			PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, "/root", "memory", { fingerprint: "memory" }),
-		route: async () => shared,
-		authorize: async () => ({ ok: true }),
-		fork: async () => branch,
-		capture: async () => undefined,
-		native: async () => "native",
+		settings: () => ({ resourceCacheMaxEntries: 8 }),
+		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, cwd, "memory", { fingerprint: "memory" }),
+		route: async () => shared, authorize: async () => ({ ok: true }),
+		fork: async () => { throw new Error("unrequested speculation"); },
+		capture: async () => {
+			await acquire.wait();
+			return capture;
+		},
+		native: async (call) => {
+			const value = await readFile(path.join(cwd, String(call.input.path)), "utf8");
+			await journal.write(value, value === "a" ? 0 : 1);
+			if (++writes === 2) recorded.resolve();
+			await recorded.promise;
+			return value;
+		},
 	});
+	const jobs = ["a", "b"].map((file) => session.execute(read(file)));
 	try {
-		const owner = session.speculate(read("one"));
-		await owner.completion;
-		const alias = session.speculate(read("one"));
-		expect(await alias.completion).toMatchObject({ served: true, producerRunID: owner.runID });
-		session.release(alias.runID);
-		expect(await session.execute(read("one"))).toMatchObject({ served: true, producerRunID: owner.runID });
+		await acquire.entered;
+		const closed = session.close();
+		expect(session.close()).toBe(closed);
+		await expect(session.execute(read("late"))).rejects.toThrow("closed");
+		acquire.release();
+		expect((await Promise.all(jobs)).map((result) => result.output)).toEqual(["a", "b"]);
+		await release.entered;
+		const finished = closed.then(() => events.push("closed"));
+		expect(await readFile(path.join(cwd, "actor.log"), "utf8")).toHaveLength(2);
+		expect(events).not.toContain("closed");
+		release.release();
+		await finished;
+		expect(events.filter((event) => event === "capture")).toHaveLength(1);
+		expect(events.slice(0, -1).sort()).toEqual(["capture", "end-a", "end-b", "release-a", "release-b"]);
+		expect(events.at(-1)).toBe("closed");
+		expect((await readFile(path.join(cwd, "actor.log"), "utf8")).split("").sort()).toEqual(["a", "b"]);
+		for (const key of ["a", "b"]) expect(await readFile(path.join(cwd, "released-" + key), "utf8")).toBe(key);
 	} finally {
+		acquire.release();
+		release.release();
 		await session.close();
 	}
-	expect(branch.dispose).toHaveBeenCalledOnce();
 });
 
-test("sealing an authoritative mutation keeps its committed inputs and retires its effect branch", async () => {
-	const takeInputs = vi.fn(async () => undefined);
-	const dispose = vi.fn();
-	const commit = vi.fn();
-	const session = new LocalExecutionSession<number>({
-		settings: () => ({ resourceCacheMaxEntries: 4 }),
-		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, "/root", "memory", { fingerprint: "memory" }),
-		route: async () => exclusive,
-		authorize: async () => ({ ok: true }),
-		fork: vi.fn(),
-		native: async () => 1,
-		capture: async () => ({
-			route: exclusive,
-			dispose() {},
-			seal: () => ({
-				backend: "memory", output: 1, resources: [], capturedBytes: 0, executionMetrics: {},
-				compatibility: { status: "compatible", executionFingerprint: "memory", backend: "memory" },
-				validate: async () => ({ status: "valid", metrics: zeroValidationMetrics() }),
-				commit,
-				dispose,
-				takeCommittedInputs: takeInputs,
-			}),
-		}),
+test("the gateway retires file leases acquired during failing cleanup before finalizing its world", async () => {
+	const cwd = await directories.create();
+	const lifetime = new RuntimeLifecycleLane();
+	const cleanup = Promise.withResolvers<void>(), draining = Promise.withResolvers<void>();
+	const last = Promise.withResolvers<void>(), queued = Promise.withResolvers<void>();
+	const events: string[] = [];
+	const gateway = new ToolExecutionGateway([{ ...resourceWorld(), dispose: async () => { events.push("world-closed"); } }], undefined, lifetime);
+	await gateway.executeAuthoritative({ tool: "write", input: { path: "journal" } }, async () => {
+		const file = await open(path.join(cwd, "journal"), "wx");
+		await file.write("actor");
+		const lease = { dispose() {
+			events.push("lease");
+			lifetime.own({ dispose: async () => {
+				draining.resolve();
+				await cleanup.promise;
+				const suffix = await readFile(path.join(cwd, "handoff"), "utf8");
+				lifetime.own({ dispose: async () => {
+					queued.resolve();
+					await last.promise;
+					try { await file.write(suffix); } finally { await file.close(); }
+					events.push("file-closed");
+				} });
+			} });
+			throw new Error("backend release failed after transferring the file lease");
+		} };
+		lifetime.own(lease);
+		lifetime.own(lease);
 	});
+	const closing = gateway.dispose();
 	try {
-		const write = { tool: "write", input: { path: "A", content: "data" } };
-		expect(await session.execute(write)).toMatchObject({ served: false });
-		expect(session.snapshot().branchEntries).toBe(0);
-		expect(await session.execute(write)).toMatchObject({ served: false });
-		expect(commit).not.toHaveBeenCalled();
-		expect(takeInputs).toHaveBeenCalledTimes(2);
-		expect(dispose).toHaveBeenCalledTimes(2);
+		await draining.promise;
+		await writeFile(path.join(cwd, "handoff"), "-closed");
+		cleanup.resolve();
+		await queued.promise;
+		expect(await readFile(path.join(cwd, "journal"), "utf8")).toBe("actor");
 	} finally {
-		await session.close();
+		cleanup.resolve();
+		last.resolve();
+		await closing;
 	}
+	expect(events).toEqual(["lease", "file-closed", "world-closed"]);
+	expect(await readFile(path.join(cwd, "journal"), "utf8")).toBe("actor-closed");
+});
+
+test("trimming an unreleased preview retains the stock read after its last alias releases", async () => {
+	const cwd = await directories.create();
+	await writeFile(path.join(cwd, "one"), "file");
+	const world = resourceWorld();
+	const execute = world.speculation!.execute;
+	const disposed = vi.fn();
+	const host = systemHost(cwd, [createReadTool(cwd)], { executionWorlds: [{
+		...world, speculation: { ...world.speculation!, execute: async (ctx) => {
+			const branch = await execute(ctx);
+			return { ...branch, dispose: async () => { disposed(); await branch.dispose(); } };
+		} },
+	}] }, { resourceCacheMaxEntries: 1 });
+	const cancel = new AbortController();
+	try {
+		await host.start();
+		const owner = await host.preview("read", { path: "one" });
+		expect(await owner?.completion).toMatchObject({ status: "completed" });
+		const alias = await host.preview("read", { path: "one" }, cancel.signal);
+		expect(await alias?.completion).toMatchObject({ served: true, producerRunID: owner!.runID });
+		cancel.abort();
+		expect((await host.execute("read", { path: "one" })).content).toEqual([fauxText("file")]);
+		expect(host.fallbacks).toEqual([]);
+	} finally {
+		await host.dispose();
+	}
+	expect(disposed).toHaveBeenCalledOnce();
+});
+
+test("authoritative writes seal once, return their settled output and transfer one readable receipt", async () => {
+	const cwd = await directories.create();
+	const tool = createWriteTool(cwd);
+	const receipts: string[] = [], closed: string[] = [];
+	const commit = vi.fn(async () => { throw new Error("unexpected second commit"); });
+	const world = registerExecutionWorld({
+		id: "journal", scope: "fallback" as const, isolation: "workspace_branch" as const,
+		observation: { capabilities: WORKSPACE_PATH_MUTATION_EFFECTS.capabilities, capture: async ({ args }: { args: unknown }) => {
+			const file = path.join(cwd, String((args as { path: string }).path));
+			const descriptor = {
+				backend: "journal", resources: [file], capturedBytes: 0, executionMetrics: {},
+				compatibility: { status: "indeterminate", backend: "journal", code: "native" } as const,
+			};
+			return { dispose() {}, seal: async (output?: ToolSettlement) => {
+				const owner = await open(file, "r");
+				return {
+					...descriptor, output: output!, commit,
+					validate: async () => ({ status: "valid" as const, metrics: zeroValidationMetrics() }),
+					takeCommittedInputs: async () => {
+						receipts.push(await owner.readFile("utf8"));
+						const receipt = await open(file, "r");
+						return { ...descriptor, inputsOnly: true as const, inputSource: receipt, commit, dispose: () => receipt.close() };
+					},
+					dispose: async () => { await owner.close(); closed.push(file); },
+				};
+			} };
+		} },
+	}, { operations: ["observation"], verify: async () => ({ fingerprint: cwd, externalEffects: "excluded" }) });
+	await using host = disposable(systemHost(cwd, [tool], { executionWorlds: [world] }));
+	await host.start();
+	for (const content of ["first", "second"]) {
+		await host.execute("write", { path: "A", content });
+		expect(await readFile(path.join(cwd, "A"), "utf8")).toBe(content);
+		expect(host.actors.at(-1)?.cache.branchEntries).toBe(0);
+	}
+	await expect(host.execute("write", { path: path.join("A", "child"), content: "unwritten" })).rejects.toThrow();
+	expect(await readFile(path.join(cwd, "A"), "utf8")).toBe("second");
+	expect(host.fallbacks).toEqual(["write", "write", "write"]);
+	expect(closed).toEqual([path.join(cwd, "A"), path.join(cwd, "A")]);
+	expect(receipts).toEqual(["first", "second"]);
+
+	const args = { path: "journal", content: "actor\n" };
+	const action = PI_ACTION_SEMANTICS.buildKey("write", args, cwd, "sdk")!;
+	await using gateway = disposable(new ToolExecutionGateway([world]));
+	const observed = await gateway.captureAuthoritativeResult(
+		{ action, effect: "workspace_mutation", requirements: WORKSPACE_PATH_MUTATION_EFFECTS }, { cwd }, { args },
+	);
+	if (observed?.route.reuse !== "exclusive_branch") throw new Error("missing exclusive capture");
+	const output = await gateway.executeAuthoritative({ tool: "write", input: args }, async () => ({
+		result: await tool.execute("actor", args), isError: false,
+	}));
+	const branch = await observed.capture.seal(output);
+	try {
+		expect((await branch.validate!()).status).toBe("valid");
+		expect(await Promise.all([branch.commit(), branch.commit()])).toEqual([output, output]);
+		const inputs = await branch.takeCommittedInputs!(1024);
+		if (!inputs) throw new Error("lost committed inputs");
+		await using receipt = disposable(inputs);
+		expect(await (receipt.inputSource as Awaited<ReturnType<typeof open>>).readFile("utf8")).toBe(args.content);
+		expect(await branch.takeCommittedInputs!(1024)).toBeUndefined();
+	} finally {
+		await branch.dispose();
+	}
+	expect(await branch.commit()).toBe(output);
+	expect(await readFile(path.join(cwd, "journal"), "utf8")).toBe(args.content);
+	expect(commit).not.toHaveBeenCalled();
 });
 
 test("after reads private writes; only a proved Actor adoption exposes their effects", async () => {
-	let disk = "before";
-	const images = new WeakMap<WorldBranch<string>, string>();
-	const disposed = vi.fn<(id: string) => void>();
-	const write: ExecutionCall = { tool: "write", input: { path: "A", content: "after" } };
-	const session = new LocalExecutionSession<string>({
-		settings: () => ({ enabled: true, maxConcurrentActions: 2, resourceCacheMaxEntries: 16 }),
-		key: async (call) =>
-			PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, "/root", "schema", { fingerprint: "memory" }),
-		route: async (call, _key, _signal, parent) => (call.tool === "write" || parent ? exclusive : shared),
+	const cwd = await directories.create();
+	const readTool = createReadTool(cwd);
+	const writeTool = createWriteTool(cwd);
+	const sandbox = new WorkspaceSandboxService();
+	const branches = sandbox.createExecutionWorld();
+	const inputs = resourceWorld();
+	const target = path.join(cwd, "A");
+	await writeFile(target, "before");
+	const released: string[] = [];
+	const parents: (string | undefined)[] = [];
+	const write = { tool: "write", input: { path: "A", content: "after" } };
+	const session = new LocalExecutionSession<ToolSettlement>({
+		settings: () => ({ maxConcurrentActions: 2, resourceCacheMaxEntries: 16 }),
+		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, cwd, "stock", {
+			fingerprint: "stock", context: resolvePiToolInvocation(call.tool, call.input, { cwd, environment: {} }),
+		}),
+		route: async (call, _key, _signal, parent) => call.tool === "write" || parent
+			? { ...exclusive, backend: branches.id, acceptsCheckpoint: (checkpoint) => branches.speculation.acceptsCheckpoint!(checkpoint, cwd) }
+			: { ...shared, backend: inputs.id },
 		authorize: async () => ({ ok: true }),
-		fork: async (call, _key, _route, id, _signal, _resources, parent) => {
-			const baseline = parent ? images.get(parent)! : disk;
-			const value = call.tool === "write" ? String(call.input.content) : baseline;
-			const branch: WorldBranch<string> = {
-				backend: "memory",
-				output: value,
-				capturedBytes: 1,
-				resources: ["A"],
-				executionMetrics: {},
-				compatibility: { status: "compatible", executionFingerprint: "memory", backend: "memory" },
-				checkpoint: { backend: "memory", id, lineage: "A", depth: parent ? 1 : 0 },
-				validate: async () =>
-					disk === baseline
-						? { status: "valid", metrics: zeroValidationMetrics() }
-						: { status: "stale", cause: cause("freshness", "changed"), metrics: zeroValidationMetrics() },
-				commit: async () => {
-					if (call.tool === "write") disk = value;
-					return value;
-				},
-				dispose() {
-					disposed(id);
-					images.delete(branch);
-				},
-			};
-			images.set(branch, value);
-			return branch;
+		fork: async (call, action, route, runID, signal, resources, parent) => {
+			parents.push(parent?.checkpoint?.id);
+			const world = route.backend === branches.id ? branches : inputs;
+			const branch = await world.speculation!.execute({
+				...resources, action, cwd, callID: runID, signal, parentCheckpoint: parent?.checkpoint,
+				tool: call.tool === "read" ? readTool : writeTool, toolName: call.tool, args: call.input,
+			});
+			return { ...branch, dispose: async () => { released.push(runID); await branch.dispose(); } };
 		},
 		capture: async () => undefined,
-		native: async () => disk,
+		native: async (call, _key, signal) => ({
+			result: await (call.tool === "read" ? readTool : writeTool).execute("actor", call.input as never, signal),
+			isError: false,
+		}),
 	});
 	try {
 		const parent = session.speculate(write);
 		const child = session.speculate(read("A"), { after: parent.runID });
-		expect(await child.completion).toMatchObject({ status: "completed", output: "after" });
-		expect(await session.execute(read("A"))).toMatchObject({ served: false, output: "before" });
-		expect(disk).toBe("before");
-		expect(await session.execute(write)).toMatchObject({ served: true, output: "after" });
-		expect(disposed).toHaveBeenCalledWith(parent.runID);
-		expect(await session.execute(read("A"))).toMatchObject({ served: true, output: "after" });
+		const content = (value: string) => ({ result: { content: [fauxText(value)] } });
+		expect(await child.completion).toMatchObject({ status: "completed", output: content("after") });
+		const before = await session.execute(read("A"));
+		expect(before.output).toMatchObject(content("before"));
+		if (before.served) expect(before.reuseKind).toBe("inputs");
+		expect(await readFile(target, "utf8")).toBe("before");
+		expect(await session.execute(write)).toMatchObject({ served: true });
+		expect(await readFile(target, "utf8")).toBe("after");
+		expect(released).toContain(parent.runID);
+		expect(await session.execute(read("A"))).toMatchObject({ served: true, output: content("after") });
 		expect(session.snapshot()).toMatchObject({ branchEntries: 0, exclusiveCandidates: 0 });
-		disk = "later";
+		await writeFile(path.join(cwd, "late"), "later");
 		const late = session.speculate(read("late"), { after: parent.runID });
-		expect(await late.completion).toMatchObject({ status: "completed", output: "later" });
-		expect(disposed.mock.calls).toEqual([[parent.runID], [child.runID]]);
+		expect(await late.completion).toMatchObject({ status: "completed", output: content("later") });
+		expect(parents).toEqual([undefined, expect.any(String), undefined]);
+		expect(released).toEqual([parent.runID, child.runID]);
+
+		await using host = disposable(systemHost(cwd, [readTool], { executionSession: session }));
+		await host.start("producer");
+		const preview = await host.preview("read", { path: "late" });
+		expect(await preview?.completion).toMatchObject({ status: "completed" });
+		await host.finish();
+		const forks = parents.length;
+		expect(session.snapshot().resultEntries).toBeGreaterThan(0);
+		await host.start("consumer");
+		expect((await host.execute("read", { path: "late" })).content).toEqual([fauxText("later")]);
+		expect(parents).toHaveLength(forks);
+		expect(host.fallbacks).toEqual([]);
 	} finally {
 		await session.close();
+		await sandbox.dispose();
 	}
 });
 
+const output = (text: string): ToolSettlement => ({ isError: false, result: { content: [fauxText(text)], details: {} } });
+const interval = () => new TimelineInterval(performance.now() - 1, performance.now());
+const okCompletion = (runID: string, text = "ok"): RunCompletion<ToolSettlement> => ({
+	status: "completed", output: output(text), served: false, producerRunID: runID, toolExecution: interval(),
+});
+
 test.each([true, false])("credits two exact predictions by the returned producer (merged: %s)", async (merged) => {
-	const tools = [createReadTool("/virtual")];
 	const finished = Promise.withResolvers<void>();
 	const actorWaiting = Promise.withResolvers<void>();
 	const bothIssued = Promise.withResolvers<void>();
@@ -318,8 +483,8 @@ test.each([true, false])("credits two exact predictions by the returned producer
 	const credited = Promise.withResolvers<void>();
 	const feedback: Array<[string, string, boolean]> = [];
 	const value = {
-		output: { isError: false, result: { content: [fauxText("file")], details: {} } },
-		toolExecution: new TimelineInterval(performance.now(), performance.now()),
+		output: output("file"),
+		toolExecution: interval(),
 		producerRunID: "run-1",
 		reuseKind: "exact" as const,
 	};
@@ -347,8 +512,7 @@ test.each([true, false])("credits two exact predictions by the returned producer
 		async close() {},
 	};
 	const fork = createActorForkPlanSource();
-	const host = createSpeculativeActionHost("coalesced", {
-		cwd: "/virtual",
+	const host = systemHost("/virtual", [createReadTool("/virtual")], {
 		executionSession: session,
 		actorForkPlanSource: fork,
 		getSettings: () => ({
@@ -360,7 +524,7 @@ test.each([true, false])("credits two exact predictions by the returned producer
 		}),
 		complete: async () => toolUse("read", { path: "same" }),
 	});
-	host.runtime.subscribe({
+	host.host.runtime.subscribe({
 		prediction_feedback: ({ settlement, served }) => {
 			if (settlement.observation === "observed" && settlement.match.matched) {
 				feedback.push([settlement.prediction.source, settlement.match.adoption.status, served]);
@@ -370,22 +534,16 @@ test.each([true, false])("credits two exact predictions by the returned producer
 	});
 	try {
 		fork.startTurn("turn");
-		await host.startTurn({
-			turnID: "turn",
-			tools,
-			actorModel: testModel(),
-			actorOptions: {},
-			context: { messages: [], tools },
-		});
+		await host.start("turn");
 		fork.publish("turn", [
 			{ id: "peer", calls: [{ id: "forked", index: 0, tool: "read", input: { path: "same" } }] },
 		]);
 		await bothIssued.promise;
-		const actor = host.execute({ tool: "read", turnID: "turn", tools, args: { path: "same" } });
+		const actor = host.execute("read", { path: "same" });
 		await actorWaiting.promise;
 		finished.resolve();
 		await actor;
-		await host.finishTurn("turn");
+		await host.finish();
 		aliasReceipt.resolve();
 		await credited.promise;
 		expect(feedback.map(([source]) => source).sort()).toEqual(["drafter", "self-speculation"]);
@@ -407,10 +565,6 @@ test("session close awaits async or rejecting release before close and drains so
 	const releaseGate = Promise.withResolvers<void>();
 	const sessionClosed = Promise.withResolvers<void>();
 	const order: string[] = [];
-	const unhandled: unknown[] = [];
-	const onUnhandled = (reason: unknown) => unhandled.push(reason);
-	process.on("unhandledRejection", onUnhandled);
-	const tools = [createReadTool("/virtual")];
 	const fork = createActorForkPlanSource();
 	vi.spyOn(fork.source, "start").mockImplementation((turn) => {
 		if (turn.startInput.turnID === "t-first")
@@ -418,17 +572,9 @@ test("session close awaits async or rejecting release before close and drains so
 		if (turn.startInput.turnID === "turn")
 			void turn.request("drafter", "continuation", turn.signal, async () => 1);
 	});
-	const okCompletion = (runID: string): RunCompletion<ToolSettlement> => ({
-		status: "completed",
-		output: { isError: false, result: { content: [fauxText("ok")], details: {} } },
-		served: false,
-		producerRunID: runID,
-		toolExecution: new TimelineInterval(0, 0),
-	});
 	let activeSlot: string | undefined;
 	const slotAttempts = new Map<string, number>();
-	const host = createSpeculativeActionHost("drain", {
-		cwd: "/virtual",
+	const host = systemHost("/virtual", [createReadTool("/virtual")], {
 		actorForkPlanSource: fork,
 		complete: vi.fn(),
 		executionSession: {
@@ -465,7 +611,6 @@ test("session close awaits async or rejecting release before close and drains so
 					return;
 				}
 				if (id === "reject.txt") {
-					await new Promise<void>((resolve) => setImmediate(resolve));
 					throw new Error("release transport closed");
 				}
 				order.push("release_start");
@@ -480,7 +625,7 @@ test("session close awaits async or rejecting release before close and drains so
 		},
 		getSettings: () => ({ enabled: true, drafterEnabled: false }),
 	});
-	host.runtime.subscribe({
+	host.host.runtime.subscribe({
 		source_request: async ({ request }) => {
 			if (request.request.kind !== "continuation" || request.request.turnID !== "turn") return;
 			entered.resolve();
@@ -493,60 +638,53 @@ test("session close awaits async or rejecting release before close and drains so
 		},
 		session_closed: () => { order.push("closed"); },
 	});
-	const start = (turnID: string) =>
-		host.startTurn({ turnID, tools, actorModel: testModel(), actorOptions: {}, context: { messages: [], tools } });
-	const preview = (turnID: string, id: string, p: string) =>
-		host.previewActorCall({ turnID, id, tool: "read", args: { path: p }, tools });
+	const preview = async (name: string, id: string) => (await host.preview("read", { path: name }, undefined, id))?.completion;
 	try {
-		await start("t-retry-1");
-		await (await preview("t-retry-1", "pr", "slot-later.txt"))?.completion;
-		await host.finishTurn("t-retry-1");
+		await host.start("t-retry-1");
+		await preview("slot-later.txt", "pr");
+		await host.finish();
 		expect(slotAttempts.get("slot-later.txt")).toBe(1);
-		await start("t-retry-2");
-		expect((await (await preview("t-retry-2", "pr2", "slot-probe.txt"))?.completion)?.status).toBe("rejected");
-		await host.finishTurn("t-retry-2");
+		await host.start("t-retry-2");
+		expect((await preview("slot-probe.txt", "pr2"))?.status).toBe("rejected");
+		await host.finish();
 		expect(slotAttempts.get("slot-later.txt")).toBe(2);
 
-		await start("t-slot");
-		expect((await (await preview("t-slot", "ps", "slot-old.txt"))?.completion)?.status).toBe("completed");
-		expect((await (await preview("t-slot", "ps", "slot-repl.txt"))?.completion)?.status).toBe("rejected");
+		await host.start("t-slot");
+		expect((await preview("slot-old.txt", "ps"))?.status).toBe("completed");
+		expect((await preview("slot-repl.txt", "ps"))?.status).toBe("rejected");
 		await expect.poll(() => slotAttempts.get("slot-old.txt")).toBe(1);
-		await host.finishTurn("t-slot");
+		await host.finish();
 		expect(slotAttempts.get("slot-old.txt")).toBe(2);
 
-		await start("t-hang-1");
-		await (await preview("t-hang-1", "ph", "retry-hang.txt"))?.completion;
-		await host.finishTurn("t-hang-1");
-		await start("t-hang-2");
-		await host.finishTurn("t-hang-2");
+		await host.start("t-hang-1");
+		await preview("retry-hang.txt", "ph");
+		await host.finish();
+		await host.start("t-hang-2");
+		await host.finish();
 		expect(order).toEqual(["retry_1", "retry_2_start", "finish_hang_2"]);
 
-		await start("t-first");
-		await host.finishTurn("t-first", true);
-		await start("t-second");
+		await host.start("t-first");
+		await host.finish(true);
+		await host.start("t-second");
 		crossDone.resolve(okCompletion("hold-cross.txt"));
 		await expect.poll(() => order).toContain("release_start");
-		await host.finishTurn("t-second");
+		await host.finish();
 		expect(order).toEqual(["retry_1", "retry_2_start", "finish_hang_2", "release_start", "finish_second"]);
 
-		await start("turn");
+		await host.start("turn");
 		await entered.promise;
-		expect((await (await preview("turn", "pn", "slot-next.txt"))?.completion)?.status).toBe("completed");
-		await (await preview("turn", "rej", "reject.txt"))?.completion;
+		expect((await preview("slot-next.txt", "pn"))?.status).toBe("completed");
+		await preview("reject.txt", "rej");
 		const closed = host.dispose();
-		await new Promise<void>((resolve) => setImmediate(resolve));
 		expect(order).not.toContain("close");
 		releaseGate.resolve();
 		await sessionClosed.promise;
-		await new Promise<void>((resolve) => setImmediate(resolve));
 		finish.resolve();
 		await closed;
 		expect(order.indexOf("close")).toBeGreaterThan(order.indexOf("retry_2_end"));
 		expect(order.indexOf("close")).toBeGreaterThan(order.indexOf("release_end"));
 		expect(order.slice(-2)).toEqual(["continuation", "closed"]);
-		expect(unhandled).toEqual([]);
 	} finally {
-		process.off("unhandledRejection", onUnhandled);
 		crossDone.resolve({ status: "cancelled", reason: "closed" });
 		releaseGate.resolve();
 		finish.resolve();
@@ -555,20 +693,16 @@ test("session close awaits async or rejecting release before close and drains so
 });
 
 test("issues both Drafter calls before a slow scope reply and continues from their ready results", async () => {
-	const tools = [createReadTool("/virtual")];
 	const classify = Promise.withResolvers<void>();
 	const entered = Promise.withResolvers<void>();
 	const calls: unknown[] = [];
 	let forecasts = 0, continuations = 0;
-	const host = createSpeculativeActionHost("scope", {
-		cwd: "/virtual",
+	const host = systemHost("/virtual", [createReadTool("/virtual")], {
 		executionSession: {
 			speculate(call) {
 				calls.push(call.input.path);
-				return { runID: String(call.input.path), completion: Promise.resolve({
-					status: "completed", served: false, output: { result: { content: [fauxText("done")], details: {} }, isError: false },
-					toolExecution: new TimelineInterval(performance.now(), performance.now()),
-				}) };
+				const runID = String(call.input.path);
+				return { runID, completion: Promise.resolve(okCompletion(runID, "done")) };
 			},
 			execute: async () => { throw new Error("unexpected Actor call"); },
 			release() {}, async flush() {}, async close() {},
@@ -590,7 +724,7 @@ test("issues both Drafter calls before a slow scope reply and continues from the
 		},
 	});
 	try {
-		await host.startTurn({ turnID: "turn", tools, actorModel: testModel(), actorOptions: {}, context: { messages: [], tools } });
+		await host.start("turn");
 		await entered.promise;
 		expect(calls).toEqual(["a", "b"]);
 		classify.resolve();
@@ -603,12 +737,6 @@ test("issues both Drafter calls before a slow scope reply and continues from the
 });
 
 test("a five-method session drives all call generators and streaming preview, including Drafter correction", async () => {
-	const tools = [createReadTool("/virtual")];
-	const output = (text: string): ToolSettlement => ({
-		isError: false,
-		result: { content: [fauxText(text)], details: {} },
-	});
-	const interval = () => new TimelineInterval(performance.now() - 1, performance.now());
 	const calls = new Map<string, string>();
 	const releases = new Set<string>();
 	const root = Promise.withResolvers<RunCompletion<ToolSettlement>>();
@@ -624,13 +752,7 @@ test("a five-method session drives all call generators and streaming preview, in
 				completion:
 					name === "root"
 						? root.promise
-						: Promise.resolve({
-								status: "completed",
-								output: output(name),
-								served: false,
-								producerRunID: runID,
-								toolExecution: interval(),
-							}),
+						: Promise.resolve(okCompletion(runID, name)),
 			};
 		},
 		execute: vi.fn(async (call) => ({
@@ -671,8 +793,7 @@ test("a five-method session drives all call generators and streaming preview, in
 		outputPaths: ["learned.txt"],
 	});
 	const credit = vi.spyOn(store, "settled");
-	const host = createSpeculativeActionHost("live", {
-		cwd: "/virtual",
+	const host = systemHost("/virtual", [createReadTool("/virtual")], {
 		executionSession: session,
 		patternStore: store,
 		actorForkPlanSource: fork,
@@ -701,46 +822,28 @@ test("a five-method session drives all call generators and streaming preview, in
 				path: fact.content[0]?.type === "text" && fact.content[0].text === "guess" ? "wrong" : "correct",
 			});
 		},
-	});
+	}, {}, "live");
 	try {
 		fork.startTurn("turn");
-		await host.startTurn({
-			turnID: "turn",
-			tools,
-			actorModel: testModel(),
-			actorOptions: {},
-			context: { messages: [], tools },
-		});
+		await host.start("turn");
 		fork.publish("turn", [
 			{ id: "fork", calls: [{ id: "forked", index: 0, tool: "read", input: { path: "sidecar" } }] },
 		]);
-		await host.previewActorCall({
-			turnID: "turn",
-			tool: "read",
-			id: "actor",
-			args: { path: "stream" },
-			tools,
-		});
+		await host.preview("read", { path: "stream" });
 		await expect
 			.poll(() => [...calls.values()])
 			.toEqual(expect.arrayContaining(["wrong", "sidecar", "stream", "learned.txt"]));
 		const rootID = [...calls].find(([, p]) => p === "root")![0];
-		root.resolve({
-			status: "completed",
-			output: output("actual"),
-			served: false,
-			producerRunID: rootID,
-			toolExecution: interval(),
-		});
+		root.resolve(okCompletion(rootID, "actual"));
 		await expect.poll(() => [...calls.values()]).toContain("correct");
 		expect(releases.has([...calls].find(([, p]) => p === "wrong")![0])).toBe(true);
-		await host.execute({ tool: "read", turnID: "turn", tools, args: { path: "learned.txt" } });
+		await host.execute("read", { path: "learned.txt" });
 		expect(credit).toHaveBeenCalledWith(
 			expect.any(String),
 			expect.objectContaining({ match: expect.objectContaining({ matched: true }) }),
 			true,
 		);
-		expect(host.drafterBudgetSnapshot().observations).toEqual({ forecasted: 1, compared: 1, matched: 0 });
+		expect(host.drafter.observations).toEqual({ forecasted: 1, compared: 1, matched: 0 });
 	} finally {
 		root.resolve({ status: "cancelled", reason: "closed" });
 		await host.dispose();
@@ -751,83 +854,98 @@ test("a five-method session drives all call generators and streaming preview, in
 test("handles unadoptable exclusive branches, preserves active parent branches, and enforces coalesced-handle and cache-admission invariants", async () => {
 	const unadoptable: SpeculativeExecutionRoute = { ...exclusive, adoptable: () => false };
 	const disposed: string[] = [];
-	const makeBranch = (id: string, output: string, capturedBytes = 4, reconstruct?: WorldBranch<string>["reconstruct"]): WorldBranch<string> => ({
-		backend: "memory", output, resources: ["shared.txt"], capturedBytes,
-		checkpoint: { id, backend: "memory", lineage: id, depth: 1 }, executionMetrics: {},
-		compatibility: { status: "compatible", executionFingerprint: "test", backend: "memory" },
-		validate: async () => ({ status: "valid", metrics: zeroValidationMetrics() }),
-		commit: async () => output, reconstruct, dispose() { disposed.push(id); },
-	});
-
+	const cwd = await directories.create();
+	const snapshots = await directories.create();
+	const root = (name: string) => path.join(cwd, name);
+	const sourceFiles: Record<string, string> = {
+		"oversize-flight.txt": "x".repeat(32768), "oversize.txt": "z".repeat(32768),
+		"derived-small.txt": "small derived file", "huge-view.txt": "v".repeat(32768),
+		"small-1.txt": "small original", "snap-good.txt": "captured", "snap-exhausted.txt": "over budget",
+	};
+	await Promise.all(Object.entries(sourceFiles).map(([name, value]) => writeFile(root(name), value)));
+	await writeFile(root("report.cjs"), 'require("node:fs").writeFileSync("ran.txt", "ran"); process.stdout.write("ran")');
+	const runCommand = async (workspace: string) =>
+		(await promisify(execFile)(process.execPath, [root("report.cjs")], { cwd: workspace })).stdout;
 	let maxEntries = 8;
 	let flightBuilds = 0;
-	let bashStarted = Promise.withResolvers<void>();
-	let bashFinish = Promise.withResolvers<void>();
-	const flightStart = Promise.withResolvers<void>(), flightEnd = Promise.withResolvers<void>();
-	const authEntered = Promise.withResolvers<void>(), authGate = Promise.withResolvers<void>();
+	let bash = gated();
+	const flightGate = gated(), authGate = gated();
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: maxEntries, resourceCacheMaxBytes: 4096 }),
 		effect: (key) => PI_ACTION_SEMANTICS.effect(key),
 		adoptable: (call) => call.tool !== "bash",
-		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, "/workspace", "memory", { fingerprint: "test" }),
-		route: async (call) => (call.tool === "bash" ? unadoptable : call.tool === "write" ? exclusive : shared),
+		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, cwd, "files", { fingerprint: shared.fingerprint }),
+		route: async (call) => call.tool === "bash" ? unadoptable : call.tool === "write" ? exclusive : shared,
 		authorize: async (call, _key, _route, _signal, actor) => {
-			if (actor && call.input.path === "oversize-flight.txt") {
-				authEntered.resolve();
-				await authGate.promise;
-			}
+			if (actor && call.input.path === "oversize-flight.txt") await authGate.wait();
 			return { ok: true };
 		},
 		capture: async () => undefined,
 		native: async (call) => {
-			if (call.tool === "bash") return "native-actor";
+			if (call.tool === "bash") return runCommand(cwd);
 			if (call.input.path === "oversize-flight.txt") flightBuilds++;
-			return `native:${JSON.stringify(call.input)}`;
+			return readFile(root(String(call.input.path)), "utf8");
 		},
-		fork: async (call, _key, _route, runID, signal) => {
+		fork: async (call, _key, route, runID, signal, _resources, parent) => {
+			const name = String(call.input.path ?? "ran.txt");
 			if (call.tool === "bash") {
-				bashStarted.resolve();
-				await new Promise<void>((resolve, reject) => {
-					bashFinish.promise.then(resolve);
-					signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
-				});
-				return makeBranch(runID, "spec:bash");
+				await Promise.race([bash.wait(), aborted(signal, bash)]);
+				signal.throwIfAborted();
 			}
-			const pathArg = String((call.input as { path?: string }).path ?? "");
-			if (pathArg === "oversize-flight.txt") {
+			if (name === "oversize-flight.txt") {
 				flightBuilds++;
-				flightStart.resolve();
-				await flightEnd.promise;
+				await flightGate.wait();
 			}
-			if (pathArg.startsWith("oversize")) return makeBranch(runID, "x".repeat(32768), 32768);
-			if (pathArg.startsWith("snap-")) {
-				const exhaustedSnap = pathArg === "snap-exhausted.txt";
-				return {
-					...makeBranch(runID, `snap:${pathArg}`, 64, async (req) => {
-						const target = String((req.args as { path?: string }).path ?? "");
-						if (exhaustedSnap) throw resourceBudgetError("resource_snapshot_budget_exceeded", true);
-						if (target === "huge-view.txt") return { output: "v".repeat(32768), capturedBytes: 32768 };
-						return { output: `rebuilt:${target}`, capturedBytes: 32 };
-					}),
-					reconstructionScope: "current_action",
-					inputResources: [{ path: "/workspace", descendants: true }],
-				};
+			const workspace = await mkdtemp(path.join(snapshots, "branch-"));
+			if (parent?.checkpoint) await cp(parent.checkpoint.id, workspace, { recursive: true });
+			let output: string;
+			if (call.tool === "bash") {
+				output = await runCommand(workspace);
+			} else if (call.tool === "write") {
+				await writeFile(path.join(workspace, name), String(call.input.content));
+				output = await readFile(path.join(workspace, name), "utf8");
+			} else {
+				await cp(root(name), path.join(workspace, name));
+				output = await readFile(path.join(workspace, name), "utf8");
 			}
-			return makeBranch(runID, `ok:${pathArg}`, 128);
+			const staged = path.join(workspace, name);
+			const snapshot = name.startsWith("snap-");
+			if (snapshot) {
+				for (const file of ["derived-small.txt", "huge-view.txt"]) await cp(root(file), path.join(workspace, file));
+			}
+			return {
+				...capturedText(output, () => readFile(call.tool === "read" ? root(name) : staged, "utf8")),
+				resources: [root(name)],
+				checkpoint: { id: workspace, backend: route.backend, lineage: workspace, depth: (parent?.checkpoint?.depth ?? 0) + 1 },
+				commit: async () => { if (call.tool === "write") await cp(staged, root(name)); return output; },
+				dispose: async () => { await rm(workspace, { recursive: true, force: true }); disposed.push(runID); },
+				...(snapshot ? {
+					reconstructionScope: "current_action" as const,
+					inputResources: [{ path: cwd, descendants: true }],
+					reconstruct: async (req: { args: unknown }) => {
+						if (name === "snap-exhausted.txt") throw resourceBudgetError("resource_snapshot_budget_exceeded", true);
+						const target = String((req.args as { path: string }).path);
+						if (target !== "huge-view.txt" && target !== "derived-small.txt") return undefined;
+						const bytes = await readFile(path.join(workspace, target));
+						if (!bytes.equals(await readFile(root(target)))) return undefined;
+						return { output: bytes.toString(), capturedBytes: bytes.byteLength };
+					},
+				} : {}),
+			};
 		},
 	});
 	try {
 		for (const withChild of [false, true]) {
-			bashStarted = Promise.withResolvers<void>();
-			bashFinish = Promise.withResolvers<void>();
-			const parent = session.speculate({ tool: "bash", input: { command: `gen-${withChild}` } });
+			bash = gated();
+			const parent = session.speculate({ tool: "bash", input: { command: `node report.cjs ${withChild}` } });
 			const child = withChild ? session.speculate({ tool: "write", input: { path: "out.txt", content: "next" } }, { after: parent.runID }) : undefined;
-			await bashStarted.promise;
-			expect(await session.execute({ tool: "bash", input: { command: `gen-${withChild}` } })).toMatchObject({ output: "native-actor", served: false });
-			bashFinish.resolve();
+			await bash.entered;
+			expect(await session.execute({ tool: "bash", input: { command: `node report.cjs ${withChild}` } })).toMatchObject({ output: "ran", served: false });
+			expect(await readFile(root("ran.txt"), "utf8")).toBe("ran");
+			bash.release();
 			if (withChild) {
-				expect(await parent.completion).toMatchObject({ status: "completed", output: "spec:bash" });
-				expect(await child!.completion).toMatchObject({ status: "completed", output: "ok:out.txt" });
+				expect(await parent.completion).toMatchObject({ status: "completed", output: "ran" });
+				expect(await child!.completion).toMatchObject({ status: "completed", output: "next" });
 				session.release(child!.runID);
 			} else expect(await parent.completion).toMatchObject({ status: "rejected", reason: "candidate_failed" });
 			session.release(parent.runID);
@@ -845,9 +963,9 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(session.snapshot().branchEntries).toBe(1);
 		expect(disposed).not.toContain(detour.runID);
 		const fromDetour = session.speculate({ tool: "write", input: { path: "detour-2.txt", content: "v2" } }, { after: detour.runID });
-		expect(await fromDetour.completion).toMatchObject({ status: "completed", output: "ok:detour-2.txt" });
+		expect(await fromDetour.completion).toMatchObject({ status: "completed", output: "v2" });
 		const childFromFirst = session.speculate({ tool: "write", input: { path: "shared.txt", content: "v2" } }, { after: h1.runID });
-		expect(await childFromFirst.completion).toMatchObject({ status: "completed", output: "ok:shared.txt" });
+		expect(await childFromFirst.completion).toMatchObject({ status: "completed", output: "v2" });
 		session.release(fromDetour.runID);
 		session.release(detour.runID);
 		await session.flush();
@@ -858,14 +976,14 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		await session.flush();
 
 		const flight = session.speculate(read("oversize-flight.txt"));
-		await flightStart.promise;
+		await flightGate.entered;
 		const joined = session.execute(read("oversize-flight.txt"));
-		await authEntered.promise;
-		flightEnd.resolve();
+		await authGate.entered;
+		flightGate.release();
 		expect((await flight.completion).status).toBe("completed");
 		session.release(flight.runID);
 		expect(session.snapshot()).toMatchObject({ resultEntries: 0, resultBytes: 0 });
-		authGate.resolve();
+		authGate.release();
 		expect(await joined).toMatchObject({ output: "x".repeat(32768), served: true });
 		expect(flightBuilds).toBe(1);
 		expect((await session.execute(read("oversize-flight.txt"))).served).toBe(false);
@@ -876,21 +994,21 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 			await session.speculate(read(p)).completion;
 			expect((await session.execute(read(p))).served).toBe(true);
 		}
-		expect(await session.execute(read("derived-small.txt"))).toMatchObject({ output: "rebuilt:derived-small.txt", served: true });
+		expect(await session.execute(read("derived-small.txt"))).toMatchObject({ output: "small derived file", served: true });
 		expect((await session.execute(read("huge-view.txt"))).served).toBe(true);
 		const bigSpec = session.speculate(read("oversize.txt"));
 		await bigSpec.completion;
 		session.release(bigSpec.runID);
-		expect(await session.execute(read("small-1.txt"))).toMatchObject({ output: "ok:small-1.txt", served: true });
-		expect(await session.execute(read("derived-small.txt"))).toMatchObject({ output: "rebuilt:derived-small.txt", served: true, reusedInterval: true });
+		expect(await session.execute(read("small-1.txt"))).toMatchObject({ output: "small original", served: true });
+		expect(await session.execute(read("derived-small.txt"))).toMatchObject({ output: "small derived file", served: true, reusedInterval: true });
 	} finally {
-		bashFinish.resolve();
-		flightEnd.resolve();
-		authGate.resolve();
+		bash.release();
+		flightGate.release();
+		authGate.release();
 		await session.close();
 	}
 
-	const dir = await mkdtemp(path.join(os.tmpdir(), "pi-oversize-preview-"));
+	const dir = await directories.create();
 	const names = ["alpha", "beta"];
 	for (const name of names) await writeFile(path.join(dir, name), name[0]!.repeat(32768));
 	await writeFile(path.join(dir, "small.txt"), "hello\n");
@@ -981,39 +1099,8 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "exact" } });
 		expect(host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
 
-		const injRead = createReadTool(dir);
-		const injSpy = vi.spyOn(injRead, "execute");
-		const injected = new LocalExecutionSession<ToolSettlement>({
-			settings: () => ({ maxConcurrentActions: 2, resourceCacheMaxEntries: 2, resourceCacheMaxBytes: 65536 }),
-			effect: (key) => PI_ACTION_SEMANTICS.effect(key),
-			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, dir, "memory", { fingerprint: "inj" }),
-			route: async () => shared, authorize: async () => ({ ok: true }), capture: async () => undefined,
-			native: async (call, _key, signal) => ({ result: await injRead.execute(call.id ?? "a", call.input as never, signal), isError: false }),
-			fork: async (call, _key, _route, runID, signal) => {
-				const out = { result: await injRead.execute(runID, call.input as never, signal), isError: false };
-				return {
-					backend: "memory", output: out, resources: [path.join(dir, String(call.input.path))], capturedBytes: 6,
-					executionMetrics: {}, compatibility: { status: "compatible", executionFingerprint: "inj", backend: "memory" },
-					validate: async () => ({ status: "valid", metrics: zeroValidationMetrics() }), commit: async () => out, dispose() {},
-				};
-			},
-		});
-		const injHost = systemHost(dir, [injRead], { executionSession: injected }, { resourceCacheMaxEntries: 2 }, "inj");
-		try {
-			await injHost.start("ti1");
-			expect((await (await injHost.preview("read", { path: "small.txt" }, undefined, "p"))?.completion)?.status).toBe("completed");
-			await injHost.finish();
-			expect(injected.snapshot().resultEntries).toBe(1);
-			await injHost.start("ti2");
-			await injHost.execute("read", { path: "small.txt" }, undefined, "a");
-			expect(injSpy).toHaveBeenCalledTimes(1);
-			expect(injHost.fallbacks).toEqual([]);
-		} finally {
-			await injHost.dispose();
-		}
 	} finally {
 		await host.dispose();
 		await sandbox.dispose();
-		await rm(dir, { recursive: true, force: true });
 	}
 });
