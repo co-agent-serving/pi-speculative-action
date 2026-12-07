@@ -2821,12 +2821,6 @@ index 6e4ab93..531422a 100644
              processes,
          }
      }
-@@ -2511,3 +2444,5 @@ mod mount_ro_tests {
-         assert!(c.can_write(Path::new("/data/file")));
-     }
- }
-+
-+
 diff --git a/crates/sandlock-core/src/chroot/resolve.rs b/crates/sandlock-core/src/chroot/resolve.rs
 index f796767..46c711a 100644
 --- a/crates/sandlock-core/src/chroot/resolve.rs

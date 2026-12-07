@@ -926,26 +926,30 @@ static int metadata_enter(struct pt_regs *registers, unsigned secure) {
   struct pi_domain_event *event = metadata_begin(owner, call.id, PI_CALL, state);
   if (!event)
     return 0;
-  struct {
+  struct pi_call_head {
     __u32 number, layout;
     __u64 args[6];
     struct pi_event_file first, second;
-  } head = {.number = number, .layout = layout, .first = event_file(first)};
-  __builtin_memcpy(head.args, call.arguments, sizeof(head.args));
+  };
+  struct pi_call_head *head = (struct pi_call_head *)event->bytes;
+  __builtin_memset(head, 0, sizeof(*head));
+  head->number = number;
+  head->layout = layout;
+  head->first = event_file(first);
+  __builtin_memcpy(head->args, call.arguments, sizeof(head->args));
   if (fd2)
-    head.second = event_file(task_fd(operand(&call, fd2)));
-  if (number == __NR_clone3 && bpf_probe_read_user(&head.args[0], 8, (void *)call.arguments[0]))
+    head->second = event_file(task_fd(operand(&call, fd2)));
+  if (number == __NR_clone3 && bpf_probe_read_user(&head->args[0], 8, (void *)call.arguments[0]))
     event->error = -14;
-  if (number == __NR_openat2 && bpf_probe_read_user(&head.args[2], 8, (void *)call.arguments[2]))
+  if (number == __NR_openat2 && bpf_probe_read_user(&head->args[2], 8, (void *)call.arguments[2]))
     event->error = -14;
   if (number == __NR_sendmsg) {
     struct { void *name; unsigned long name_size; void *vectors; unsigned long count;
              void *control; unsigned long control_size; } message;
-    head.args[5] = bpf_probe_read_user(&message, sizeof(message), (void *)call.arguments[1]) ||
-                   message.name || message.control_size;
+    head->args[5] = bpf_probe_read_user(&message, sizeof(message), (void *)call.arguments[1]) ||
+                    message.name || message.control_size;
   }
-  __builtin_memcpy(event->bytes, &head, sizeof(head));
-  event->size = sizeof(head);
+  event->size = sizeof(*head);
   metadata_emit(event, state);
   execution_path(owner, &call, state, (layout >> 4) & 15, PI_PATH);
   execution_path(owner, &call, state, (layout >> 8) & 15, PI_PATH2);
@@ -1429,11 +1433,13 @@ SEC("uprobe") int metadata_broker(struct pt_regs *registers) {
   struct pi_domain_event *event = metadata_begin(owner, id, kind, state);
   if (!event)
     return 0;
-  if (size > sizeof(event->bytes))
+  __u32 copy_size = size > sizeof(event->bytes) ? (__u32)(sizeof(event->bytes) + 1) : (__u32)size;
+  asm volatile("" : "+r"(copy_size));
+  if (copy_size > sizeof(event->bytes))
     event->error = -7;
   else {
-    event->size = size;
-    event->error = bpf_probe_read_user(event->bytes, size, data);
+    event->size = copy_size;
+    event->error = bpf_probe_read_user(event->bytes, copy_size, data);
   }
   if (kind == 4 || kind == 5)
     bpf_map_delete_elem(&metadata_notifications, &key);
