@@ -374,3 +374,90 @@ test("supersedes a stale in-flight early thinking probe when thinking_end arrive
 		await roots.dispose();
 	}
 });
+
+test("mid-thinking agreement does not suppress later action-intent or thinking_end probes and weights whole-call confidence", async () => {
+	const forkSnapshots: Array<{ attempt: number; reasoning: string }> = [];
+	let calls = 0;
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(JSON.stringify({ capabilities: { fork: true, logprobs: true, provider: true }, cached_context: true }));
+			return;
+		}
+		if (request.path !== defaults.forkPath) {
+			response.end("{}");
+			return;
+		}
+		calls++;
+		const snap = request.body.snapshot as { attempt: number; reasoning: string };
+		forkSnapshots.push({ attempt: snap.attempt, reasoning: snap.reasoning });
+		if (calls <= 2) {
+			// Two identical early guesses during thinking must NOT permanently settle before thinking finishes.
+			response.end(forkReply("early.txt", 0.96));
+			return;
+		}
+		// Multi-tool split (tool_name=0.80) with strong whole-call mean (-0.03 -> 0.970): 0.80^0.25 * 0.970^0.75 = 0.925 >= 0.90.
+		if (calls === 4) {
+			// Transient HTTP 503 must not permanently settle probing before thinking_end.
+			response.writeHead(503, { "content-type": "application/json" });
+			response.end(JSON.stringify({ error: "busy" }));
+			return;
+		}
+		response.end(forkReply(calls === 3 ? "intent.txt" : "end.txt", 0.80));
+	});
+	const roots = temporaryDirectories("pi-sidecar-intent-");
+	const cwd = await roots.create();
+	const settings = normalizeSelfSpeculationSettings({
+		enabled: true,
+		endpoint: http.endpoint,
+		forkTransport: "sidecar",
+		forkMaxAttempts: 12,
+		forkRetryStreamUpdates: 10,
+		forkBoundaryStreamUpdates: 1,
+	});
+	const coordinator = new SelfSpeculationCoordinator({ settings: () => settings, requestID: () => "req-intent" });
+	const host = systemHost(cwd, [createReadTool(cwd)], {
+		actorForkPlanSource: coordinator.actorForkPlanSource,
+	}, { selfSpeculation: settings });
+	try {
+		await writeFile(path.join(cwd, "early.txt"), "early");
+		await writeFile(path.join(cwd, "intent.txt"), "intent");
+		await writeFile(path.join(cwd, "end.txt"), "end");
+		coordinator.startTurn("t1", testModel("actor"), { messages: [] }, 1);
+		await host.start("t1");
+		coordinator.decorateActorPayload({ model: "actor", messages: [] });
+		const think = (text: string) =>
+			coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: text, partial: undefined as never });
+		// Attempt 1 (chunk 1) -> early.txt
+		think("hmm ");
+		await expect.poll(() => forkSnapshots.length).toBe(1);
+		await host.ready(["early.txt"], "self-speculation");
+		// Attempt 2 (chunk 11, retryAt=1+10=11) -> same early.txt (must NOT settle during active thinking!)
+		for (let i = 0; i < 10; i++) think("word ");
+		await expect.poll(() => forkSnapshots.length).toBe(2);
+		// Next scheduled periodic probe would be at chunk 11 + 10*2 = 31.
+		// Emit 10 chunks with an action-intent sentence ending at chunk 21 -> triggers Attempt 3 early!
+		for (let i = 0; i < 9; i++) think("still thinking ");
+		think("Let me inspect intent.txt.");
+		await expect.poll(() => forkSnapshots.length).toBe(3);
+		await host.ready(["intent.txt"], "self-speculation");
+		// Attempt 4 at chunk 21 + 40 = 61 hits transient HTTP 503 and must NOT kill thinking_end Attempt 5.
+		for (let i = 0; i < 40; i++) think("more ");
+		await expect.poll(() => forkSnapshots.length).toBe(4);
+		await expect.poll(() => coordinator.snapshot().failures).toBe(1);
+		// thinking_end still fires Attempt 5 even after stabilization, intent trigger, and transient 503.
+		think(" done");
+		coordinator.observeActorOutput({ type: "thinking_end", contentIndex: 0, content: "", partial: undefined as never });
+		coordinator.observeActorOutput({ type: "toolcall_start", contentIndex: 1, partial: undefined as never });
+		await expect.poll(() => forkSnapshots.length).toBe(5);
+		await host.ready(["end.txt"], "self-speculation");
+		expect(await host.execute("read", { path: "end.txt" })).toMatchObject({
+			content: [{ type: "text", text: "end" }],
+		});
+		expect(host.fallbacks).toEqual([]);
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await Promise.all([host.dispose(), coordinator.dispose()]);
+		await roots.dispose();
+	}
+});

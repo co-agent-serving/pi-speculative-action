@@ -583,7 +583,15 @@ function initialProcessPreparation(
 	for (const raw of rawTokens) {
 		if (directories.size >= 24 || statBudget <= 0) break;
 		let token = raw.replace(/^['"`]+|['"`,;:]+$/g, "");
-		if (!token || token.startsWith("-")) continue;
+		if (!token) continue;
+		let flagSubtree = false;
+		if (token.startsWith("-")) {
+			const flagMatch = token.match(/^-(I|isystem|L|C)(.+)$/);
+			if (!flagMatch) continue;
+			flagSubtree = flagMatch[1] === "I" || flagMatch[1] === "isystem";
+			token = flagMatch[2]!.replace(/^['"`]+|['"`]+$/g, "");
+			if (!token) continue;
+		}
 		const eq = token.indexOf("=");
 		if (eq > 0 && eq < token.length - 1 && !token.includes("://")) token = token.slice(eq + 1).replace(/^['"`]+|['"`]+$/g, "");
 		if (!token || token.length > 260) continue;
@@ -597,13 +605,17 @@ function initialProcessPreparation(
 		// Walk up from candidate path (handles files, directories, and globs like test/*.cc).
 		let probe = rel;
 		while (probe && probe !== "." && statBudget > 0) {
-			if (directories.has(probe)) break;
+			if (directories.has(probe)) {
+				if (flagSubtree && probe === rel) directories.set(probe, "subtree");
+				break;
+			}
 			if (!/[*?[\]]/.test(probe)) {
 				statBudget--;
 				try {
 					const st = lstatSync(path.join(sourceRoot, probe));
 					if (st.isDirectory()) {
 						seedAncestors(probe);
+						if (flagSubtree && probe === rel) directories.set(probe, "subtree");
 						break;
 					}
 					const parent = path.posix.dirname(probe);

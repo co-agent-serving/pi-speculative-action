@@ -191,6 +191,33 @@ test("SDK streaming delivers one complete preview per turn across escaped and ne
 	expect(f.previews[1]!.turnID).not.toBe(f.previews[0]!.turnID);
 });
 
+test("process-backed streamed previews defer until follow-up content and cancel on message_end", async () => {
+	await using f = await fixture([inspectDataset], true);
+	const bash1 = fauxToolCall("bash", { command: "echo first" }, { id: "b1" });
+	const bash2 = fauxToolCall("bash", { command: "echo second" }, { id: "b2" });
+	const singleMsg = fauxAssistantMessage(bash1);
+	const multiMsg = fauxAssistantMessage([bash1, bash2]);
+	const emit = (message: typeof singleMsg, assistantMessageEvent: import("@earendil-works/pi-ai").AssistantMessageEvent) =>
+		f.runner.emit({ type: "message_update", message, assistantMessageEvent });
+	// Single-tool bash turn: message_end cancels the deferred preview before sandboxing starts.
+	await f.runner.emitContext([]);
+	await emit(singleMsg, { type: "toolcall_end", contentIndex: 0, toolCall: bash1, partial: singleMsg });
+	expect(f.previews).toHaveLength(0);
+	await f.runner.emit({ type: "message_end", message: singleMsg } as never);
+	expect(f.previews).toHaveLength(0);
+	await f.runner.emit({ type: "turn_end", turnIndex: 0, message: singleMsg, toolResults: [] });
+	// Multi-tool turn: starting tool #2 immediately flushes bash #1, while trailing bash #2 cancels on message_end.
+	await f.runner.emitContext([]);
+	await emit(multiMsg, { type: "toolcall_end", contentIndex: 0, toolCall: bash1, partial: multiMsg });
+	expect(f.previews).toHaveLength(0);
+	await emit(multiMsg, { type: "toolcall_start", contentIndex: 1, partial: multiMsg });
+	expect(f.previews).toMatchObject([{ id: "b1", tool: "bash", args: { command: "echo first" } }]);
+	await emit(multiMsg, { type: "toolcall_end", contentIndex: 1, toolCall: bash2, partial: multiMsg });
+	expect(f.previews).toHaveLength(1);
+	await f.runner.emit({ type: "message_end", message: multiMsg } as never);
+	expect(f.previews).toHaveLength(1);
+});
+
 test("public computeStep retains async binary results above one MiB using the configured byte budget", async () => {
 	let builds = 0;
 	const tool = defineSpeculativeTool({

@@ -283,14 +283,17 @@ export function createSpeculativeActionExtension(
 			await controller?.startTurn(event.messages, ctx);
 		});
 		pi.on("message_update", (event, ctx) => {
-			controller?.observeActorOutput(event.assistantMessageEvent);
-			for (const preview of actorStream.observe(event.assistantMessageEvent)) {
-					controller?.previewActorCall(
-						preview.call.name,
-						preview.call.id,
-						preview.call.arguments,
-						ctx.signal,
-					);
+			const update = event.assistantMessageEvent;
+			controller?.observeActorOutput(update);
+			const contentIndex = "contentIndex" in update ? update.contentIndex : undefined;
+			for (const preview of actorStream.observe(update)) {
+				controller?.previewActorCall(
+					preview.call.name,
+					preview.call.id,
+					preview.call.arguments,
+					ctx.signal,
+					contentIndex,
+				);
 			}
 		});
 		pi.on("message_end", (event) => {
@@ -664,6 +667,57 @@ async function installController(
 			await recoverSpeculation(() => host.runtime.settingsChanged());
 			renderFooter();
 		});
+	type PendingProcessPreview = {
+		readonly contentIndex: number;
+		readonly callID: string;
+		readonly tool: string;
+		readonly input: unknown;
+		readonly signal?: AbortSignal;
+		readonly timer: ReturnType<typeof setTimeout>;
+		readonly detach?: () => void;
+	};
+	const PROCESS_STREAM_PREVIEW_DEFER_MS = 150;
+	let pendingProcessPreviews: PendingProcessPreview[] = [];
+	const cancelPendingPreview = (item: PendingProcessPreview) => {
+		clearTimeout(item.timer);
+		item.detach?.();
+	};
+	const clearPendingProcessPreviews = () => {
+		for (const item of pendingProcessPreviews) cancelPendingPreview(item);
+		pendingProcessPreviews = [];
+	};
+	const submitPreviewNow = (tool: string, callID: string, input: unknown, signal?: AbortSignal) => {
+		const turnID = currentTurnID;
+		if (!turnID || signal?.aborted) return;
+		void recoverSpeculation(() =>
+			host.previewActorCall({ turnID, id: callID, tool, args: input, tools: turnTools }, signal),
+		);
+	};
+	const flushPendingProcessPreviews = (excludeContentIndex?: number) => {
+		if (!pendingProcessPreviews.length) return;
+		const remaining: PendingProcessPreview[] = [];
+		for (const item of pendingProcessPreviews) {
+			if (excludeContentIndex !== undefined && item.contentIndex === excludeContentIndex) {
+				remaining.push(item);
+				continue;
+			}
+			cancelPendingPreview(item);
+			submitPreviewNow(item.tool, item.callID, item.input, item.signal);
+		}
+		pendingProcessPreviews = remaining;
+	};
+	const defersStreamPreview = (toolName: string): boolean => {
+		const tool = turnTools.find((entry) => entry.name === toolName);
+		const requirements = tool
+			? agentTools.get(toolName) === tool
+				? PI_ACTION_SEMANTICS.requirements(toolName)
+				: sdkToolInvocation(tool, latestContext.cwd).semantics?.requirements
+			: PI_ACTION_SEMANTICS.requirements(toolName);
+		return Boolean(
+			requirements?.capabilities.includes("invocation.process") ||
+				requirements?.capabilities.includes("process.spawn"),
+		);
+	};
 	const controller = {
 		settings,
 		editableSettings: () => normalizeSpeculativeActionSettings(settingsStore.editable()),
@@ -720,6 +774,7 @@ async function installController(
 			await settingsStore.flush(); // Applied for this session either way; callers report whether it was saved.
 		},
 		startTurn: async (messages: AgentMessage[], nextContext: ExtensionContext) => {
+			clearPendingProcessPreviews();
 			latestContext = nextContext;
 			const model = nextContext.model;
 			const turn = currentSdkTurn(nextContext);
@@ -729,6 +784,7 @@ async function installController(
 				const turnID = (currentTurnID = `turn_${++turnSequence}`);
 				const tools = (turnTools = turn.tools.map(selectTool));
 				turn.execute = (tool, args) => {
+					clearPendingProcessPreviews();
 					const [callID, input, signal] = args;
 					const selected = selectTool(tool);
 					return host.execute(
@@ -772,18 +828,72 @@ async function installController(
 				// Speculation is optional; the actor request remains authoritative.
 			}
 		},
-		previewActorCall: (tool: string, callID: string, input: unknown, signal?: AbortSignal) => {
+		previewActorCall: (
+			tool: string,
+			callID: string,
+			input: unknown,
+			signal?: AbortSignal,
+			contentIndex?: number,
+		) => {
 			const turnID = currentTurnID;
-			if (!turnID) return;
-			void recoverSpeculation(() =>
-				host.previewActorCall({ turnID, id: callID, tool, args: input, tools: turnTools }, signal),
-			);
+			if (!turnID || signal?.aborted) return;
+			if (contentIndex !== undefined && defersStreamPreview(tool)) {
+				pendingProcessPreviews = pendingProcessPreviews.filter((item) => {
+					if (item.callID !== callID) return true;
+					cancelPendingPreview(item);
+					return false;
+				});
+				const entry: PendingProcessPreview = {
+					contentIndex,
+					callID,
+					tool,
+					input,
+					signal,
+					timer: setTimeout(() => {
+						const index = pendingProcessPreviews.indexOf(entry);
+						if (index < 0) return;
+						pendingProcessPreviews.splice(index, 1);
+						entry.detach?.();
+						submitPreviewNow(tool, callID, input, signal);
+					}, PROCESS_STREAM_PREVIEW_DEFER_MS),
+					detach: signal
+						? (() => {
+								const onAbort = () => {
+									const index = pendingProcessPreviews.indexOf(entry);
+									if (index >= 0) pendingProcessPreviews.splice(index, 1);
+									clearTimeout(entry.timer);
+								};
+								signal.addEventListener("abort", onAbort, { once: true });
+								return () => signal.removeEventListener("abort", onAbort);
+							})()
+						: undefined,
+				};
+				entry.timer.unref?.();
+				pendingProcessPreviews.push(entry);
+				return;
+			}
+			submitPreviewNow(tool, callID, input, signal);
 		},
 		decorateActorPayload: (payload: unknown) => selfSpeculation.decorateActorPayload(payload),
-		observeActorOutput: (event: Parameters<SelfSpeculationCoordinator["observeActorOutput"]>[0]) =>
-			selfSpeculation.observeActorOutput(event),
-		finishActorOutput: () => selfSpeculation.finishActorOutput(),
+		observeActorOutput: (event: Parameters<SelfSpeculationCoordinator["observeActorOutput"]>[0]) => {
+			if (event.type === "done" || event.type === "error") clearPendingProcessPreviews();
+			else if (
+				pendingProcessPreviews.length > 0 &&
+				(event.type === "toolcall_start" ||
+					event.type === "text_start" ||
+					event.type === "text_delta" ||
+					event.type === "thinking_start" ||
+					event.type === "thinking_delta")
+			)
+				flushPendingProcessPreviews("contentIndex" in event ? event.contentIndex : undefined);
+			return selfSpeculation.observeActorOutput(event);
+		},
+		finishActorOutput: () => {
+			clearPendingProcessPreviews();
+			selfSpeculation.finishActorOutput();
+		},
 		finishTurn: async (terminal = false) => {
+			clearPendingProcessPreviews();
 			const turnID = currentTurnID ?? (terminal ? lastTurnID : undefined);
 			if (!turnID) return;
 			if (currentTurnID) {
@@ -803,6 +913,7 @@ async function installController(
 				executionWorldSummary(toolCapabilities(), executionRoutes()),
 			].join("\n"),
 		dispose: () => {
+			clearPendingProcessPreviews();
 			sdk.dispose();
 			ui?.setStatus(STATUS_KEY, undefined);
 			ui = undefined;

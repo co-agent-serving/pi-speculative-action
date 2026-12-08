@@ -128,6 +128,8 @@ export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 	retryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkRetryStreamUpdates,
 	boundaryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkBoundaryStreamUpdates,
 });
+const THINKING_ACTION_INTENT_CUE =
+	/(?:\b(?:let me|let's|i'll|i will|i should|i need to|i can)\s+(?:check|read|inspect|look|run|edit|search|grep|test|open|view|examine|verify|find|list|diff|apply|update|fix|patch|write)\b|\b(?:now|next)[,:]?\s+(?:check|read|inspect|look|run|edit|search|grep|test|open|view|examine|verify)\b|(?:让我|我来|先(?:查看|检查|看看|运行|搜索|读取|修改|编辑|测试)|接下来(?:查看|检查|运行|修改|编辑)|现在(?:查看|检查|运行|修改|编辑)))/i;
 interface PendingFork {
 	readonly schedule: ActorProbeSchedule;
 	readonly reuseFeedback?: unknown;
@@ -147,6 +149,7 @@ interface PendingFork {
 	phase: "unbound" | "ready" | "probing" | "settled";
 	attempts: number;
 	lastProbeOutputChunks: number;
+	lastIntentProbeChunks: number;
 	retryAt: number;
 	boundaryReady: boolean;
 	boundaryProbed: boolean;
@@ -238,6 +241,7 @@ export class ActorForkPlanSource {
 			phase: "unbound",
 			attempts: 0,
 			lastProbeOutputChunks: 0,
+			lastIntentProbeChunks: -Infinity,
 			retryAt: 1,
 			boundaryReady: false,
 			boundaryProbed: false,
@@ -275,8 +279,37 @@ export class ActorForkPlanSource {
 			else pending.reasoning += event.delta;
 			pending.generatedText += event.delta;
 			pending.outputChunks++;
+			if (
+				event.type === "thinking_delta" &&
+				!pending.boundaryProbed &&
+				/[.!?\n:。！？]/.test(event.delta)
+			) {
+				const intentSpacing =
+					pending.schedule.retryStreamUpdates *
+					(pending.attempts < 3 ? 1 : Math.min(4, 1 + Math.floor(pending.attempts / 2)));
+				if (
+					pending.outputChunks - pending.lastProbeOutputChunks >= Math.max(8, intentSpacing) &&
+					pending.outputChunks - pending.lastIntentProbeChunks >= Math.max(8, intentSpacing) &&
+					THINKING_ACTION_INTENT_CUE.test(pending.reasoning.slice(-180))
+				) {
+					pending.lastIntentProbeChunks = pending.outputChunks;
+					pending.retryAt = Math.min(pending.retryAt, pending.outputChunks);
+					if (
+						pending.phase === "probing" &&
+						pending.outputChunks - pending.lastProbeOutputChunks >= pending.schedule.retryStreamUpdates
+					) {
+						pending.probeController?.abort();
+						pending.probeController = undefined;
+						pending.phase = "ready";
+					}
+				}
+			}
 		}
 		return this.claimProbe(pending);
+	}
+	canSettleOnStabilized(turnID: string): boolean {
+		const pending = this.pending.get(turnID);
+		return !pending || !pending.reasoning || pending.boundaryProbed;
 	}
 	finishProbe(turnID: string): boolean {
 		const pending = this.pending.get(turnID);
@@ -313,7 +346,9 @@ export class ActorForkPlanSource {
 			pending.boundaryReady = false;
 			pending.boundaryProbed = true;
 		}
-		const backoff = Math.min(4, 2 ** pending.attempts);
+		const reserveLate =
+			pending.schedule.maxAttempts >= 6 && pending.attempts >= pending.schedule.maxAttempts - 2;
+		const backoff = reserveLate ? 16 : pending.attempts < 4 ? Math.min(4, 2 ** pending.attempts) : 8;
 		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates * backoff;
 		pending.attempts++;
 		return {
@@ -782,7 +817,9 @@ export class SelfSpeculationCoordinator {
 				const batches = settings.forkActionEnabled ? (outcome?.batches ?? []) : [];
 				if (settings.forkActionEnabled && outcome?.committed && batches.length) {
 					const batchKey = batches.map((batch) => batch.id).join(",");
-					const stabilized = state.lastCommittedBatchKey === batchKey;
+					const stabilized =
+						state.lastCommittedBatchKey === batchKey &&
+						this.actorForkPlanSource.canSettleOnStabilized(state.turnID);
 					state.lastCommittedBatchKey = batchKey;
 					if (exhausted || stabilized) this.actorForkPlanSource.publish(state.turnID, batches);
 					else this.actorForkPlanSource.emit(state.turnID, batches);
@@ -797,8 +834,11 @@ export class SelfSpeculationCoordinator {
 			.catch((error: unknown) => {
 				if (state.forkTask !== task) return;
 				if (this.active === state) {
-					if (error instanceof ControlPlaneHttpError && error.status === 422) {
-						state.forkContextCached = true;
+					if (
+						error instanceof ControlPlaneHttpError &&
+						(error.status === 422 || error.status === 408 || error.status === 429 || error.status === 503)
+					) {
+						if (error.status === 422) state.forkContextCached = true;
 						const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
 						if (exhausted) this.actorForkPlanSource.publish(state.turnID, []);
 						return;
@@ -1086,7 +1126,7 @@ export class SelfSpeculationCoordinator {
 					? undefined
 					: meanProb === undefined
 						? toolNameProb
-						: Math.sqrt(toolNameProb * meanProb);
+						: toolNameProb ** 0.25 * meanProb ** 0.75;
 			if (logprobTokens > 0 && meanLogprob !== undefined) {
 				this.totalForkLogprob += meanLogprob * logprobTokens;
 				this.counters.forkLogprobTokens += logprobTokens;

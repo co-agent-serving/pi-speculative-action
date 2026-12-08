@@ -854,9 +854,10 @@ async function runCapturedGrep(
 	const matches: GrepMatch[][] = [];
 	let found = 0;
 	const names = files.length ? files : [""]; // Still run rg to validate the expression on an empty search.
+	const batchFloor = Math.min(16, limit);
 	while (matches.length < names.length && found < limit) {
 		active.throwIfAborted();
-		const size = Math.min(32, limit - found);
+		const size = Math.min(128, Math.max(batchFloor, limit - found));
 		const jobs = names.slice(matches.length, matches.length + size).map(matchesFor);
 		try {
 			for (const rows of await Promise.all(jobs)) {

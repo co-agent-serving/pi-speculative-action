@@ -62,7 +62,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		forkActionMinConfidence: 0.9,
 		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
 		forkTemperature: 0,
-		forkMaxAttempts: 5,
+		forkMaxAttempts: 14,
 		forkRetryStreamUpdates: 25,
 		forkBoundaryStreamUpdates: 1,
 		forkDecoder: "auto",
