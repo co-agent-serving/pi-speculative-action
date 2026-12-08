@@ -1463,6 +1463,53 @@ test("immediately aborts barely-started exclusive_branch below exclusiveJoinWait
 			await session.close();
 		}
 	});
+
+	// Case 3: lightweight workspace_branch (e.g. edit) must NOT be fast-aborted by exclusiveJoinWaitMinHeadStartMs.
+	const wsBranch: SpeculativeExecutionRoute = {
+		backend: "workspace_branch",
+		fingerprint: "ws-edit",
+		scope: "fallback",
+		isolation: "workspace_branch",
+		reuse: "exclusive_branch",
+	};
+	const editGate = gated();
+	await cfg.run(async () => {
+		const session = new LocalExecutionSession<string>({
+			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "ws-edit" }),
+			route: async () => wsBranch,
+			authorize: async () => ({ ok: true }),
+			capture: async () => undefined,
+			native: async () => "native-edit",
+			fork: async () => {
+				await editGate.wait();
+				return {
+					...capturedText("speculative-edit", async () => "speculative-edit"),
+					backend: wsBranch.backend,
+					compatibility: {
+						status: "compatible",
+						backend: wsBranch.backend,
+						executionFingerprint: wsBranch.fingerprint,
+					},
+					resources: [],
+					commit: async () => "speculative-edit",
+					dispose: async () => {},
+				};
+			},
+		});
+		try {
+			const editCall: ExecutionCall = { tool: "write", input: { path: "a.txt", content: "hi" } };
+			const handle = session.speculate(editCall);
+			await editGate.entered;
+			setTimeout(() => editGate.release(), 25);
+			const result = await session.execute(editCall);
+			expect(result).toMatchObject({ output: "speculative-edit", served: true });
+			await handle.completion;
+		} finally {
+			editGate.release();
+			await session.close();
+		}
+	});
 });
 
 test("execute immediately releases unmatched running depth-0 unbounded predictions on single-tool turns", async () => {

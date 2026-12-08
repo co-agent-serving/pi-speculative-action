@@ -853,6 +853,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				) {
 					const headStartMs = Math.max(0, performance.now() - entry.work.execution.startedAt);
 					if (
+						entry.route.isolation === "runtime_sandbox" &&
 						runtimeCfg.exclusiveJoinWaitMinHeadStartMs > 0 &&
 						headStartMs < runtimeCfg.exclusiveJoinWaitMinHeadStartMs
 					) {
