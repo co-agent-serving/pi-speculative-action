@@ -704,6 +704,20 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 							invocation?.filesystemRoot ??
 							(request.action.executionFingerprint === executionFingerprint ? version.root : undefined);
 						if (!owned || !execute || !root) return undefined;
+						if (
+							invocation.checkCaptureBudget &&
+							invocation.authoritative &&
+							!versions.some((token) => token.view?.hasPreparedInputs)
+						) {
+							const target = request.action.resources[0];
+							if (
+								target &&
+								(await fs
+									.stat(path.resolve(request.action.resourceRoot ?? root, target))
+									.then((stat) => stat.isDirectory(), () => false))
+							)
+								return undefined;
+						}
 						await invocation.checkCaptureBudget?.(request);
 						const maxBytes = Math.max(0, version.view!.remainingBytes - inputBytes(versions.slice(1)));
 						const session =

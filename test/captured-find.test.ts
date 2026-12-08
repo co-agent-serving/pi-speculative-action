@@ -3,7 +3,7 @@ import { access, mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
-import { evaluateResourceQuery } from "../src/agent-execution-world.ts";
+import { evaluateResourceQuery, resourceSnapshotBranch } from "../src/agent-execution-world.ts";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
 import { createClosedSearchProfile } from "../src/pi-tool-invocation.ts";
 import { captureResourceVersion, ResourceVersionManager, type ResourceVersionToken } from "../src/resource-version.ts";
@@ -282,5 +282,54 @@ test.each([false, true])("failed final mount verification releases transferred r
 	} finally {
 		for (const token of tokens) await token.release();
 		manager.close();
+	}
+});
+
+test("skips cold directory grep reconstruction from an unprepared ls snapshot while keeping single-file and prepared grep reuse", async () => {
+	const cwd = await directories.create();
+	const file = path.join(cwd, "needle.txt");
+	await writeFile(file, "alpha needle\n");
+	await using profile = disposable(await createClosedSearchProfile(cwd));
+	const grepInvocation = profile.invocations.get("grep")!;
+	const lsManager = new ResourceVersionManager(cwd, { watch: false });
+	const lsToken = await lsManager.capture([{ path: cwd, scope: "names" }], 1024 * 1024);
+	lsToken.view!.seal();
+	const lsBranch = resourceSnapshotBranch({ inputsOnly: true }, [lsToken], undefined, PI_ACTION_SEMANTICS);
+	const readToken = await lsManager.capture([{ path: file, scope: "content" }], 1024 * 1024);
+	readToken.view!.seal();
+	const readBranch = resourceSnapshotBranch({ inputsOnly: true }, [readToken], undefined, PI_ACTION_SEMANTICS);
+	try {
+		const dirAction = PI_ACTION_SEMANTICS.buildKey("grep", { pattern: "needle", path: "." }, cwd, "", {
+			fingerprint: "grep-fp",
+			context: grepInvocation,
+			semantics: grepInvocation.semantics,
+		})!;
+		// Unprepared directory listing (ls) must NOT trigger a cold full-tree captured grep reconstruction.
+		const skipped = await lsBranch.reconstruct!({
+			action: dirAction,
+			args: { pattern: "needle", path: "." },
+			callID: "grep-dir",
+			signal: AbortSignal.timeout(5000),
+		});
+		expect(skipped).toBeUndefined();
+		// Single-file grep against a cached file snapshot still reconstructs cleanly without touching disk.
+		const fileAction = PI_ACTION_SEMANTICS.buildKey("grep", { pattern: "needle", path: "needle.txt" }, cwd, "", {
+			fingerprint: "grep-fp",
+			context: grepInvocation,
+			semantics: grepInvocation.semantics,
+		})!;
+		const single = await readBranch.reconstruct!({
+			action: fileAction,
+			args: { pattern: "needle", path: "needle.txt" },
+			callID: "grep-file",
+			signal: AbortSignal.timeout(5000),
+		});
+		expect(single).toBeDefined();
+		expect(single!.output.result.content[0]).toMatchObject({ text: expect.stringContaining("alpha needle") });
+		await single!.dispose?.();
+	} finally {
+		await lsBranch.dispose?.();
+		await readBranch.dispose?.();
+		lsManager.close();
 	}
 });

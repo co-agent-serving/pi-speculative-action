@@ -4,7 +4,7 @@ import { cp, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { fauxText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
+import { createBashTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { SpeculativeConfiguration } from "../src/config-schema.ts";
 import { LocalExecutionSession } from "../src/runtime-engine.ts";
@@ -1316,6 +1316,67 @@ test("prewarms runtime execution worlds once per cwd during startTurn without bl
 		expect(prepareCalls).toBe(1);
 	} finally {
 		prepareGate.release();
+		await host.dispose();
+	}
+});
+
+test("finishTurn immediately releases unmatched still-running unbounded predictions while preserving in-flight observations", async () => {
+	const cwd = await directories.create();
+	const bashPending = Promise.withResolvers<RunCompletion<ToolSettlement>>();
+	const readPending = Promise.withResolvers<RunCompletion<ToolSettlement>>();
+	const released: string[] = [];
+	const fork = createActorForkPlanSource();
+	vi.spyOn(fork.source, "start").mockImplementation((turn) => {
+		if (turn.startInput.turnID === "t1") {
+			void turn.issue({
+				source: "self-speculation",
+				group: "g-bash",
+				id: "bash-1",
+				tool: "bash",
+				input: { command: "sleep 60" },
+			});
+			void turn.issue({
+				source: "self-speculation",
+				group: "g-read",
+				id: "read-1",
+				tool: "read",
+				input: { path: "notes.txt" },
+			});
+		}
+	});
+	const host = systemHost(cwd, [createBashTool(cwd), createReadTool(cwd)], {
+		actorForkPlanSource: fork,
+		complete: vi.fn(),
+		executionSession: {
+			speculate(call) {
+				const runID = `${call.tool}-run`;
+				return {
+					runID,
+					completion: call.tool === "bash" ? bashPending.promise : readPending.promise,
+				};
+			},
+			execute: vi.fn(),
+			async release(id) {
+				released.push(id);
+			},
+			async flush() {},
+			async close() {},
+		},
+		getSettings: () => ({ enabled: true, drafterEnabled: false }),
+	});
+	try {
+		await host.start("t1");
+		await expect.poll(() => host.events.filter((e) => e.type === "source_request").length).toBeGreaterThanOrEqual(0);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		await host.finish();
+		// Unmatched still-running bash (unbounded) must be released immediately at turn end to prevent zombie CPU hogs,
+		// while in-flight read (observation) remains pending until completion.
+		expect(released).toEqual(["bash-run"]);
+		readPending.resolve(okCompletion("read-run"));
+		await expect.poll(() => released).toEqual(["bash-run", "read-run"]);
+	} finally {
+		bashPending.resolve({ status: "cancelled", reason: "closed" });
+		readPending.resolve({ status: "cancelled", reason: "closed" });
 		await host.dispose();
 	}
 });

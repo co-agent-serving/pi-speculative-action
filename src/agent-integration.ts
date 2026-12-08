@@ -1085,7 +1085,10 @@ function assembleAgentExecutionHost(
 		const ownerTurn = retiringTurn ?? turns.get(p.turnID);
 		const retire = () => {
 			if (closed || !unreleased.has(id)) return;
-			if (p.state.kind !== "running") {
+			if (
+				p.state.kind !== "running" ||
+				(!served && actionSemantics.effect(p.key) === "unbounded")
+			) {
 				if (ownerTurn) ownForTurn(ownerTurn, id);
 				else void releaseRun(id);
 			} else {
