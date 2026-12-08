@@ -168,6 +168,7 @@ type HostProcessWorldOptions = Pick<
 	LinuxProcessExecutionWorldOptions,
 	| "coordinator"
 	| "backend"
+	| "workspaceSandbox"
 	| "tools"
 	| "storeRoot"
 	| "store"

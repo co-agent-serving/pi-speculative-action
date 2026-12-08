@@ -77,25 +77,27 @@ export class ContentChunkPool {
 		},
 	>(
 		read: (sink: (chunk: Buffer) => Promise<void>) => Promise<T>,
+		maxBytes = this.limits.maxLogicalBytes,
 	): Promise<{
 		capture: T & {
 			readonly hash: string;
 		};
 		content: ChunkedContent;
 	}> {
+		const limit = Math.min(maxBytes, this.limits.maxLogicalBytes);
 		return this.store.read((signal) =>
-			this.lifetime.serialize(async () => {
+			this.lifetime.admit(async () => {
 				const { capture, manifest } = await captureContentBlocks(
 					read,
-					async (bytes) => {
+					async (bytes, precomputedDigest) => {
 						const reference = {
-							digest: await sha256DigestAsync(bytes),
+							digest: precomputedDigest ?? (await sha256DigestAsync(bytes)),
 							size: bytes.length,
 						};
-						await this.artifacts.add(reference, signal, { reference, bytes });
+						await this.artifacts.addOwned(reference, bytes, signal);
 						return reference;
 					},
-					this.limits.maxLogicalBytes,
+					limit,
 					signal,
 				);
 				return { capture, content: new ChunkedContent(this, manifest) };
@@ -110,7 +112,7 @@ export class ContentChunkPool {
 	): Promise<ChunkedContent> {
 		return this.store.read(
 			(signal) =>
-				this.lifetime.serialize(async () => {
+				this.lifetime.admit(async () => {
 					const manifest = verifiedManifests.has(value as ChunkedContentManifest)
 						? (value as ChunkedContentManifest)
 						: parseContentManifest(value);
@@ -157,7 +159,7 @@ export class ContentChunkPool {
 		);
 	}
 	read(manifest: ChunkedContentManifest, maxBytes?: number, offset = 0): Promise<Buffer> {
-		return this.lifetime.serialize(async () => {
+		return this.lifetime.admit(async () => {
 			if (!isSafeCount(offset) || (maxBytes !== undefined && !isSafeCount(maxBytes)))
 				throw new Error("invalid content read budget");
 			const size = Math.min(Math.max(0, manifest.size - offset), maxBytes ?? manifest.size);
@@ -228,12 +230,15 @@ export async function captureFileContent(
 ): Promise<FileContentVersion> {
 	if (pool) {
 		const takenAt = Date.now();
-		const { capture, content } = await pool.capture((onChunk) =>
-			captureStableFile(target, Math.min(maxBytes, pool.limits.maxLogicalBytes), false, {
-				...observed,
-				digest: false,
-				onChunk,
-			}),
+		const limit = Math.min(maxBytes, pool.limits.maxLogicalBytes);
+		const { capture, content } = await pool.capture(
+			(onChunk) =>
+				captureStableFile(target, limit, false, {
+					...observed,
+					digest: false,
+					onChunk,
+				}),
+			limit,
 		);
 		rememberCapture(capture, takenAt);
 		return { ...capture, content };
@@ -338,38 +343,53 @@ async function captureContentBlocks<
 	},
 >(
 	read: (sink: (chunk: Buffer) => Promise<void>) => Promise<T>,
-	put: (bytes: Buffer) => Promise<ArtifactReference>,
+	put: (bytes: Buffer, precomputedDigest?: Sha256Digest) => Promise<ArtifactReference>,
 	maxBytes: number,
 	signal?: AbortSignal,
 ) {
 	const chunks: (ArtifactReference | null)[] = [];
 	const chunkBytes = speculativeConfig().filesystem.chunkBytes;
-	const buffer = Buffer.allocUnsafe(chunkBytes);
-	const digest = createHash("sha256");
+	const buffer = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(0, maxBytes)));
+	let fullDigest: ReturnType<typeof createHash> | undefined;
 	let offset = 0;
 	let size = 0;
-	const flush = async () => {
-		const bytes = buffer.subarray(0, offset);
-		chunks.push(bytes.every((value) => value === 0) ? null : await put(bytes));
+	const flush = async (final: boolean) => {
+		const view = buffer.subarray(0, offset);
+		const isSingleNonZero = final && chunks.length === 0;
+		const allZero = view.every((value) => value === 0);
+		if (!isSingleNonZero || allZero) {
+			fullDigest ??= createHash("sha256");
+			fullDigest.update(view);
+		}
+		if (allZero) {
+			chunks.push(null);
+		} else {
+			const copy = Buffer.from(view);
+			const chunkDigest = await sha256DigestAsync(copy);
+			chunks.push(await put(copy, chunkDigest));
+		}
 		offset = 0;
 	};
 	const capture = await read(async (chunk) => {
 		signal?.throwIfAborted();
 		if (size + chunk.length > maxBytes) throw new Error("content logical budget exceeded");
 		size += chunk.length;
-		digest.update(chunk);
 		for (let cursor = 0; cursor < chunk.length;) {
 			const count = Math.min(chunk.length - cursor, buffer.length - offset);
 			chunk.copy(buffer, offset, cursor, cursor + count);
 			cursor += count;
 			offset += count;
-			if (offset === buffer.length) await flush();
+			if (offset === chunkBytes) await flush(false);
 		}
 	});
-	if (offset) await flush();
+	if (offset) await flush(true);
 	signal?.throwIfAborted();
 	if (size !== capture.bytesRead) throw new Error("content capture size mismatch");
-	const hash = digest.digest("hex");
+	const hash = fullDigest
+		? fullDigest.digest("hex")
+		: chunks.length === 1 && chunks[0]
+			? chunks[0].digest.slice("sha256:".length)
+			: createHash("sha256").digest("hex");
 	const manifest = parseContentManifest({
 		size,
 		chunkBytes,

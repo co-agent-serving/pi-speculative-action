@@ -503,18 +503,19 @@ async function installController(
 				)?.process,
 		}),
 	);
+	const workspaceSandbox = configuration.run(
+		() => dependencies.createWorkspaceSandboxService?.() ?? new WorkspaceSandboxService(),
+	);
+	workspaceSandbox.useContentStore(processBackend.store);
 	const processWorld = configuration.run(() =>
 		createRestorableProcessExecutionWorld({
 			backend: processBackend,
+			workspaceSandbox,
 			coordinator: processCoordinator,
 			tools: ["bash"],
 			storeRoot,
 		}),
 	);
-	const workspaceSandbox = configuration.run(
-		() => dependencies.createWorkspaceSandboxService?.() ?? new WorkspaceSandboxService(),
-	);
-	workspaceSandbox.useContentStore(processBackend.store);
 	const resourceWorld = createResourceSnapshotExecutionWorld(PI_ACTION_SEMANTICS, {
 		maxBytes: () => currentSettings.resourceCacheMaxBytes,
 		persistentInputs: { store: processBackend.store, internalCache: true },
@@ -826,8 +827,10 @@ async function installController(
 					nextContext.signal,
 				);
 				void recoverSpeculation(() => refreshExecutionDiagnostics());
-				if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback)
+				if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback) {
 					processBackend.prewarm();
+					workspaceSandbox.prewarm(nextContext.cwd);
+				}
 			} catch {
 				// Speculation is optional; the actor request remains authoritative.
 			}

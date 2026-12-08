@@ -139,7 +139,7 @@ export class ArtifactCAS {
 		});
 		const target = this.artifactPath(reference.digest);
 		const captured = this.capture.getStore();
-		if (captured) await captured.add(reference, undefined, { reference, bytes });
+		if (captured) await captured.addOwned(reference, bytes);
 		else await this.publish(target, bytes);
 		return reference;
 	}
@@ -260,6 +260,7 @@ interface ArtifactReadLimits {
 export class ArtifactReadView implements VerifiedArtifactClosure {
 	private storedBytes = 0;
 	private descriptors = 0;
+	private pendingDescriptors = 0;
 	private readonly lifetime = new RuntimeLifecycleLane();
 	private readonly values = new Map<
 		Sha256Digest,
@@ -335,45 +336,95 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				: undefined;
 		if (supplied && supplied.size !== (transfers as readonly ArtifactTransfer[]).length)
 			throw new Error("duplicate artifact transfer");
-		for (const [digest, size] of sizes) {
-			const retained = supplied?.get(digest);
-			if ((supplied && !retained) || !(await this.add({ digest, size }, signal, source ?? retained)))
-				return false;
+		if (supplied) {
+			for (const digest of sizes.keys()) {
+				if (!supplied.has(digest)) return false;
+			}
 		}
+		let complete = true;
+		await mapFilesystem(
+			[...sizes],
+			async ([digest, size]) => {
+				if (!complete) return;
+				const retained = supplied?.get(digest);
+				if (!(await this.add({ digest, size }, signal, source ?? retained))) complete = false;
+			},
+			signal,
+		);
+		if (!complete) return false;
 		signal?.throwIfAborted();
 		return true;
 	}
-	async add(
-		reference: ArtifactReference,
-		signal?: AbortSignal,
-		supplied?: ArtifactTransfer | ArtifactReadView,
-	): Promise<boolean> {
-		if (this.limits.maxOpenChunks === 0 && supplied && !(supplied instanceof ArtifactReadView) && "bytes" in supplied) {
+	/** Internal fast path for freshly-allocated, already-hashed immutable buffers owned by this store/pool. */
+	addOwned(reference: ArtifactReference, bytes: Buffer, signal?: AbortSignal): Promise<boolean> {
+		return this.lifetime.admit(async () => {
 			signal?.throwIfAborted();
 			validateArtifact(reference);
-			if (supplied.reference.digest !== reference.digest || supplied.reference.size !== reference.size)
-				throw new Error("artifact transfer identity mismatch");
-			const image = Buffer.from(supplied.bytes);
-			if (image.length !== reference.size) throw new Error("artifact integrity check failed: length");
-			if ((await sha256DigestAsync(image)) !== reference.digest)
-				throw new Error(`artifact integrity check failed for ${reference.digest}`);
-			return this.lifetime.serialize(async () => {
+			if (bytes.length !== reference.size) throw new Error("artifact integrity check failed: length");
+			if (this.values.has(reference.digest)) {
+				if (!this.has(reference)) throw new Error("conflicting artifact size");
+				return true;
+			}
+			this.checkBudget(reference);
+			const pin =
+				process.platform === "linux" && this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks;
+			if (!pin) {
+				this.values.set(reference.digest, {
+					reference: Object.freeze({ ...reference }),
+					image: bytes,
+					owners: 1,
+				});
+				this.storedBytes += reference.size;
+				return true;
+			}
+			let reservedDescriptor = true;
+			this.pendingDescriptors++;
+			let snapshot: FileHandle | undefined;
+			let handle: FilesystemObjectHandle | undefined;
+			try {
+				snapshot = await openArtifactImage();
+				for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
+					signal?.throwIfAborted();
+					await snapshot.writeFile(bytes.subarray(offset, offset + ARTIFACT_BLOCK_BYTES));
+				}
+				if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
+				handle = snapshot;
+				snapshot = undefined;
+				const stat = await handle.stat({ bigint: true });
 				signal?.throwIfAborted();
 				if (this.values.has(reference.digest)) {
 					if (!this.has(reference)) throw new Error("conflicting artifact size");
 					return true;
 				}
 				this.checkBudget(reference);
+				const object = new FilesystemObjectLease(handle, stat, true);
+				this.descriptors++;
+				this.pendingDescriptors--;
+				reservedDescriptor = false;
 				this.values.set(reference.digest, {
 					reference: Object.freeze({ ...reference }),
-					image,
+					object,
 					owners: 1,
 				});
 				this.storedBytes += reference.size;
+				handle = undefined;
 				return true;
-			});
-		}
-		return this.lifetime.serialize(async () => {
+			} finally {
+				if (reservedDescriptor) this.pendingDescriptors--;
+				try {
+					await snapshot?.close();
+				} finally {
+					await handle?.close();
+				}
+			}
+		});
+	}
+	async add(
+		reference: ArtifactReference,
+		signal?: AbortSignal,
+		supplied?: ArtifactTransfer | ArtifactReadView,
+	): Promise<boolean> {
+		return this.lifetime.admit(async () => {
 			signal?.throwIfAborted();
 			validateArtifact(reference);
 			if (supplied instanceof ArtifactReadView && supplied.lifetime.sealed)
@@ -386,7 +437,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			if (supplied instanceof ArtifactReadView) {
 				if (supplied.has(reference)) {
 					const value = supplied.value(reference);
-					if (!value.object || this.descriptors < this.limits.maxOpenChunks) {
+					if (!value.object || this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks) {
 						value.owners++;
 						if (value.object) this.descriptors++;
 						this.values.set(reference.digest, value);
@@ -405,20 +456,25 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				(supplied.reference.digest !== reference.digest || supplied.reference.size !== reference.size)
 			)
 				throw new Error("artifact transfer identity mismatch");
+			if (supplied && "object" in supplied)
+				throw new Error("descriptor transfers are unsupported; use CAS artifacts");
+			let reservedDescriptor = false;
+			const pin =
+				process.platform === "linux" && this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks;
+			if (pin) {
+				this.pendingDescriptors++;
+				reservedDescriptor = true;
+			}
 			let handle: FilesystemObjectHandle | undefined;
 			let snapshot: FileHandle | undefined;
 			try {
-				if (supplied && "object" in supplied)
-					throw new Error("descriptor transfers are unsupported; use CAS artifacts");
-				const pin = process.platform === "linux" && this.descriptors < this.limits.maxOpenChunks;
 				let image =
 					supplied && "bytes" in supplied
 						? Buffer.from(supplied.bytes)
 						: !supplied && !pin
 							? await readOptional(this.cas.artifactPath(reference.digest), reference.size, signal)
 							: undefined;
-				if (!image && pin)
-					handle = await openArtifactFile(this.cas.artifactPath(reference.digest));
+				if (!image && pin) handle = await openArtifactFile(this.cas.artifactPath(reference.digest));
 				if (!image && !handle) return false;
 				const stat = handle && (await handle.stat({ bigint: true }));
 				if (
@@ -426,19 +482,31 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					(stat && (!stat.isFile() || stat.size !== BigInt(reference.size)))
 				)
 					throw new Error("artifact integrity check failed: length");
-				if (pin) snapshot = await openArtifactImage();
-				const hash = createHash("sha256");
-				for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
-					signal?.throwIfAborted();
-					const block = image
-						? image.subarray(offset, offset + ARTIFACT_BLOCK_BYTES)
-						: Buffer.allocUnsafe(Math.min(ARTIFACT_BLOCK_BYTES, reference.size - offset));
-					if (!image) await readArtifactRange(handle!, block, offset, signal);
-					hash.update(block);
-					await snapshot?.writeFile(block);
+				if (image && !pin) {
+					if ((await sha256DigestAsync(image)) !== reference.digest)
+						throw new Error(`artifact integrity check failed for ${reference.digest}`);
+				} else if (image && pin) {
+					const hashPromise = sha256DigestAsync(image);
+					snapshot = await openArtifactImage();
+					for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
+						signal?.throwIfAborted();
+						await snapshot.writeFile(image.subarray(offset, offset + ARTIFACT_BLOCK_BYTES));
+					}
+					if ((await hashPromise) !== reference.digest)
+						throw new Error(`artifact integrity check failed for ${reference.digest}`);
+				} else {
+					snapshot = await openArtifactImage();
+					const hash = createHash("sha256");
+					for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
+						signal?.throwIfAborted();
+						const block = Buffer.allocUnsafe(Math.min(ARTIFACT_BLOCK_BYTES, reference.size - offset));
+						await readArtifactRange(handle!, block, offset, signal);
+						hash.update(block);
+						await snapshot.writeFile(block);
+					}
+					if (`sha256:${hash.digest("hex")}` !== reference.digest)
+						throw new Error(`artifact integrity check failed for ${reference.digest}`);
 				}
-				if (`sha256:${hash.digest("hex")}` !== reference.digest)
-					throw new Error(`artifact integrity check failed for ${reference.digest}`);
 				if (snapshot) {
 					if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
 					await handle?.close();
@@ -446,9 +514,21 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					snapshot = undefined;
 					image = undefined;
 				}
+				const handleStat = handle && (await handle.stat({ bigint: true }));
 				signal?.throwIfAborted();
-				const object = handle && new FilesystemObjectLease(handle, await handle.stat({ bigint: true }), true);
-				if (object) this.descriptors++;
+				if (this.values.has(reference.digest)) {
+					if (!this.has(reference)) throw new Error("conflicting artifact size");
+					return true;
+				}
+				this.checkBudget(reference);
+				const object = handle && new FilesystemObjectLease(handle, handleStat!, true);
+				if (object) {
+					this.descriptors++;
+					if (reservedDescriptor) {
+						this.pendingDescriptors--;
+						reservedDescriptor = false;
+					}
+				}
 				this.values.set(reference.digest, {
 					reference: Object.freeze({ ...reference }),
 					object,
@@ -459,6 +539,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				handle = undefined;
 				return true;
 			} finally {
+				if (reservedDescriptor) this.pendingDescriptors--;
 				try {
 					await snapshot?.close();
 				} finally {
@@ -481,7 +562,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		return result;
 	}
 	readRange(reference: ArtifactReference, offset: number, length: number): Promise<Buffer> {
-		return this.lifetime.serialize(async () => {
+		return this.lifetime.admit(async () => {
 			const value = this.value(reference);
 			const result = this.range(reference, offset, length);
 			if (value.image) value.image.copy(result, 0, offset, offset + length);

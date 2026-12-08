@@ -1546,6 +1546,29 @@ export class WorkspaceSandboxService {
 	useContentStore(store: ProvenanceCertificateStore): void {
 		if (!this.storage) this.store = store;
 	}
+	/** Warm the reusable Linux directory watcher ahead of the first speculative sandbox capture. */
+	prewarm(cwd: string): void {
+		if (process.platform !== "linux" || this.lifetime.sealed) return;
+		const sourceRoot = path.resolve(cwd);
+		const watchKey = filesystemPathKey(sourceRoot);
+		if (this.watchers.has(watchKey)) return;
+		const shared = new ResourceVersionManager(sourceRoot);
+		this.watchers.set(watchKey, shared);
+		if (this.watchers.size > 8) {
+			const oldestKey = this.watchers.keys().next().value!;
+			this.watchers.get(oldestKey)?.close();
+			this.watchers.delete(oldestKey);
+		}
+		void shared
+			.observeChanges()
+			.then((cursor) => cursor.release())
+			.catch(() => {
+				if (this.watchers.get(watchKey) === shared) {
+					shared.close();
+					this.watchers.delete(watchKey);
+				}
+			});
+	}
 	async fingerprint(options: WorkspaceSandboxOptions = {}): Promise<string> {
 		this.assertOpen();
 		return (await this.resolveDriver(options)).fingerprint;

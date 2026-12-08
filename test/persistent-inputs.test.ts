@@ -1098,3 +1098,110 @@ test("isolates oversized file closures during batch input publication, preserves
 		await rm(base, { recursive: true, force: true });
 	}
 });
+
+test("target full restore skips unrelated persistent preparations while preserving dedicated preparation recovery", async () => {
+	const base = await mkdtemp(path.join(os.tmpdir(), "pi-spec-skip-preps-"));
+	const workspace = path.join(base, "ws");
+	const cache = path.join(base, "cache");
+	await mkdir(workspace, { recursive: true });
+	const files = ["a.txt", "b.txt", "c.txt", "d.txt"].map((name) => path.join(workspace, name));
+	for (const [i, file] of files.entries()) {
+		await writeFile(file, `file-body-${i}\n`);
+		await utimes(file, 915148800, 946684800);
+	}
+	const store = new ProvenanceCertificateStore(cache);
+	const binding = createSerializablePreparationBinding("test.skip_preps", (value): value is string => typeof value === "string");
+	const signal = AbortSignal.timeout(10000);
+	try {
+		const writeSession = new ResourceInputSession({ store, internalCache: true }, memoryBudget);
+		try {
+			const q = await evaluateResourceQuery(
+				undefined,
+				{ signal },
+				workspace,
+				async (view) => {
+					for (const file of files) {
+						await view.prepare!(
+							binding,
+							`prep:${path.basename(file)}`,
+							async (scoped) => {
+								const buf = await scoped.readFile(file);
+								return { value: buf.toString("utf8").toUpperCase(), bytes: buf.byteLength, dispose() {} };
+							},
+							async (value) => value,
+							file,
+							signal,
+						);
+					}
+					return "ok";
+				},
+				PI_ACTION_SEMANTICS,
+				memoryBudget,
+				true,
+				"output",
+				undefined,
+				writeSession,
+			);
+			expect(q).toBeDefined();
+			await Promise.all(q!.versions.map((v) => v.release()));
+		} finally {
+			await writeSession.dispose();
+		}
+
+		const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+		const getSpy = vi.spyOn(store.artifacts, "get");
+		try {
+			// Target lookups across >= 3 files upgrade to a full restore, which must NOT read preparation artifacts.
+			const readSession = new ResourceInputSession({ store, internalCache: true }, memoryBudget);
+			try {
+				const reader = readSession.reader(workspace, signal);
+				for (const file of files) {
+					const recovered: ResourceVersionToken[] = [];
+					for await (const tok of reader(file, undefined, true)) recovered.push(tok);
+					expect(recovered.length).toBe(1);
+					expect(await recovered[0]!.view!.readFile(file)).toEqual(Buffer.from(`file-body-${files.indexOf(file)}\n`));
+				}
+				expect(getSpy).not.toHaveBeenCalled();
+
+				// A dedicated preparation lookup still recovers the requested preparation cleanly without rebuilding.
+				const builds = vi.fn();
+				const prepQuery = await evaluateResourceQuery(
+					undefined,
+					{ signal },
+					workspace,
+					async (view) =>
+						view.prepare!(
+							binding,
+							"prep:a.txt",
+							async (scoped) => {
+								builds();
+								const buf = await scoped.readFile(files[0]!);
+								return { value: buf.toString("utf8").toUpperCase(), bytes: buf.byteLength, dispose() {} };
+							},
+							async (value) => value,
+							files[0],
+							signal,
+						),
+					PI_ACTION_SEMANTICS,
+					memoryBudget,
+					false,
+					"output",
+					undefined,
+					readSession,
+				);
+				expect(prepQuery?.output).toBe("FILE-BODY-0\n");
+				expect(builds).not.toHaveBeenCalled();
+				expect(getSpy).toHaveBeenCalledTimes(1);
+				await Promise.all((prepQuery?.versions ?? []).map((v) => v.release()));
+			} finally {
+				await readSession.dispose();
+			}
+		} finally {
+			getSpy.mockRestore();
+			clock.mockRestore();
+		}
+	} finally {
+		await store.dispose();
+		await rm(base, { recursive: true, force: true });
+	}
+});

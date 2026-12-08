@@ -1674,23 +1674,36 @@ export class ResourceReadView {
 		store: ProvenanceCertificateStore,
 		signal?: AbortSignal,
 	): Promise<void> {
-		for (const preparation of preparations) {
+		if (!preparations.length) return;
+		const reserved = preparations.map((preparation) => {
 			this.assertComplete();
-			const { binding, key, resource, dependencies, value } = preparation;
+			const { key, resource, dependencies, value } = preparation;
 			const bytes = preparationDataBytes(value.size) + preparationMetadataBytes(key, resource, dependencies);
 			if (!this.reserve(bytes)) this.assertComplete();
-			const data = await store.artifacts.get(value, signal);
-			if (!data) throw new Error("persistent preparation artifact missing");
-			let decoded: unknown;
-			try {
-				decoded = deserialize(data);
-			} catch (cause) {
-				throw new Error("resource_preparation_data_invalid", { cause });
-			}
-			const snapshot = snapshotPreparation(decoded);
-			if (!snapshot) throw new Error("resource_preparation_data_invalid");
+			return bytes;
+		});
+		const loaded = await mapFilesystem(
+			preparations,
+			async (preparation) => {
+				const data = await store.artifacts.get(preparation.value, signal);
+				if (!data) throw new Error("persistent preparation artifact missing");
+				let decoded: unknown;
+				try {
+					decoded = deserialize(data);
+				} catch (cause) {
+					throw new Error("resource_preparation_data_invalid", { cause });
+				}
+				const snapshot = snapshotPreparation(decoded);
+				if (!snapshot) throw new Error("resource_preparation_data_invalid");
+				return { value: snapshot.value, data };
+			},
+			signal,
+		);
+		for (let index = 0; index < preparations.length; index++) {
+			const preparation = preparations[index]!;
+			const { binding, key, resource, dependencies } = preparation;
 			if (!this.reserve(0)) this.assertComplete();
-			this.retainPreparation(binding, key, { value: snapshot.value, data }, bytes, {
+			this.retainPreparation(binding, key, loaded[index]!, reserved[index]!, {
 				resource,
 				dependencies: new Set(dependencies),
 				boundary: this.boundary,
@@ -2303,6 +2316,7 @@ export class ResourceVersionManager {
 		signal?: AbortSignal,
 		preparation?: PreparationLookup,
 		target?: string,
+		skipPreparations = false,
 	): Promise<ResourceVersionToken | undefined> {
 		if (!this.open || !this.persistentInputs || this.snapshotExcludes.size)
 			throw new Error("persistent input owner changed");
@@ -2365,11 +2379,29 @@ export class ResourceVersionManager {
 			const release = releaseOnce(() => this.releaseCapture(observations, view));
 			try {
 				const references = new Map<Sha256Digest, number>();
-				for (const [entryTarget, entry] of payload.entries) {
+				const selectedEntries: PersistentResourceEntry[] = [];
+				for (const item of payload.entries) {
+					const [entryTarget, entry] = item;
 					for (const reference of entry.content?.chunks ?? [])
 						if (reference) validateArtifact(reference, references);
 					if (selected || (targetEntry && entryTarget !== targetEntry[0])) continue;
-					const content = entry.content && (await contents.restore(entry.content, undefined, signal));
+					selectedEntries.push(item);
+				}
+				for (const item of payload.preparations) validateArtifact(item.value, references);
+				if (
+					record.artifacts.length !== references.size ||
+					record.artifacts.some((reference) => references.get(reference.digest) !== reference.size)
+				)
+					throw new Error("persistent input artifact closure mismatch");
+				const restoredContents = await mapFilesystem(
+					selectedEntries,
+					([, entry]) =>
+						entry.content ? contents.restore(entry.content, undefined, signal) : Promise.resolve(undefined),
+					signal,
+				);
+				for (let index = 0; index < selectedEntries.length; index++) {
+					const [entryTarget, entry] = selectedEntries[index]!;
+					const content = restoredContents[index];
 					view.capture(entryTarget, {
 						...entry,
 						computation: entry.computation && TimelineInterval.restore(entry.computation),
@@ -2377,14 +2409,8 @@ export class ResourceVersionManager {
 					} as CapturedResource);
 					view.assertComplete();
 				}
-				for (const preparation of payload.preparations) validateArtifact(preparation.value, references);
-				if (
-					record.artifacts.length !== references.size ||
-					record.artifacts.some((reference) => references.get(reference.digest) !== reference.size)
-				)
-					throw new Error("persistent input artifact closure mismatch");
 				await view.restorePreparations(
-					selected ? [selected] : targetEntry ? [] : payload.preparations,
+					selected ? [selected] : targetEntry || skipPreparations ? [] : payload.preparations,
 					store,
 					signal,
 				);
@@ -3002,7 +3028,8 @@ export class ResourceInputSession {
 			const record = await loadRecord(id);
 			if (!record) return {};
 			try {
-				const token = await manager.restore(record, session.remainingBytes, signal);
+				// Preparation lookups use manager.recover above; target lookups only read entries/observations.
+				const token = await manager.restore(record, session.remainingBytes, signal, undefined, undefined, true);
 				if (token) retain(token);
 				return { record, token };
 			} catch {
