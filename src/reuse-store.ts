@@ -163,6 +163,11 @@ export class ArtifactCAS {
 		);
 		if (!pending.length) return;
 		await mapFilesystem(pending, async (reference) => {
+			const direct = source.readDirect(reference);
+			if (direct) {
+				await this.publish(this.artifactPath(reference.digest), direct);
+				return;
+			}
 			const blocks: Buffer[] = [];
 			for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES)
 				blocks.push(
@@ -298,6 +303,11 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	has(reference: ArtifactReference): boolean {
 		return this.values.get(reference.digest)?.reference.size === reference.size;
 	}
+	readDirect(reference: ArtifactReference): Buffer | undefined {
+		if (this.lifetime.sealed) return undefined;
+		const entry = this.values.get(reference.digest);
+		return entry?.reference.size === reference.size ? entry.image : undefined;
+	}
 	checkBudget(reference: ArtifactReference): void {
 		validateArtifact(reference);
 		if (!this.has(reference) && this.bytes + reference.size > this.limits.maxStoredBytes)
@@ -333,11 +343,36 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		signal?.throwIfAborted();
 		return true;
 	}
-	add(
+	async add(
 		reference: ArtifactReference,
 		signal?: AbortSignal,
 		supplied?: ArtifactTransfer | ArtifactReadView,
 	): Promise<boolean> {
+		if (this.limits.maxOpenChunks === 0 && supplied && !(supplied instanceof ArtifactReadView) && "bytes" in supplied) {
+			signal?.throwIfAborted();
+			validateArtifact(reference);
+			if (supplied.reference.digest !== reference.digest || supplied.reference.size !== reference.size)
+				throw new Error("artifact transfer identity mismatch");
+			const image = Buffer.from(supplied.bytes);
+			if (image.length !== reference.size) throw new Error("artifact integrity check failed: length");
+			if ((await sha256DigestAsync(image)) !== reference.digest)
+				throw new Error(`artifact integrity check failed for ${reference.digest}`);
+			return this.lifetime.serialize(async () => {
+				signal?.throwIfAborted();
+				if (this.values.has(reference.digest)) {
+					if (!this.has(reference)) throw new Error("conflicting artifact size");
+					return true;
+				}
+				this.checkBudget(reference);
+				this.values.set(reference.digest, {
+					reference: Object.freeze({ ...reference }),
+					image,
+					owners: 1,
+				});
+				this.storedBytes += reference.size;
+				return true;
+			});
+		}
 		return this.lifetime.serialize(async () => {
 			signal?.throwIfAborted();
 			validateArtifact(reference);
@@ -602,6 +637,7 @@ export class ProvenanceCertificateStore {
 				? this.read(() =>
 						this.artifacts.withCapture(operation, {
 							maxStoredBytes: this.limits.maxBytes,
+							maxOpenChunks: 0,
 						}),
 					)
 				: this.exclusive(() => operation());

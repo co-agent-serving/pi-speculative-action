@@ -735,6 +735,11 @@ export class LinuxProcessReuseBackend {
 		if (enabled && !this.disposal && process.platform === "linux")
 			await this.heldBoundary().catch(() => undefined);
 	}
+	/** Eagerly warm sandbox probes and held-exec boundary in parallel with early LLM work. */
+	prewarm(): void {
+		if (this.disposal || this.nativeRetirement || process.platform !== "linux" || this.heldExec) return;
+		void this.heldBoundary().catch(() => undefined);
+	}
 	private nativeObservation(sourceRoot: string, scope?: ExecutionScope, signal?: AbortSignal) {
 		return {
 			sourceRoot,

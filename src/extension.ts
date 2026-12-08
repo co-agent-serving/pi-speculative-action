@@ -826,6 +826,8 @@ async function installController(
 					nextContext.signal,
 				);
 				void recoverSpeculation(() => refreshExecutionDiagnostics());
+				if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback)
+					processBackend.prewarm();
 			} catch {
 				// Speculation is optional; the actor request remains authoritative.
 			}
