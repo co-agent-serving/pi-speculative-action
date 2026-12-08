@@ -1020,6 +1020,79 @@ test("isolates oversized file closures during batch input publication, preserves
 				await cold4k.dispose();
 			}
 		});
+
+		// Verify single-file cold slicing works on multi-file records that carry stat metadata.dependency
+		// (e.g. captured by grep/read) without restoring all sibling files, while preserving metadata soundness.
+		const wsSlice = path.join(base, "ws-slice");
+		const cacheSlice = path.join(base, "cache-slice");
+		await mkdir(wsSlice);
+		const fileA = path.join(wsSlice, "a.txt");
+		const fileB = path.join(wsSlice, "b.txt");
+		const fileC = path.join(wsSlice, "c.txt");
+		await writeFile(fileA, "alpha-slice\n");
+		await writeFile(fileB, "beta-slice\n");
+		await writeFile(fileC, "gamma-slice\n");
+		for (const f of [fileA, fileB, fileC]) await utimes(f, 915148800, 946684800);
+		const sliceStore = new ProvenanceCertificateStore(cacheSlice);
+		try {
+			const writeSession = new ResourceInputSession({ store: sliceStore, internalCache: true }, memoryBudget);
+			try {
+				const q = await evaluateResourceQuery(
+					undefined,
+					{ signal: AbortSignal.timeout(10000) },
+					wsSlice,
+					async (view) => {
+						for (const f of [fileA, fileB, fileC]) {
+							await view.stat!(f, "type");
+							await view.readFile(f);
+						}
+						return "ok";
+					},
+					PI_ACTION_SEMANTICS,
+					memoryBudget,
+					true,
+					"output",
+					undefined,
+					writeSession,
+				);
+				expect(q).toBeDefined();
+				await Promise.all(q!.versions.map((v) => v.release()));
+			} finally {
+				await writeSession.dispose();
+			}
+
+			const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+			try {
+				const readSession = new ResourceInputSession({ store: sliceStore, internalCache: true }, memoryBudget);
+				try {
+					const reader = readSession.reader(wsSlice, AbortSignal.timeout(10000));
+					const recovered: ResourceVersionToken[] = [];
+					for await (const tok of reader(fileA, undefined, false)) recovered.push(tok);
+					expect(recovered.length).toBe(1);
+					// Sliced token must carry only fileA's observations (boundary + content + metadata), NOT fileB/fileC!
+					expect(recovered[0]!.observations.size).toBeLessThanOrEqual(3);
+					expect(recovered[0]!.view!.resources.map((r) => r.path)).toEqual([filesystemPathKey(fileA)]);
+				} finally {
+					await readSession.dispose();
+				}
+
+				// Mutating fileA invalidates the sliced recovery soundly.
+				await writeFile(fileA, "alpha-mutated\n");
+				const staleSession = new ResourceInputSession({ store: sliceStore, internalCache: true }, memoryBudget);
+				try {
+					const reader = staleSession.reader(wsSlice, AbortSignal.timeout(10000));
+					const recovered: ResourceVersionToken[] = [];
+					for await (const tok of reader(fileA, undefined, false)) recovered.push(tok);
+					expect(recovered).toHaveLength(0);
+				} finally {
+					await staleSession.dispose();
+				}
+			} finally {
+				clock.mockRestore();
+			}
+		} finally {
+			await sliceStore.dispose();
+		}
 	} finally {
 		await store.dispose();
 		await rm(base, { recursive: true, force: true });

@@ -3037,20 +3037,29 @@ export class ResourceInputSession {
 				const record = await loadRecord(id);
 				if (!record) continue;
 				const entries = (record.payload as { entries?: unknown[] } | null)?.entries;
-				const canSliceTarget =
+				const preparations = (record.payload as { preparations?: unknown[] } | null)?.preparations;
+				const worthSlicing =
 					Array.isArray(entries) &&
-					entries.length > 1 &&
-					entries.some(
-						(item) =>
-							Array.isArray(item) &&
-							item[0] === resolvedTarget &&
-							Boolean(item[1]) &&
-							typeof item[1] === "object" &&
-							(item[1] as { type?: unknown }).type === "file" &&
-							Boolean((item[1] as { content?: unknown }).content) &&
-							(item[1] as { dependency?: unknown }).dependency === contentDep &&
-							!(item[1] as { metadata?: { dependency?: unknown } }).metadata?.dependency,
-					);
+					(entries.length > 2 || (entries.length > 1 && Array.isArray(preparations) && preparations.length > 0));
+				const canSliceTarget =
+					worthSlicing &&
+					entries.some((item) => {
+						if (!Array.isArray(item) || item[0] !== resolvedTarget || !item[1] || typeof item[1] !== "object")
+							return false;
+						const entry = item[1] as {
+							type?: unknown;
+							content?: unknown;
+							dependency?: unknown;
+							realPath?: unknown;
+						};
+						return (
+							entry.type === "file" &&
+							Boolean(entry.content) &&
+							entry.dependency === contentDep &&
+							(entry.realPath === undefined ||
+								(typeof entry.realPath === "string" && filesystemPathKey(entry.realPath) === resolvedTarget))
+						);
+					});
 				if (canSliceTarget && (existingFull !== undefined || (singleRestoresPerRecord.get(id) ?? 0) < 2)) {
 					const token = await runSingleTarget(id, record, resolvedTarget, target);
 					if (token) yield token;
