@@ -1370,9 +1370,22 @@ static int trace(const char *socket_path, const char *token, const char *executi
   raise(WTERMSIG(root_status));
   return 128 + WTERMSIG(root_status);
 fatal:
-  for (struct traced_process *item = processes; item; item = item->next)
+  for (struct traced_process *item = processes; item; item = item->next) {
     kill(item->pid, SIGKILL);
-  while (waitpid(-1, &status, __WALL) > 0 || errno == EINTR) {
+    (void)ptrace(PTRACE_CONT, item->pid, 0, 0);
+  }
+  for (;;) {
+    pid_t dead = waitpid(-1, &status, __WALL);
+    if (dead > 0) {
+      if (WIFSTOPPED(status)) {
+        kill(dead, SIGKILL);
+        (void)ptrace(PTRACE_CONT, dead, 0, 0);
+      }
+      continue;
+    }
+    if (errno == EINTR)
+      continue;
+    break;
   }
   while (processes)
     release_process(&processes, processes->pid, 0);

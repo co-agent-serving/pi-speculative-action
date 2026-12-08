@@ -3,11 +3,14 @@ import {
 	closeSync,
 	constants,
 	fstatSync,
+	lstatSync,
 	openSync,
 	read,
 	readFileSync,
 	readSync,
 	readlinkSync,
+	realpathSync,
+	statSync,
 	statfsSync,
 	writeSync,
 	type BigIntStats,
@@ -490,12 +493,19 @@ export class FilesystemReadView {
 			: { resolved };
 	}
 	async pin(target: string, follow = false): Promise<FilesystemObjectHandle> {
-		if (this.ambient) return fs.open(target, 0x200000 | (follow ? 0 : constants.O_NOFOLLOW));
+		if (this.ambient) {
+			if (process.platform === "linux")
+				return filesystemDescriptorHandle(openSync(target, 0x200000 | (follow ? 0 : constants.O_NOFOLLOW)));
+			return fs.open(target, 0x200000 | (follow ? 0 : constants.O_NOFOLLOW));
+		}
 		const descriptor = this.open(target, 0x200000 | (follow ? 0 : constants.O_NOFOLLOW));
 		return filesystemDescriptorHandle(descriptor);
 	}
 	async stat(target: string, follow = false): Promise<BigIntStats> {
-		if (this.ambient) return (follow ? fs.stat : fs.lstat)(target, { bigint: true });
+		if (this.ambient)
+			return process.platform === "linux"
+				? (follow ? statSync : lstatSync)(target, { bigint: true })
+				: (follow ? fs.stat : fs.lstat)(target, { bigint: true });
 		const fast = this.fastStatOrPath(target, follow, true);
 		if (fast) return fast.stat!;
 		return this.observe(target, follow, (fd) => fstatSync(fd, { bigint: true }));
@@ -507,7 +517,13 @@ export class FilesystemReadView {
 		readonly stat: BigIntStats;
 		readonly resolvedPath?: string;
 	}> {
-		if (this.ambient) return { stat: await (follow ? fs.stat : fs.lstat)(target, { bigint: true }) };
+		if (this.ambient)
+			return {
+				stat:
+					process.platform === "linux"
+						? (follow ? statSync : lstatSync)(target, { bigint: true })
+						: await (follow ? fs.stat : fs.lstat)(target, { bigint: true }),
+			};
 		const fast = this.fastStatOrPath(target, follow, true);
 		if (fast)
 			return {
@@ -520,13 +536,13 @@ export class FilesystemReadView {
 		}));
 	}
 	async realpath(target: string): Promise<string> {
-		if (this.ambient) return fs.realpath(target);
+		if (this.ambient) return process.platform === "linux" ? realpathSync(target) : fs.realpath(target);
 		const fast = this.fastStatOrPath(target, true, false);
 		if (fast) return fast.resolved;
 		return this.observe(target, true, (_fd, resolved) => resolved);
 	}
 	async readlink(target: string): Promise<string> {
-		if (this.ambient) return fs.readlink(target);
+		if (this.ambient) return process.platform === "linux" ? readlinkSync(target) : fs.readlink(target);
 		return this.observe(target, false, (fd) => {
 			for (
 				let capacity = Math.min(

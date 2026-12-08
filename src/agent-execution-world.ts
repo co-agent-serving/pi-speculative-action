@@ -344,7 +344,7 @@ export class ResourceObjectInputs {
 		return withFilesystemReadView(readView, async (view) => {
 			await using owned = new LeaseScope();
 			const entries = [...this.captured];
-			const maxPartitions = Math.min(4, Math.max(2, Math.ceil(entries.length / 32)));
+			const maxPartitions = Math.min(2, entries.length);
 			const groups: (typeof entries)[] = [];
 			const step = Math.max(1, Math.ceil(entries.length / maxPartitions));
 			for (let index = 0; index < entries.length; index += step) groups.push(entries.slice(index, index + step));

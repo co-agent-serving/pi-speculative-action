@@ -432,9 +432,12 @@ async function walkSearchInputs(
 		layers.set(directory, result);
 		return result;
 	};
-	const walk = async (file: string): Promise<boolean> => {
+	const walk = async (
+		file: string,
+		prefetched?: Awaited<ReturnType<NonNullable<typeof view.stat>>>,
+	): Promise<boolean> => {
 		signal.throwIfAborted();
-		const stat = await view.stat!(file, "entry", false);
+		const stat = prefetched ?? (await view.stat!(file, "entry", false));
 		const root = file === target;
 		if (!root && (stat.type === "symlink" || stat.type === "special")) {
 			if (process.platform === "win32" && stat.type === "symlink")
@@ -485,12 +488,14 @@ async function walkSearchInputs(
 				assert.ok(path.basename(name) === name && name !== "." && name !== "..", "invalid directory entry");
 				return path.join(file, name);
 			});
-			if (children.length > 1)
-				await Promise.all(
-					children.map((child) => Promise.resolve(view.stat!(child, "entry", false)).catch(() => undefined)),
-				);
-			for (const child of children) {
-				if (!await walk(child)) return false;
+			const stats =
+				children.length > 1
+					? await Promise.all(
+							children.map((child) => Promise.resolve(view.stat!(child, "entry", false)).catch(() => undefined)),
+						)
+					: undefined;
+			for (let index = 0; index < children.length; index++) {
+				if (!await walk(children[index]!, stats?.[index])) return false;
 			}
 		} else if (grep ? root || !matcher || negative || matches : matches) {
 			if (grep)

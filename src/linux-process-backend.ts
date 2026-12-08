@@ -3676,104 +3676,136 @@ async function captureDependencies(
 			safe: boolean;
 		}
 	>();
-	for (let item = pending.shift(); item; item = pending.shift()) {
-		const absent = item.role !== "metadata" && item.lookupFailure === "ENOENT";
-		const follow = item.role !== "metadata" || item.followSymlinks;
-		const parents = item.path.split("/").includes("..");
-		// Metadata already contains the returned ABI fields; only `..` needs a normalized-lookup comparison.
-		const walked =
-			item.role === "metadata" && !parents && !coverage
-				? {
-						path: path.posix.normalize(item.path),
-						links: [],
-						hostComplete: true,
-						blocked: undefined,
-					}
-				: await walk([item.path, follow, absent]);
-		// A blocking file must reproduce the observed ENOTDIR; every other walk must reach the same object after normalization.
-		const normalized =
-			!walked?.blocked && parents ? await walk([path.posix.normalize(item.path), follow]) : walked;
-		if (
-			!walked ||
-			(walked.blocked && (item.role === "metadata" || item.lookupFailure !== "ENOTDIR")) ||
-			(normalized?.blocked && !walked.blocked) ||
-			walked.path !== normalized?.path
-		) {
-			add(undefined, `pathname_walk:${item.path}`);
-			continue;
-		}
-		if (coverage) cover(walked.path, "listed" in item && !!item.listed);
-		for (const link of item.role === "metadata" ? [] : walked.links) add(link);
-		const observedPath = item.role === "metadata" ? path.resolve(item.path) : walked.path;
-		if (session.deniedPaths.some((denied) => pathContains(denied, observedPath))) {
-			taints.add("escaped_sandbox");
-			incompleteReasons.add(`denied:${observedPath}`);
-			continue;
-		}
-		const physical =
-			pathContains(session.sourceRoot, observedPath) &&
-			!(session.gitDirectory && pathContains(session.gitDirectory, observedPath))
-				? (session.projection.toPhysical(observedPath) ?? observedPath)
-				: observedPath;
-		const contentAddressed = await captureContentAddressedDependency(physical, item.role, hostReads);
-		if (contentAddressed) {
-			add(contentAddressed);
-			continue;
-		}
-		// What it wrote outside the workspace, and the directories holding those names, rest on its effects' baselines.
-		if (own.has(physical) && (item.role !== "metadata" || !external.before.has(physical))) continue;
-		const special = classifyObservedSpecialPath(observedPath, undefined, item.role !== "metadata");
-		if (special) {
-			if (special !== "ignored") taints.add(special);
-			continue;
-		}
-		if (item.role === "metadata") {
-			const { role, path: _path, afterWrite, ...metadata } = item;
-			const dependency = {
-				...metadata,
-				kind: role,
-				path: session.projection.isWorkspacePhysical(physical)
-					? session.projection.toLogical(physical)
-					: slash(physical),
-			};
-			const input = await atStart(dependency);
-			const identity = dynamicDependencyIdentity(dependency);
-			// A missing slot needs these fields bound before the write, possibly by a brokered child.
-			if (afterWrite && input?.kind === "metadata") {
-				if (!dependencies.has(identity)) dependencies.set(identity, undefined);
-			} else add(input);
-			continue;
-		}
-		// The kernel itself opens a script's interpreter and an ELF's loader, which no traced syscall names.
-		const interpreter =
-			item.role === "executable" &&
-			seenImages.size < speculativeConfig().processReuse.interpreterImages &&
-			!seenImages.has(physical) &&
-			seenImages.add(physical)
-				? await imageInterpreter(physical)
-				: undefined;
-		if (interpreter?.startsWith("/")) pending.push({ path: interpreter, role: "executable" });
-		if (session.projection.isWorkspacePhysical(physical)) {
-			const logical = session.projection.toLogical(physical);
-			const dep = await workspaceDependency(physical, logical, item.role, !!item.listed);
-			add(dep);
-			if (dep?.kind === "file" && session.inputs) {
-				const original = session.workspace.baselineFile?.(path.relative(session.sourceRoot, logical));
-				if (original && contentDigest(original.content) === dep.contentDigest) {
-					if (session.inputs.remember(logical, original) && original.shared) TimelineInterval.use(original.computation);
-				}
-			}
-			continue;
-		}
-		const key = `${item.role}\0${physical}`;
-		const previous = hostPaths.get(key);
-		hostPaths.set(key, {
-			physical,
-			role: item.role,
-			listed: !!item.listed || !!previous?.listed,
-			absent: absent && previous?.absent !== false,
-			safe: previous?.safe !== false && walked.hostComplete,
+	while (pending.length) {
+		const wave = pending.splice(0, pending.length);
+		const walkedWave = await mapFilesystem(wave, async (item) => {
+			const absent = item.role !== "metadata" && item.lookupFailure === "ENOENT";
+			const follow = item.role !== "metadata" || item.followSymlinks;
+			const parents = item.path.split("/").includes("..");
+			// Metadata already contains the returned ABI fields; only `..` needs a normalized-lookup comparison.
+			const walked =
+				item.role === "metadata" && !parents && !coverage
+					? {
+							path: path.posix.normalize(item.path),
+							links: [] as DynamicDependency[],
+							hostComplete: true,
+							blocked: undefined,
+						}
+					: await walk([item.path, follow, absent]);
+			// A blocking file must reproduce the observed ENOTDIR; every other walk must reach the same object after normalization.
+			const normalized =
+				!walked?.blocked && parents ? await walk([path.posix.normalize(item.path), follow]) : walked;
+			return { item, absent, walked, normalized };
 		});
+		const capturedWave = await mapFilesystem(walkedWave, async (entry) => {
+			const { item, walked, normalized } = entry;
+			if (
+				!walked ||
+				(walked.blocked && (item.role === "metadata" || item.lookupFailure !== "ENOTDIR")) ||
+				(normalized?.blocked && !walked.blocked) ||
+				walked.path !== normalized?.path
+			)
+				return { ...entry, status: "walk_failed" as const };
+			const observedPath = item.role === "metadata" ? path.resolve(item.path) : walked.path;
+			if (session.deniedPaths.some((denied) => pathContains(denied, observedPath)))
+				return { ...entry, status: "denied" as const, observedPath };
+			const physical =
+				pathContains(session.sourceRoot, observedPath) &&
+				!(session.gitDirectory && pathContains(session.gitDirectory, observedPath))
+					? (session.projection.toPhysical(observedPath) ?? observedPath)
+					: observedPath;
+			const contentAddressed = await captureContentAddressedDependency(physical, item.role, hostReads);
+			if (contentAddressed) return { ...entry, status: "content_addressed" as const, contentAddressed };
+			// What it wrote outside the workspace, and the directories holding those names, rest on its effects' baselines.
+			if (own.has(physical) && (item.role !== "metadata" || !external.before.has(physical)))
+				return { ...entry, status: "skip" as const };
+			const special = classifyObservedSpecialPath(observedPath, undefined, item.role !== "metadata");
+			if (special) return { ...entry, status: "special" as const, special };
+			if (item.role === "metadata") {
+				const { role, path: _path, afterWrite, ...metadata } = item;
+				const dependency = {
+					...metadata,
+					kind: role,
+					path: session.projection.isWorkspacePhysical(physical)
+						? session.projection.toLogical(physical)
+						: slash(physical),
+				};
+				const input = await atStart(dependency);
+				return { ...entry, status: "metadata" as const, dependency, input, afterWrite };
+			}
+			const wsDep = session.projection.isWorkspacePhysical(physical)
+				? await workspaceDependency(physical, session.projection.toLogical(physical), item.role, !!item.listed)
+				: undefined;
+			return { ...entry, status: "input" as const, role: item.role, listed: !!item.listed, physical, wsDep };
+		});
+		const newExecutables: string[] = [];
+		for (const res of capturedWave) {
+			const { item, absent, walked } = res;
+			if (res.status === "walk_failed") {
+				add(undefined, `pathname_walk:${item.path}`);
+				continue;
+			}
+			if (coverage) cover(walked!.path, "listed" in item && !!item.listed);
+			for (const link of item.role === "metadata" ? [] : walked!.links) add(link);
+			if (res.status === "denied") {
+				taints.add("escaped_sandbox");
+				incompleteReasons.add(`denied:${res.observedPath}`);
+				continue;
+			}
+			if (res.status === "content_addressed") {
+				add(res.contentAddressed);
+				continue;
+			}
+			if (res.status === "skip") continue;
+			if (res.status === "special") {
+				if (res.special !== "ignored") taints.add(res.special);
+				continue;
+			}
+			if (res.status === "metadata") {
+				const identity = dynamicDependencyIdentity(res.dependency);
+				// A missing slot needs these fields bound before the write, possibly by a brokered child.
+				if (res.afterWrite && res.input?.kind === "metadata") {
+					if (!dependencies.has(identity)) dependencies.set(identity, undefined);
+				} else add(res.input);
+				continue;
+			}
+			// The kernel itself opens a script's interpreter and an ELF's loader, which no traced syscall names.
+			const { physical, role, listed } = res;
+			if (
+				role === "executable" &&
+				seenImages.size < speculativeConfig().processReuse.interpreterImages &&
+				!seenImages.has(physical)
+			) {
+				seenImages.add(physical);
+				newExecutables.push(physical);
+			}
+			if (session.projection.isWorkspacePhysical(physical)) {
+				const logical = session.projection.toLogical(physical);
+				add(res.wsDep);
+				if (res.wsDep?.kind === "file" && session.inputs) {
+					const original = session.workspace.baselineFile?.(path.relative(session.sourceRoot, logical));
+					if (original && contentDigest(original.content) === res.wsDep.contentDigest) {
+						if (session.inputs.remember(logical, original) && original.shared)
+							TimelineInterval.use(original.computation);
+					}
+				}
+				continue;
+			}
+			const key = `${role}\0${physical}`;
+			const previous = hostPaths.get(key);
+			hostPaths.set(key, {
+				physical,
+				role,
+				listed: listed || !!previous?.listed,
+				absent: absent && previous?.absent !== false,
+				safe: previous?.safe !== false && walked!.hostComplete,
+			});
+		}
+		if (newExecutables.length) {
+			const interpreters = await mapFilesystem(newExecutables, (physical) => imageInterpreter(physical));
+			for (const interpreter of interpreters)
+				if (interpreter?.startsWith("/")) pending.push({ path: interpreter, role: "executable" });
+		}
 	}
 	// Capture independent external inputs concurrently, preserving trace order.
 	{

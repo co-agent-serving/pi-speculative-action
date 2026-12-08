@@ -1,6 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { readSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	mkdirSync,
+	openSync,
+	readSync,
+	renameSync,
+	unlinkSync,
+	utimesSync,
+	writeSync,
+} from "node:fs";
 import {
 	mkdir,
 	open,
@@ -34,6 +45,7 @@ import {
 	mapFilesystem,
 	openArtifactImage,
 	openFilesystemFile,
+	sameFilesystemIdentity,
 	sealArtifactImage,
 	withFilesystemReadView,
 	type FilesystemObjectHandle,
@@ -476,8 +488,30 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 						return true;
 					}
 					const bytes = Buffer.allocUnsafe(reference.size);
-					await value.object.borrow((handle) => readArtifactRange(handle, bytes, 0, signal));
-					supplied = { reference, bytes };
+					await value.object.borrow(async (handle) => {
+						if (value.inMemory) {
+							for (let count = 0; count < bytes.length;) {
+								const n = readSync(handle.fd, bytes, count, bytes.length - count, count);
+								if (!n) throw new Error("artifact truncated");
+								count += n;
+							}
+						} else {
+							await readArtifactRange(handle, bytes, 0, signal);
+						}
+					});
+					signal?.throwIfAborted();
+					if (this.values.has(reference.digest)) {
+						if (!this.has(reference)) throw new Error("conflicting artifact size");
+						return true;
+					}
+					this.checkBudget(reference);
+					this.values.set(reference.digest, {
+						reference: Object.freeze({ ...reference }),
+						image: bytes,
+						owners: 1,
+					});
+					this.storedBytes += reference.size;
+					return true;
 				} else {
 					supplied = undefined;
 				}
@@ -1747,6 +1781,73 @@ async function ensureImmutableDir(directory: string, reservedRoot?: string): Pro
 	if (ensuredImmutableDirs.size >= 1024) ensuredImmutableDirs.clear();
 	ensuredImmutableDirs.add(cacheKey);
 }
+function ensureImmutableDirSync(directory: string, reservedRoot?: string): void {
+	const cacheKey = `${reservedRoot ?? ""}\0${directory}`;
+	if (ensuredImmutableDirs.has(cacheKey)) return;
+	if (!reservedRoot) mkdirSync(directory, { recursive: true });
+	else {
+		const relative = path.relative(reservedRoot, directory);
+		if (!relative || relative.startsWith("..") || path.isAbsolute(relative))
+			throw new Error("artifact publication escapes reserved cache");
+		let current = reservedRoot;
+		for (const segment of relative.split(path.sep)) {
+			current = path.join(current, segment);
+			try {
+				mkdirSync(current);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+		}
+	}
+	if (ensuredImmutableDirs.size >= 1024) ensuredImmutableDirs.clear();
+	ensuredImmutableDirs.add(cacheKey);
+}
+async function readOptionalFast(
+	target: string,
+	size: number,
+	readView?: FilesystemReadView,
+): Promise<Buffer | undefined> {
+	if (process.platform === "linux" && readView?.isNativeFastStat && size <= ARTIFACT_BLOCK_BYTES) {
+		let info: ReturnType<typeof fstatSync>;
+		try {
+			info = await readView.stat(target, true);
+		} catch (error) {
+			if (missing(error)) return undefined;
+			return readOptional(target, size, undefined, readView);
+		}
+		if (!info.isFile()) return readOptional(target, size, undefined, readView);
+		if (info.size !== BigInt(size)) return undefined;
+		let binding: FilesystemObjectHandle | undefined;
+		let dataFd: number | undefined;
+		try {
+			binding = await readView.pin(target, true);
+			const before = fstatSync(binding.fd, { bigint: true });
+			if (!before.isFile()) return readOptional(target, size, undefined, readView);
+			if (before.size !== BigInt(size)) return undefined;
+			const flags =
+				constants.O_RDONLY |
+				(constants.O_NONBLOCK ?? 0) |
+				(before.uid === BigInt(process.getuid!()) ? constants.O_NOATIME : 0);
+			dataFd = openSync(`/proc/self/fd/${binding.fd}`, flags);
+			if (!sameFilesystemIdentity(before, fstatSync(dataFd, { bigint: true }))) return undefined;
+			const buf = Buffer.allocUnsafe(size + 1);
+			let offset = 0;
+			while (offset < buf.length) {
+				const n = readSync(dataFd, buf, offset, buf.length - offset, offset);
+				if (!n) break;
+				offset += n;
+			}
+			return offset === buf.length ? buf : buf.subarray(0, offset);
+		} catch (error) {
+			if (missing(error)) return undefined;
+			return readOptional(target, size, undefined, readView);
+		} finally {
+			if (dataFd !== undefined) closeSync(dataFd);
+			await binding?.close();
+		}
+	}
+	return readOptional(target, size, undefined, readView);
+}
 /** Preserve verified objects; a new complete publication atomically replaces a corrupt copy. */
 async function publishImmutable(
 	target: string,
@@ -1754,10 +1855,11 @@ async function publishImmutable(
 	reservedRoot?: string,
 	readView?: FilesystemReadView,
 ): Promise<boolean> {
-	if ((await readOptional(target, bytes.byteLength, undefined, readView))?.equals(bytes)) {
+	if ((await readOptionalFast(target, bytes.byteLength, readView))?.equals(bytes)) {
 		const now = new Date(); // Referencing the same object restarts its orphan grace.
 		try {
-			await utimes(target, now, now);
+			if (process.platform === "linux") utimesSync(target, now, now);
+			else await utimes(target, now, now);
 			return false;
 		} catch (error) {
 			if (!missing(error)) throw error;
@@ -1765,11 +1867,46 @@ async function publishImmutable(
 	}
 	const dir = path.dirname(target);
 	const cacheKey = `${reservedRoot ?? ""}\0${dir}`;
-	await ensureImmutableDir(dir, reservedRoot);
 	const temporary = path.join(
 		dir,
 		`.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
 	);
+	if (process.platform === "linux" && bytes.byteLength <= ARTIFACT_BLOCK_BYTES) {
+		ensureImmutableDirSync(dir, reservedRoot);
+		let fd: number;
+		try {
+			fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
+		} catch (error) {
+			if (!missing(error)) throw error;
+			ensuredImmutableDirs.delete(cacheKey);
+			ensureImmutableDirSync(dir, reservedRoot);
+			fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
+		}
+		let renamed = false;
+		try {
+			try {
+				for (let offset = 0; offset < bytes.byteLength;) {
+					const written = writeSync(fd, bytes, offset, bytes.byteLength - offset);
+					if (!written) throw new Error("artifact write made no progress");
+					offset += written;
+				}
+			} finally {
+				closeSync(fd);
+			}
+			renameSync(temporary, target);
+			renamed = true;
+			return true;
+		} finally {
+			if (!renamed) {
+				try {
+					unlinkSync(temporary);
+				} catch (error) {
+					if (!missing(error)) throw error;
+				}
+			}
+		}
+	}
+	await ensureImmutableDir(dir, reservedRoot);
 	// Exclusive creation grants cleanup ownership; an existing temporary belongs to another publisher.
 	let file: FileHandle;
 	try {
