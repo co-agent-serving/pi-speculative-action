@@ -136,6 +136,7 @@ interface PendingFork {
 	readonly settled: Promise<void>;
 	readonly resolveSettled: () => void;
 	readonly controller: AbortController;
+	probeController?: AbortController;
 	readonly emittedBatchIDs: Set<string>;
 	readonly queuedBatches: ActorForkActionBatch[];
 	onBatches?: (batches: readonly ActorForkActionBatch[]) => void;
@@ -254,8 +255,17 @@ export class ActorForkPlanSource {
 			pending.retryAt = Math.min(pending.retryAt, pending.lastProbeOutputChunks + updates);
 		};
 		if (event.type === "thinking_end") {
-			if (pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed)
+			if (pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed) {
 				pending.boundaryReady = true;
+				if (
+					pending.phase === "probing" &&
+					pending.outputChunks - pending.lastProbeOutputChunks >= pending.schedule.retryStreamUpdates
+				) {
+					pending.probeController?.abort();
+					pending.probeController = undefined;
+					pending.phase = "ready";
+				}
+			}
 			retrySooner(pending.schedule.boundaryStreamUpdates);
 		}
 		else if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
@@ -297,12 +307,13 @@ export class ActorForkPlanSource {
 		)
 			return undefined;
 		pending.phase = "probing";
+		pending.probeController = new AbortController();
 		pending.lastProbeOutputChunks = pending.outputChunks;
 		if (boundaryProbe) {
 			pending.boundaryReady = false;
 			pending.boundaryProbed = true;
 		}
-		const backoff = Math.min(16, 2 ** pending.attempts);
+		const backoff = Math.min(4, 2 ** pending.attempts);
 		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates * backoff;
 		pending.attempts++;
 		return {
@@ -314,7 +325,11 @@ export class ActorForkPlanSource {
 		};
 	}
 	probeSignal(turnID: string): AbortSignal | undefined {
-		return this.pending.get(turnID)?.controller.signal;
+		const pending = this.pending.get(turnID);
+		if (!pending) return undefined;
+		return pending.probeController
+			? AbortSignal.any([pending.controller.signal, pending.probeController.signal])
+			: pending.controller.signal;
 	}
 	finishActorStream(turnID: string): void {
 		const pending = this.pending.get(turnID);
@@ -713,7 +728,7 @@ export class SelfSpeculationCoordinator {
 	private scheduleActorProbe(state: TurnState, snapshot?: ActorProbeSnapshot): void {
 		if (
 			this.active !== state ||
-			state.forkTask ||
+			(!snapshot && state.forkTask) ||
 			(!state.requestID && state.settings.forkTransport !== "drafter")
 		)
 			return;
@@ -762,7 +777,7 @@ export class SelfSpeculationCoordinator {
 					})
 		)
 			.then((outcome) => {
-				if (this.active !== state) return;
+				if (this.active !== state || state.forkTask !== task) return;
 				const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
 				const batches = settings.forkActionEnabled ? (outcome?.batches ?? []) : [];
 				if (settings.forkActionEnabled && outcome?.committed && batches.length) {
@@ -780,6 +795,7 @@ export class SelfSpeculationCoordinator {
 				}
 			})
 			.catch((error: unknown) => {
+				if (state.forkTask !== task) return;
 				if (this.active === state) {
 					if (error instanceof ControlPlaneHttpError && error.status === 422) {
 						state.forkContextCached = true;
@@ -793,8 +809,10 @@ export class SelfSpeculationCoordinator {
 				throw error;
 			})
 			.finally(() => {
-				if (state.forkTask === task) state.forkTask = undefined;
-				this.scheduleActorProbe(state);
+				if (state.forkTask === task) {
+					state.forkTask = undefined;
+					this.scheduleActorProbe(state);
+				}
 			});
 		state.forkTask = task;
 		this.background.track(task);

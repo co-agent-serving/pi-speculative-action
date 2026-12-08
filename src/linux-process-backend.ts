@@ -291,7 +291,10 @@ export interface LinuxProcessSession {
 	readonly ownership: ProcessHandoffOwnership;
 	readonly metrics: () => LinuxProcessReuseMetrics;
 	/** Seal the session's owned workspace interval before validation. */
-	readonly seal: (changes: readonly SandboxWorkspaceChange[]) => Promise<readonly SandboxWorkspaceChange[]>;
+	readonly seal: (
+		changes: readonly SandboxWorkspaceChange[],
+		skipValidate?: boolean,
+	) => Promise<readonly SandboxWorkspaceChange[]>;
 	/** Revalidate every observed input immediately before Actor adoption. */
 	readonly validate: () => Promise<ResourceValidation>;
 	readonly close: () => Promise<void>;
@@ -1310,7 +1313,7 @@ export class LinuxProcessReuseBackend {
 				(validating ??= inspectAdmission().finally(() => {
 					validating = undefined;
 				}));
-			const seal = () => {
+			const seal = (_changes: readonly SandboxWorkspaceChange[] = [], skipValidate = false) => {
 				if (phase.kind !== "sealing") {
 					const dispatch = phase.kind === "active" ? phase.dispatch : undefined;
 					phase = {
@@ -1327,7 +1330,7 @@ export class LinuxProcessReuseBackend {
 								if (external.proof.kind === "incomplete")
 									throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
 								const changes = [...(await sealSessionEvidence(session, external)), ...external.changes];
-								if (canReplayObservedProcess()) await validate();
+								if (!skipValidate && canReplayObservedProcess()) await validate();
 								return changes;
 							} finally {
 								if (session.inputs) await this.publishFileInputs(session.inputs, session);
@@ -1431,7 +1434,7 @@ export class LinuxProcessReuseBackend {
 						try {
 							const activeDispatch = phase.kind === "idle" ? undefined : phase.dispatch;
 							await activeDispatch?.catch(() => undefined);
-							await seal().catch(() => undefined);
+							await seal([], true).catch(() => undefined);
 						} finally {
 							try {
 								await session.resources.dispose();
@@ -1519,11 +1522,26 @@ export class LinuxProcessReuseBackend {
 		}
 		domain.watch([path.join(processRoot, "private")]);
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
+		const inputsRoot = path.join(processRoot, "private", "writes", "inputs");
 		const privateStructure = allocation.adopt(
 			new WorkspaceStructureCapture(
 				upper,
 				{
 					exclude: [],
+					internalLinks: async () => {
+						const keys = await readdir(inputsRoot).catch(() => [] as string[]);
+						const counts = new Map<string, number>();
+						if (!keys.length) return counts;
+						await mapFilesystem(keys, async (key) => {
+							const info = await lstat(path.join(inputsRoot, key, "working"), { bigint: true }).catch(
+								() => undefined,
+							);
+							if (!info?.isFile()) return;
+							const object = `${info.dev}:${info.ino}`;
+							counts.set(object, (counts.get(object) ?? 0) + 1);
+						});
+						return counts;
+					},
 					content: {
 						pool: input.workspace.contents,
 						maxFileBytes: speculativeConfig().processReuse.privateFileBytes,

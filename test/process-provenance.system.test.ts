@@ -113,6 +113,66 @@ test.skipIf(process.platform !== "linux")("an incomplete private output tree can
 	}
 }, 60000);
 
+test.skipIf(process.platform !== "linux")(
+	"captured external input images do not trigger snapshot_limit when a speculative command also writes externally",
+	async () => {
+		const f = await createLinuxProcessBenchmark("pi-private-input-links-", "in_memory", {}, os.homedir());
+		const external = path.join(f.root, "external");
+		const inputFile = path.join(external, "config.txt");
+		const outputFile = path.join(external, "result.txt");
+		const settled = Promise.withResolvers<string>();
+		const host = systemHost(
+			f.workspace,
+			[f.tool],
+			{
+				config: {
+					processReuse: {
+						replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"],
+					},
+				},
+				executionWorlds: [f.world],
+				resolveInvocation: (_tool, input) => f.invocation(input as Record<string, unknown>),
+				onEvent(event) {
+					if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
+						settled.resolve(event.state.status);
+				},
+			},
+			{ prepareObservedOperations: false },
+		);
+		try {
+			await mkdir(external);
+			await writeFile(inputFile, "hello-external\n");
+			await f.compile("copy-ext", {
+				code: `#include <fcntl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc != 3) return 2;
+  int in = open(argv[1], O_RDONLY);
+  int out = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (in < 0 || out < 0) return 3;
+  char buf[64];
+  ssize_t n = read(in, buf, sizeof(buf));
+  if (n <= 0) return 4;
+  if (write(out, buf, (size_t)n) != n || write(1, buf, (size_t)n) != n) return 5;
+  return close(in) || close(out);
+}`,
+			});
+			await f.prepare();
+			await host.start();
+			const command = `./copy-ext '${inputFile}' '${outputFile}'`;
+			await host.preview("bash", { command });
+			expect(await settled.promise).toBe("succeeded");
+			expect(textOutput(await host.execute("bash", { command }))).toBe("hello-external\n");
+			expect(await readFile(outputFile, "utf8")).toBe("hello-external\n");
+			expect(host.fallbacks).toEqual([]);
+		} finally {
+			await host.dispose();
+			await f.dispose();
+		}
+	},
+	60000,
+);
+
 test
 	.skipIf(process.platform !== "linux")
 	.for(

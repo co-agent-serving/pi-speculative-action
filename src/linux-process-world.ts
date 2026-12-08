@@ -1,5 +1,6 @@
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { lstatSync } from "node:fs";
 import path from "node:path";
 import type { ActionKey } from "./action-semantics.ts";
 import type { SpeculativeAgentExecutionWorld } from "./agent-execution-world.ts";
@@ -377,7 +378,10 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					const selected = (operation && qualifiedDrivers.get(sourceRoot)) || (await qualify(sourceRoot));
 					const parent = workspaceSandbox.checkpoint(context.parentCheckpoint, sourceRoot);
 					let preparation: { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } =
-						!parent && !operation && selected.driver === "in_memory" ? { kind: "observed", directories: new Map([["", "entries"]]) } : { kind: "full" };
+						!parent && !operation && selected.driver === "in_memory"
+							? initialProcessPreparation(sourceRoot, invocation)
+							: { kind: "full" };
+					let observedRetries = 0;
 					for (;;) {
 						await using inputs = !parent ? backend.fileInputs(sourceRoot, context.signal, context.inputs) : undefined;
 						const directories = preparation.kind === "observed" ? preparation.directories : undefined;
@@ -396,7 +400,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										driver: selected.driver,
 										executionMetrics: () => ({ reuse: session?.metrics() }),
 										validate: () => session!.validate(),
-										afterCapture: () => session!.seal([]),
+										afterCapture: (workspace) => session!.seal([], Boolean(workspace.processCoverage)),
 										execute: async (workspace) => {
 											session = await backend.open({
 												sourceRoot,
@@ -484,10 +488,21 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								error.plan.kind === "unrecoverable"
 							)
 								throw error;
-							preparation =
-								error.plan.kind === "directories"
-									? { kind: "observed", directories: error.plan.directories }
-									: { kind: "full" };
+							if (error.plan.kind === "directories" && ++observedRetries <= 3) {
+								const next = new Map(error.plan.directories);
+								// If retries keep descending under a shallow directory, promote its immediate parent to a subtree.
+								if (observedRetries >= 2) {
+									for (const name of [...next.keys()]) {
+										if (preparation.directories.has(name)) continue;
+										const parentDir = path.posix.dirname(name);
+										if (parentDir && parentDir !== "." && next.get(parentDir) === "entries")
+											next.set(parentDir, "subtree");
+									}
+								}
+								preparation = { kind: "observed", directories: next };
+							} else {
+								preparation = { kind: "full" };
+							}
 						}
 					}
 				},
@@ -532,4 +547,76 @@ function processInvocation(value: unknown): ToolInvocation["process"] | undefine
 		return undefined;
 	}
 	return processValue;
+}
+const STANDALONE_WHOLE_TREE_GIT_COMMAND =
+	/^(?:cd\s+(?:'[^']*'|"[^"]*"|\S+)\s*&&\s*)?git(?:\s+-[^\s;|&]+(?:\s+[^\s;|&]+)?)*\s+(?:diff|status|stash|grep|add|checkout|restore|reset|clean|apply|commit)(?:\s+[^;|&]*)?$/;
+const SAFE_RELATIVE_PATH_TOKEN = /^[A-Za-z0-9_@.+/-]+$/;
+const SHELL_IGNORED_TOKENS = new Set([
+	"cd", "ls", "ll", "cat", "sed", "awk", "grep", "egrep", "fgrep", "rg", "find", "head", "tail",
+	"wc", "sort", "uniq", "cut", "tr", "tee", "xargs", "echo", "printf", "test", "true", "false",
+	"git", "python", "python3", "pytest", "node", "npm", "npx", "bash", "sh", "env", "export",
+	"if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "case", "esac",
+]);
+function initialProcessPreparation(
+	sourceRoot: string,
+	invocation: NonNullable<ToolInvocation["process"]> | ProcessExecutionBinding,
+): { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } {
+	const directories = new Map<string, "entries" | "subtree" | "bounded">([["", "entries"]]);
+	if (!("command" in invocation)) return { kind: "observed", directories };
+	if (STANDALONE_WHOLE_TREE_GIT_COMMAND.test(invocation.command.trim())) return { kind: "full" };
+	const seedAncestors = (relativeDir: string) => {
+		let current = relativeDir;
+		while (current && current !== "." && !current.startsWith("..") && !directories.has(current)) {
+			if (directories.size >= 24) return;
+			const parts = current.split("/");
+			if (parts.includes(".git")) return;
+			directories.set(current, "entries");
+			const parent = path.posix.dirname(current);
+			if (parent === current) break;
+			current = parent === "." ? "" : parent;
+		}
+	};
+	const cwdRel = path.relative(sourceRoot, path.resolve(invocation.cwd)).split(path.sep).join("/");
+	if (cwdRel && !cwdRel.startsWith("..")) seedAncestors(cwdRel);
+	const rawTokens = invocation.command.split(/[\s;|&()<>]+/);
+	let statBudget = 32;
+	for (const raw of rawTokens) {
+		if (directories.size >= 24 || statBudget <= 0) break;
+		let token = raw.replace(/^['"`]+|['"`,;:]+$/g, "");
+		if (!token || token.startsWith("-")) continue;
+		const eq = token.indexOf("=");
+		if (eq > 0 && eq < token.length - 1 && !token.includes("://")) token = token.slice(eq + 1).replace(/^['"`]+|['"`]+$/g, "");
+		if (!token || token.length > 260) continue;
+		if (!token.includes("/") && !token.includes(".")) {
+			if (SHELL_IGNORED_TOKENS.has(token) || !SAFE_RELATIVE_PATH_TOKEN.test(token)) continue;
+		}
+		const baseDir = path.isAbsolute(token) ? "" : invocation.cwd;
+		const resolved = path.resolve(baseDir, token);
+		const rel = path.relative(sourceRoot, resolved).split(path.sep).join("/");
+		if (!rel || rel === "." || rel.startsWith("..") || rel.split("/").includes(".git")) continue;
+		// Walk up from candidate path (handles files, directories, and globs like test/*.cc).
+		let probe = rel;
+		while (probe && probe !== "." && statBudget > 0) {
+			if (directories.has(probe)) break;
+			if (!/[*?[\]]/.test(probe)) {
+				statBudget--;
+				try {
+					const st = lstatSync(path.join(sourceRoot, probe));
+					if (st.isDirectory()) {
+						seedAncestors(probe);
+						break;
+					}
+					const parent = path.posix.dirname(probe);
+					if (parent && parent !== ".") seedAncestors(parent);
+					break;
+				} catch {
+					/* Missing path or glob suffix; check parent directory. */
+				}
+			}
+			const parent = path.posix.dirname(probe);
+			if (parent === probe) break;
+			probe = parent === "." ? "" : parent;
+		}
+	}
+	return { kind: "observed", directories };
 }

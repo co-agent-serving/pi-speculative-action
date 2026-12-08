@@ -374,6 +374,8 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly directories?: ReadonlyMap<string, DirectoryDepth>;
 	readonly view?: FilesystemReadView;
 	readonly layered?: true;
+	/** Proven internal hard-link counts per `dev:ino` object held by the sandbox substrate outside `root`. */
+	readonly internalLinks?: () => Promise<ReadonlyMap<string, number>> | ReadonlyMap<string, number>;
 	readonly content?: {
 		readonly pool?: ContentChunkPool;
 		readonly maxFileBytes: number;
@@ -669,9 +671,10 @@ export class WorkspaceStructureCapture {
 			}
 		}
 		complete &&= this.versions?.admit?.(admission) !== false;
+		const internalLinks = !options.layered && options.internalLinks ? await options.internalLinks() : undefined;
 		const snapshot = options.layered
 			? { root: absoluteRoot, entries, complete }
-			: workspaceStructureSnapshot(absoluteRoot, entries, complete);
+			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks);
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
 		const content = options.content
 			? await captureWorkspaceContent(
@@ -714,6 +717,7 @@ export function workspaceStructureSnapshot(
 	root: string,
 	entries: Map<string, WorkspaceStructureEntry>,
 	complete: boolean,
+	internalLinks?: ReadonlyMap<string, number>,
 ): WorkspaceStructureSnapshot {
 	const objects = new Map<string, string[]>();
 	for (const [name, entry] of entries)
@@ -722,7 +726,7 @@ export function workspaceStructureSnapshot(
 			aliases.push(name);
 			objects.set(entry.object, aliases);
 		}
-	for (const names of objects.values()) {
+	for (const [object, names] of objects) {
 		// A FUSE overlay reports each name's own link count: one below the names found sharing its object is stale, not a hidden name.
 		const links = Math.max(
 			...names.map(
@@ -737,9 +741,16 @@ export function workspaceStructureSnapshot(
 					).links,
 			),
 		);
-		if (links < 2) continue;
-		if (links !== names.length) complete = false;
-		const aliases = Object.freeze(names.map((name) => path.join(root, name)).sort());
+		const internal = internalLinks?.get(object) ?? 0;
+		const effectiveLinks = links - internal;
+		if (effectiveLinks < 1) {
+			complete = false;
+			continue;
+		}
+		if (effectiveLinks < 2 && internal === 0) continue;
+		if (effectiveLinks !== names.length) complete = false;
+		const aliases =
+			effectiveLinks > 1 ? Object.freeze(names.map((name) => path.join(root, name)).sort()) : undefined;
 		for (const name of names) {
 			const entry = entries.get(name)! as Extract<
 				WorkspaceStructureEntry,
@@ -747,7 +758,11 @@ export function workspaceStructureSnapshot(
 					kind: "file";
 				}
 			>;
-			entries.set(name, { ...entry, aliases });
+			entries.set(name, {
+				...entry,
+				...(internal > 0 ? { links: effectiveLinks } : {}),
+				...(aliases ? { aliases } : {}),
+			});
 		}
 	}
 	return Object.freeze({ root, entries, complete });
@@ -1518,6 +1533,7 @@ export class WorkspaceSandboxService {
 		readonly ownedRoot?: string;
 	}>;
 	private readonly contents = new Set<ContentChunkPool>();
+	private readonly watchers = new Map<string, ResourceVersionManager>();
 	private oversize?: { root: string; witness: WorkspaceSizeLimit };
 	/** Checkpoints belong to this service, including its sibling execution worlds. */
 	private readonly checkpoints = new WeakMap<WorldCheckpoint, WorkspaceCheckpoint>();
@@ -1579,6 +1595,8 @@ export class WorkspaceSandboxService {
 	}
 	dispose(): Promise<void> {
 		return this.lifetime.dispose(async () => {
+			for (const watcher of this.watchers.values()) watcher.close();
+			this.watchers.clear();
 			this.overlayfsCapabilities.dispose();
 			await Promise.allSettled([...this.contents].map((pool) => pool.dispose()));
 			this.contents.clear();
@@ -2679,8 +2697,41 @@ export class WorkspaceSandboxService {
 				throw effectCommitFailure(error, "poisoned");
 			});
 		try {
-			const versions = leases.adopt(new ResourceVersionManager(sourceRoot), (item) => item.close());
-			const cursor = leases.adopt(await versions.observeChanges(), (item) => item.release());
+			const reuseWatcher = process.platform === "linux";
+			let versions: ResourceVersionManager;
+			let cursor: ResourceVersionToken;
+			if (reuseWatcher) {
+				const watchKey = filesystemPathKey(sourceRoot);
+				let shared = this.watchers.get(watchKey);
+				if (!shared) {
+					shared = new ResourceVersionManager(sourceRoot);
+					this.watchers.set(watchKey, shared);
+					if (this.watchers.size > 8) {
+						const oldestKey = this.watchers.keys().next().value!;
+						this.watchers.get(oldestKey)?.close();
+						this.watchers.delete(oldestKey);
+					}
+				}
+				versions = shared;
+				cursor = await versions.observeChanges().catch(() => {
+					this.watchers.delete(watchKey);
+					versions = new ResourceVersionManager(sourceRoot);
+					this.watchers.set(watchKey, versions);
+					return versions.observeChanges();
+				});
+				if (!cursor.watching) {
+					await cursor.release();
+					shared.close();
+					this.watchers.delete(watchKey);
+					versions = new ResourceVersionManager(sourceRoot);
+					this.watchers.set(watchKey, versions);
+					cursor = await versions.observeChanges();
+				}
+				leases.adopt(cursor, (item) => item.release());
+			} else {
+				versions = leases.adopt(new ResourceVersionManager(sourceRoot), (item) => item.close());
+				cursor = leases.adopt(await versions.observeChanges(), (item) => item.release());
+			}
 			const root = leases.adopt(await mkdtemp(path.join(os.tmpdir(), "pi-workspace-")), (dir) =>
 				removeOwnedTree(dir),
 			);
@@ -2790,7 +2841,12 @@ export class WorkspaceSandboxService {
 					if (nextDirectories!.size >= configured.maxTreeEntries) { state = { kind: "full" }; break; }
 					if (!nextDirectories!.has(name)) nextDirectories!.set(name, "entries");
 				}
-				if (listed && state.kind !== "full" && !parents.some((name) => nextDirectories!.get(name) === "bounded"))
+				if (
+					listed &&
+					state.kind !== "full" &&
+					parents.slice(0, first).some((name) => name !== "" && processDirectories!.get(name) === "entries") &&
+					!parents.some((name) => nextDirectories!.get(name) === "bounded")
+				)
 					nextDirectories!.set(parents[first]!, "subtree");
 				if (state.kind === "covered") state = { kind: "directories" };
 				return false;

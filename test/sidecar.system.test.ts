@@ -303,3 +303,74 @@ test("retries after HTTP 422 and low whole-call confidence, reuses cached contex
 		await roots.dispose();
 	}
 });
+
+test("supersedes a stale in-flight early thinking probe when thinking_end arrives", async () => {
+	const first = Promise.withResolvers<ServerResponse>();
+	const second = Promise.withResolvers<ServerResponse>();
+	const aborted = Promise.withResolvers<void>();
+	let calls = 0;
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(JSON.stringify({ capabilities: { fork: true, logprobs: true, provider: true }, cached_context: true }));
+			return;
+		}
+		if (request.path !== defaults.forkPath) {
+			response.end("{}");
+			return;
+		}
+		calls++;
+		(calls === 1 ? first : second).resolve(response);
+	});
+	const roots = temporaryDirectories("pi-sidecar-supersede-");
+	const cwd = await roots.create();
+	const settings = normalizeSelfSpeculationSettings({
+		enabled: true,
+		endpoint: http.endpoint,
+		forkTransport: "sidecar",
+		forkMaxAttempts: 5,
+		forkRetryStreamUpdates: 3,
+		forkBoundaryStreamUpdates: 1,
+	});
+	const coordinator = new SelfSpeculationCoordinator({
+		settings: () => settings,
+		requestID: () => "req-supersede",
+		fetch(url, init) {
+			if (String(url).endsWith(settings.forkPath) && calls === 0) {
+				init?.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+			}
+			return fetch(url, init);
+		},
+	});
+	const host = systemHost(cwd, [createReadTool(cwd)], {
+		actorForkPlanSource: coordinator.actorForkPlanSource,
+	}, { selfSpeculation: settings });
+	try {
+		await writeFile(path.join(cwd, "stale.txt"), "stale");
+		await writeFile(path.join(cwd, "final.txt"), "final");
+		coordinator.startTurn("t1", testModel("actor"), { messages: [] }, 1);
+		await host.start("t1");
+		coordinator.decorateActorPayload({ model: "actor", messages: [] });
+		const thinkDelta = { type: "thinking_delta" as const, contentIndex: 0, delta: "x", partial: undefined as never };
+		// Attempt 1 starts at chunk 1 and stalls.
+		coordinator.observeActorOutput(thinkDelta);
+		const stalled = await first.promise;
+		// 3 more thinking chunks arrive (>= retryStreamUpdates=3), then thinking_end + toolcall_start.
+		for (let i = 0; i < 3; i++) coordinator.observeActorOutput(thinkDelta);
+		coordinator.observeActorOutput({ type: "thinking_end", contentIndex: 0, content: "xxxx", partial: undefined as never });
+		coordinator.observeActorOutput({ type: "toolcall_start", contentIndex: 1, partial: undefined as never });
+		await aborted.promise;
+		const fresh = await second.promise;
+		stalled.end(forkReply("stale.txt", 0.96));
+		fresh.end(forkReply("final.txt", 0.96));
+		await host.ready(["final.txt"], "self-speculation");
+		expect(await host.execute("read", { path: "final.txt" })).toMatchObject({
+			content: [{ type: "text", text: "final" }],
+		});
+		expect(host.fallbacks).toEqual([]);
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await Promise.all([host.dispose(), coordinator.dispose()]);
+		await roots.dispose();
+	}
+});
