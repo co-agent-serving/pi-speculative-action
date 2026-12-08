@@ -1202,8 +1202,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			let pending: Entry<Output> | undefined;
 			try {
 				try {
-					if (this.limits().maxEntries)
-						capture = await this.hooks.capture(call, key, signal).catch(() => undefined);
+					if (this.limits().maxEntries) {
+						const candidate = await this.hooks.capture(call, key, signal).catch(() => undefined);
+						if (candidate && exhausted.has(candidate.route.fingerprint)) {
+							await Promise.resolve(candidate.dispose()).catch(() => {});
+						} else {
+							capture = candidate;
+						}
+					}
 					if (key && capture && !capture.inputsOnly && capture.route.reuse === "shared_result") {
 						pending = this.makeEntry(call, key, capture.route, id);
 						pending.work.start(started);

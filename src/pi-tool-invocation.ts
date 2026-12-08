@@ -292,6 +292,29 @@ async function readSearchInput(
 	return content;
 }
 
+function parseGrepGlob(raw: string | undefined, braceExpandMax: number) {
+	if (!raw) return undefined;
+	const negative = raw.startsWith("!");
+	let pattern = raw
+		.replace(/^(!?)\//u, "$1")
+		.replace(/(?<!\\)\{([^{}]*)\}/gu, (_, alternatives: string) => {
+			const parts = alternatives.split(/(?<!\\),/u).filter(Boolean);
+			return parts.length > 1 ? `{${parts.join(",")}}` : (parts[0] ?? "");
+		});
+	const directoryPattern = pattern.endsWith("/");
+	if (directoryPattern) pattern = pattern.slice(0, -1);
+	const matcher = new Minimatch(negative ? pattern.slice(1) : pattern, {
+		dot: true,
+		matchBase: true,
+		nocomment: true,
+		nonegate: true,
+		platform: "linux" as const,
+		braceExpandMax,
+	});
+	const prunable = !negative && !directoryPattern && matcher.globParts.length > 0 && matcher.globParts.every((parts) => parts.length > 1);
+	return { negative, directoryPattern, matcher, prunable };
+}
+
 /** Select names exclusively through the captured view; ignored directories are never enumerated. */
 async function walkSearchInputs(
 	view: ToolFilesystemOperations,
@@ -313,25 +336,22 @@ async function walkSearchInputs(
 		if (root.isDirectory()) target = root.realPath!;
 		if (process.platform !== "win32") cwd = (await view.stat!(cwd, "type", false)).realPath!;
 	}
-	const options = {
-		dot: true,
-		matchBase: true,
-		nocomment: true,
-		nonegate: true,
-		platform: "linux" as const,
-		braceExpandMax: limits.braceExpandMax,
-	};
-	const negative = grep && pattern?.startsWith("!");
-	if (grep)
-		pattern = pattern
-			?.replace(/^(!?)\//u, "$1")
-			.replace(/(?<!\\)\{([^{}]*)\}/gu, (_, alternatives: string) => {
-				const parts = alternatives.split(/(?<!\\),/u).filter(Boolean);
-				return parts.length > 1 ? `{${parts.join(",")}}` : (parts[0] ?? "");
-			});
-	const directoryPattern = grep && pattern?.endsWith("/");
-	if (directoryPattern) pattern = pattern!.slice(0, -1);
-	const matcher = pattern ? new Minimatch(negative ? pattern.slice(1) : pattern, options) : undefined;
+	const parsedGrep = grep ? parseGrepGlob(pattern, limits.braceExpandMax) : undefined;
+	const negative = parsedGrep?.negative ?? false;
+	const directoryPattern = parsedGrep?.directoryPattern ?? false;
+	const matcher = grep
+		? parsedGrep?.matcher
+		: pattern
+			? new Minimatch(pattern, {
+					dot: true,
+					matchBase: true,
+					nocomment: true,
+					nonegate: true,
+					platform: "linux" as const,
+					braceExpandMax: limits.braceExpandMax,
+				})
+			: undefined;
+	const prunableGrepGlob = Boolean(parsedGrep?.prunable);
 	type Rule = { directory: string; rank: number; matcher: import("ignore").Ignore };
 	const layers = new Map<string, Rule[]>();
 	const selected: string[] = [];
@@ -437,10 +457,12 @@ async function walkSearchInputs(
 		if (directory) {
 			if (!grep && relative && matches) selected.push(file + path.sep);
 			if (
-				!grep &&
 				relative &&
-				matcher?.globParts.every((parts) => parts.length > 1) &&
-				!spellings.some((name) => matcher.match(name.replace(/\/$/u, ""), true))
+				matcher &&
+				(!grep
+					? matcher.globParts.every((parts) => parts.length > 1) &&
+						!spellings.some((spelling) => matcher.match(spelling.replace(/\/$/u, ""), true))
+					: prunableGrepGlob && name !== "" && !name.startsWith("..") && !matcher.match(name, true))
 			)
 				return true;
 			const names = await view.readdir!(file);
@@ -644,11 +666,15 @@ async function prepareGrepEngine() {
 			const { maxDirectoryEntries, maxEntries } = speculativeConfig().search;
 			const limit = Math.min(maxDirectoryEntries, maxEntries);
 			if (!limit) throw resourceBudgetError("search entry budget");
-			// The captured walk inspects entries before applying a positive output glob. Even the
-			// ordinary, ignore-filtered files alone can prove that walk exceeds its entry budget.
+			// The captured walk prunes directories only on negative or positive multi-segment globs;
+			// single-segment positive globs still inspect all non-ignored directories.
 			let entries = 1;
-			const exclusion = query.glob?.startsWith("!") ? query.glob : undefined;
-			const child = spawn(executable, ["--no-config", "--hidden", ...paths(exclusion, true), "--files", "--null", "--", target], {
+			const parsed = parseGrepGlob(query.glob, speculativeConfig().search.braceExpandMax);
+			const budgetGlob =
+				query.glob && (parsed?.negative || (parsed?.prunable && relativeFilesystemPath(cwd, target) !== undefined))
+					? query.glob
+					: undefined;
+			const child = spawn(executable, ["--no-config", "--hidden", ...paths(budgetGlob, true), "--files", "--null", "--", target], {
 				cwd, env: environment, signal, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
 			});
 			await new Promise<void>((resolve, reject) => {

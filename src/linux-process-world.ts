@@ -495,18 +495,25 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								error.plan.kind === "unrecoverable"
 							)
 								throw error;
-							if (error.plan.kind === "directories" && ++observedRetries <= 3) {
+							if (error.plan.kind === "directories" && ++observedRetries <= 2) {
 								const next = new Map(error.plan.directories);
-								// If retries keep descending under a shallow directory, promote its immediate parent to a subtree.
-								if (observedRetries >= 2) {
+								let newDirs = 0;
+								for (const name of next.keys()) {
+									if (!preparation.directories.has(name)) newDirs++;
+								}
+								// A single run discovering many unseeded directories is a broad tree walk: jump directly to full capture.
+								if (newDirs >= 4) {
+									preparation = { kind: "full" };
+								} else {
+									// Promote shallow parents of newly discovered directories to subtrees immediately to avoid multi-hop retries.
 									for (const name of [...next.keys()]) {
 										if (preparation.directories.has(name)) continue;
 										const parentDir = path.posix.dirname(name);
 										if (parentDir && parentDir !== "." && next.get(parentDir) === "entries")
 											next.set(parentDir, "subtree");
 									}
+									preparation = { kind: "observed", directories: next };
 								}
-								preparation = { kind: "observed", directories: next };
 							} else {
 								preparation = { kind: "full" };
 							}

@@ -108,6 +108,56 @@ test("large live searches skip evidence collection and preserve the native Actor
 	});
 });
 
+test("captured grep prunes non-matching directories on positive multi-segment globs", async () => {
+	const cwd = await directories.create();
+	await mkdir(path.join(cwd, "target_dir", "sub"), { recursive: true });
+	await mkdir(path.join(cwd, "other_dir"), { recursive: true });
+	await writeFile(path.join(cwd, "target_dir", "sub", "hit.txt"), "needle_here\n");
+	for (let i = 0; i < 12; i++) await writeFile(path.join(cwd, "other_dir", `file_${i}.txt`), "needle_here\n");
+	await withSpeculativeConfig(resolveSpeculativeConfig({ search: { maxDirectoryEntries: 8 } }), async () => {
+		await using profile = disposable(await createClosedSearchProfile(cwd));
+		const grep = profile.invocations.get("grep")!;
+		const scoped = {
+			callID: "scoped-glob",
+			args: { pattern: "needle_here", glob: "target_dir/sub/*.txt" },
+			signal: AbortSignal.timeout(10000),
+		};
+		await grep.checkCaptureBudget!(scoped);
+		const scannedDirs: string[] = [];
+		const evaluated = await evaluateResourceQuery(
+			undefined,
+			{ signal: scoped.signal, inputs: () => [], onInputSource: () => {} },
+			path.parse(cwd).root,
+			(view) =>
+				grep.filesystem!(
+					{
+						...view,
+						readdir: (dir) => {
+							scannedDirs.push(path.relative(cwd, dir) || ".");
+							return view.readdir(dir);
+						},
+					},
+					scoped,
+				),
+			PI_ACTION_SEMANTICS,
+			8 * 1024 * 1024,
+			true,
+			"output",
+		);
+		expect(evaluated).toBeDefined();
+		try {
+			const native = await grep.authoritative!(scoped);
+			expect(evaluated!.output.result.content).toEqual(native.result.content);
+			expect(evaluated!.output.result.content).toEqual([
+				{ type: "text", text: "target_dir/sub/hit.txt:1: needle_here" },
+			]);
+			expect(scannedDirs).not.toContain("other_dir");
+		} finally {
+			await Promise.all((evaluated?.versions ?? []).map((token) => token.release()));
+		}
+	});
+});
+
 test("a retained directory limit is rechecked when the observed directory shrinks", async () => {
 	const cwd = await directories.create();
 	for (const name of ["a", "b"]) await writeFile(path.join(cwd, name), "needle\n");
