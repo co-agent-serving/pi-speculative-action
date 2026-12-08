@@ -296,6 +296,8 @@ interface Entry<Output> extends CandidateStoreEntry {
 	pins: number;
 	childPins: number;
 	phase: EntryPhase;
+	preparing?: boolean;
+	executionReadyAt?: number;
 	joinAborted?: boolean;
 	disposed?: boolean;
 	inputSource?: object;
@@ -753,6 +755,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							onInputSource: (source) => {
 								entry.inputSource = source;
 							},
+							onPreparationStart: () => {
+								entry.preparing = true;
+								entry.executionReadyAt = undefined;
+							},
+							onExecutionReady: () => {
+								entry.preparing = false;
+								entry.executionReadyAt ??= performance.now();
+							},
 						},
 						parent,
 					),
@@ -859,7 +869,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					entry.work.execution.status === "running" &&
 					runtimeCfg.exclusiveJoinWaitBaseMs > 0
 				) {
-					const headStartMs = Math.max(0, performance.now() - entry.work.execution.startedAt);
+					const headStartMs =
+						entry.preparing && entry.executionReadyAt === undefined
+							? 0
+							: Math.max(0, performance.now() - (entry.executionReadyAt ?? entry.work.execution.startedAt));
 					if (
 						entry.route.isolation === "runtime_sandbox" &&
 						runtimeCfg.exclusiveJoinWaitMinHeadStartMs > 0 &&

@@ -740,6 +740,10 @@ export interface ExecutionResourceContext {
 	readonly onInputSource?: (source: object) => void;
 	readonly onOperationAdopted?: (adoption: ExecutionOperationAdoption) => void;
 	readonly acceptOperationScope?: (scope: ExecutionScope, salvage?: boolean) => boolean;
+	/** Optional lifecycle hook: backend is preparing an isolated sandbox before tool work begins. */
+	readonly onPreparationStart?: () => void;
+	/** Optional lifecycle hook: sandbox preparation completed and actual tool execution is starting. */
+	readonly onExecutionReady?: () => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =

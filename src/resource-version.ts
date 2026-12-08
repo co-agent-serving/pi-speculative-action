@@ -2750,8 +2750,12 @@ export class ResourceVersionManager {
 		return pending ? pending.then(finish) : finish();
 	}
 	/** Adoption waits on these few checks, so their I/O never queues behind a whole-tree scan's waiters. */
-	async validate(token: ResourceVersionToken, checkStamps = false): Promise<ResourceVersionValidation> {
-		return priorityIO.run(true, () => this.inspect(token, false, undefined, checkStamps));
+	async validate(
+		token: ResourceVersionToken,
+		checkStamps = false,
+		filesystem?: FilesystemReadView,
+	): Promise<ResourceVersionValidation> {
+		return priorityIO.run(true, () => this.inspect(token, false, undefined, checkStamps, filesystem));
 	}
 	async seal(token: ResourceVersionToken): Promise<ResourceVersionValidation> {
 		return this.inspect(token, true);
@@ -2761,6 +2765,7 @@ export class ResourceVersionManager {
 		sealing: boolean,
 		restoredInputs?: ResourceReadView,
 		checkStamps = sealing,
+		filesystem?: FilesystemReadView,
 	): Promise<ResourceVersionValidation> {
 		if (!this.open || token.manager !== this || token.root !== this.root)
 			return validation("resource_version_owner_changed");
@@ -2785,6 +2790,7 @@ export class ResourceVersionManager {
 				this.snapshotExcludes,
 				restoredInputs,
 				undefined, undefined, this.persistentInputs?.inputs,
+				filesystem,
 			);
 			if (sealing) await watcherTurn();
 			const lateFailure = this.invalidation(token, sealing);
@@ -3323,12 +3329,16 @@ function resourceManager(root: string, persistence?: ResourceInputPersistence): 
 	}
 	return manager;
 }
-export async function validateResourceVersion(token: unknown, checkStamps = false): Promise<ResourceVersionValidation> {
+export async function validateResourceVersion(
+	token: unknown,
+	checkStamps = false,
+	filesystem?: FilesystemReadView,
+): Promise<ResourceVersionValidation> {
 	if (!Array.isArray(token))
 		return isResourceVersionToken(token)
-			? token.manager.validate(token, checkStamps)
+			? token.manager.validate(token, checkStamps, filesystem)
 			: validation("resource_version_missing");
-	if (token.length === 1) return validateResourceVersion(token[0], checkStamps);
+	if (token.length === 1) return validateResourceVersion(token[0], checkStamps, filesystem);
 	const checked: ResourceVersionValidation[] = [];
 	const groups = new Map<
 		ResourceVersionManager,
@@ -3352,8 +3362,8 @@ export async function validateResourceVersion(token: unknown, checkStamps = fals
 				group.observations.set(key, entry);
 			}
 		}
-		await withFilesystemReadView(undefined, async () => {
-			for (const group of groups.values()) checked.push(await group.manager.validate(group, checkStamps));
+		await withFilesystemReadView(filesystem, async (active) => {
+			for (const group of groups.values()) checked.push(await group.manager.validate(group, checkStamps, active));
 		});
 		const expired = checked.find((result) => result.expired);
 		if (expired)

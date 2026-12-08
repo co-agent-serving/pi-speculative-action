@@ -384,6 +384,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							: { kind: "full" };
 					let observedRetries = 0;
 					for (;;) {
+						context.onPreparationStart?.();
 						await using inputs = !parent ? backend.fileInputs(sourceRoot, context.signal, context.inputs) : undefined;
 						const directories = preparation.kind === "observed" ? preparation.directories : undefined;
 						const adoptable = Boolean(operation) || backend.canAdoptProcess();
@@ -415,6 +416,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												onOperationAdopted: context.onOperationAdopted,
 												acceptOperationScope: context.acceptOperationScope,
 											});
+											context.onExecutionReady?.();
 											try {
 												if (operation) {
 													const result = await session.executeBinding(operation);

@@ -457,6 +457,12 @@ export async function evaluateResourceQuery<Output>(
 				let captured: ResourceVersionToken | undefined;
 				// Keep the initiating view first: it owns the query's root resolution, even when another source answers first.
 				const proofs = new Map<ResourceVersionToken, Map<string, ResourceObservation>>([[version, new Map()]]);
+				// For output/speculative queries (which always perform full unmemoized validation before returning
+				// or adopting), deduplicate already-validated (manager, dependency, fingerprint) checks inside one query.
+				const validatedObservations =
+					validation !== "prepared"
+						? new Map<ResourceVersionToken["manager"], Map<string, string>>()
+						: undefined;
 				const observe = (
 					token: ResourceVersionToken,
 					dependencies: ReadonlySet<string> | undefined,
@@ -557,7 +563,42 @@ export async function evaluateResourceQuery<Output>(
 											)
 										)
 											throw new Error("resource_input_changed_in_transaction");
-										await validateResourceInputs(items, true);
+										if (!validatedObservations) {
+											await validateResourceInputs(items, true, fsView);
+											return;
+										}
+										const unvalidated: ResourceVersionToken[] = [];
+										const seenInBatch = new Map<ResourceVersionToken["manager"], Map<string, string>>();
+										let conflict = false;
+										for (const proof of items) {
+											let batchMap = seenInBatch.get(proof.manager);
+											if (!batchMap) seenInBatch.set(proof.manager, (batchMap = new Map()));
+											const cached = validatedObservations.get(proof.manager);
+											let filtered: Map<string, ResourceObservation> | undefined;
+											for (const [depKey, obs] of proof.observations) {
+												const prev = batchMap.get(depKey);
+												if (prev !== undefined && prev !== obs.fingerprint) {
+													conflict = true;
+													break;
+												}
+												batchMap.set(depKey, obs.fingerprint);
+												if (cached?.get(depKey) === obs.fingerprint) continue;
+												(filtered ??= new Map()).set(depKey, obs);
+											}
+											if (conflict) break;
+											if (filtered?.size) unvalidated.push({ ...proof, observations: filtered });
+										}
+										if (conflict) {
+											await validateResourceInputs(items, true, fsView);
+											return;
+										}
+										if (!unvalidated.length) return;
+										await validateResourceInputs(unvalidated, true, fsView);
+										for (const proof of unvalidated) {
+											let cached = validatedObservations.get(proof.manager);
+											if (!cached) validatedObservations.set(proof.manager, (cached = new Map()));
+											for (const [depKey, obs] of proof.observations) cached.set(depKey, obs.fingerprint);
+										}
 									},
 									session?.memory,
 								);
@@ -590,7 +631,7 @@ export async function evaluateResourceQuery<Output>(
 												owned.push(proof);
 												bytes += proof.view?.bytes ?? 0;
 											}
-										if (completed && validation === "output") await validateResourceInputs(owned, true);
+										if (completed && validation === "output") await validateResourceInputs(owned, true, fsView);
 										if (!transfer) signal.throwIfAborted();
 										if (
 											(!retainMetadata || resourceProofBytes(owned) + bytes <= maxBytes) &&
@@ -805,8 +846,12 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 	};
 	return Object.assign(branch, outcome);
 }
-async function validateResourceInputs(tokens?: readonly ResourceVersionToken[], revokeUnknown = false) {
-	const result = await validateResourceVersion(tokens);
+async function validateResourceInputs(
+	tokens?: readonly ResourceVersionToken[],
+	revokeUnknown = false,
+	filesystem?: FilesystemReadView,
+) {
+	const result = await validateResourceVersion(tokens, false, filesystem);
 	if (result.changed?.length || (result.expired && revokeUnknown))
 		for (const token of tokens ?? [])
 			for (const view of new Set([token.view, token.inputView?.deref()]))

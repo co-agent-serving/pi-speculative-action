@@ -2627,17 +2627,26 @@ export class LinuxProcessReuseBackend {
 							writer.endedAt ??= Date.now();
 							if (writer.trace.kind === "traced") {
 								const activeTail = writer.trace.tail;
-								writer.trace = await activeTail.read().then(
-									(snapshot): WriterTraceState => ({
-										kind: "settled",
-										writes: snapshot.writes,
-										unsafe: snapshot.unsafe,
-									}),
-									(): WriterTraceState => ({
+								if (session.signal.aborted) {
+									// Aborted sessions are discarded and never sealed; avoid parsing large BPF trace tails
+									// synchronously on the JS event loop while the Actor is waiting to run.
+									writer.trace = {
 										kind: "settled",
 										writes: [{ at: writer!.startedAt, opened: true }],
-									}),
-								);
+									};
+								} else {
+									writer.trace = await activeTail.read().then(
+										(snapshot): WriterTraceState => ({
+											kind: "settled",
+											writes: snapshot.writes,
+											unsafe: snapshot.unsafe,
+										}),
+										(): WriterTraceState => ({
+											kind: "settled",
+											writes: [{ at: writer!.startedAt, opened: true }],
+										}),
+									);
+								}
 								await activeTail[Symbol.asyncDispose]();
 							}
 						}

@@ -1668,3 +1668,96 @@ test("peer duplicate speculate joining a running exclusive branch does not block
 		}
 	});
 });
+
+test("fast-aborts runtime_sandbox still in preparation and counts head start only from onExecutionReady", async () => {
+		const route: SpeculativeExecutionRoute = {
+			isolation: "runtime_sandbox",
+			reuse: "exclusive_branch",
+			scope: "runtime",
+			backend: "linux_process_reuse",
+			fingerprint: "sandbox-prep-phase-v1",
+		};
+		const cfg = new SpeculativeConfiguration({
+			runtime: {
+				exclusiveJoinWaitMinHeadStartMs: 120,
+				exclusiveJoinWaitBaseMs: 800,
+				exclusiveJoinWaitHeadStartMultiplier: 2.5,
+				exclusiveJoinWaitMaxMs: 4000,
+			},
+		});
+		const prepGate = gated();
+		const readyGate = gated();
+		let prepAborted = false;
+		const rejections: string[] = [];
+		await cfg.run(async () => {
+			const session = new LocalExecutionSession<string>({
+				settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+				key: async (call) =>
+					PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, {
+						fingerprint: "sandbox-prep-phase-v1",
+					}),
+				route: async () => route,
+				authorize: async () => ({ ok: true }),
+				capture: async () => undefined,
+				native: async (call) => `native:${(call.input as { command: string }).command}`,
+				fork: async (call, _key, _route, _runID, signal, resources) => {
+					const cmd = (call.input as { command: string }).command;
+					resources.onPreparationStart?.();
+					if (cmd === "stuck-in-prep") {
+						signal.addEventListener("abort", () => {
+							prepAborted = true;
+						}, { once: true });
+						await Promise.race([prepGate.wait(), aborted(signal, prepGate)]);
+						signal.throwIfAborted();
+					} else {
+						await new Promise((resolve) => setTimeout(resolve, 25));
+						resources.onExecutionReady?.();
+						await readyGate.wait();
+						signal.throwIfAborted();
+					}
+					return {
+						...capturedText(`spec:${cmd}`, async () => `spec:${cmd}`),
+						backend: route.backend,
+						compatibility: { status: "compatible", backend: route.backend, executionFingerprint: route.fingerprint },
+						resources: [],
+						commit: async () => `spec:${cmd}`,
+						dispose: async () => {},
+					};
+				},
+				rejection: (_call, rejection) => {
+					rejections.push(rejection.cause.code);
+				},
+			});
+			try {
+				// Case 1: Candidate stayed in sandbox preparation > minHeadStartMs (150ms > 120ms),
+				// but never reached onExecutionReady -> effective headStart is 0 -> fast abort!
+				const prepCall: ExecutionCall = { tool: "bash", input: { command: "stuck-in-prep" } };
+				const runPrep = session.speculate(prepCall);
+				await prepGate.entered;
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				const t0 = performance.now();
+				const prepResult = await session.execute(prepCall);
+				const prepWaitMs = performance.now() - t0;
+				expect(prepResult).toMatchObject({ output: "native:stuck-in-prep", served: false });
+				expect(prepAborted).toBe(true);
+				expect(rejections).toEqual(["join_budget_exceeded"]);
+				expect(prepWaitMs).toBeLessThan(200);
+				await runPrep.completion;
+
+				// Case 2: Candidate completes preparation and runs past minHeadStartMs -> Actor joins & adopts!
+				const readyCall: ExecutionCall = { tool: "bash", input: { command: "ready-and-running" } };
+				const runReady = session.speculate(readyCall);
+				await readyGate.entered;
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				const execPromise = session.execute(readyCall);
+				setTimeout(() => readyGate.release(), 40);
+				const readyResult = await execPromise;
+				expect(readyResult).toMatchObject({ output: "spec:ready-and-running", served: true });
+				await runReady.completion;
+			} finally {
+				prepGate.release();
+				readyGate.release();
+				await session.close();
+			}
+		});
+});
