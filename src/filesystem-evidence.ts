@@ -5,6 +5,7 @@ import {
 	fstatSync,
 	openSync,
 	read,
+	readFileSync,
 	readlinkSync,
 	statfsSync,
 	type BigIntStats,
@@ -359,6 +360,10 @@ export class FilesystemReadView {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
 		return this.descriptor === "ambient";
 	}
+	/** True when stat/realpath run synchronously in-kernel via the detached mount fd without holding fds or libuv workers. */
+	get isNativeFastStat(): boolean {
+		return typeof this.descriptor === "number" && !!this.reader;
+	}
 	static ambient(): FilesystemReadView {
 		return new FilesystemReadView("ambient", "");
 	}
@@ -582,7 +587,9 @@ export class FilesystemReadView {
 	/** Observe lookup ancestors by default; explicit roots also include mounts below them. */
 	async verify(targets?: Iterable<string>): Promise<void> {
 		if (this.ambient) return;
-		const current = await fs.readFile("/proc/self/mountinfo", "utf8");
+		// /proc/self/mountinfo is a small kernel procfs pseudo-file (~3KB in RAM); reading synchronously
+		// avoids saturating libuv's 4-thread pool under high concurrent verification load.
+		const current = readFileSync("/proc/self/mountinfo", "utf8");
 		if (current === this.mounts) return;
 		const paths = [...(targets ?? this.observed)].map((target) => path.resolve(target));
 		const relevant = (image: string) => filesystemMountTopology(image, paths, targets !== undefined);

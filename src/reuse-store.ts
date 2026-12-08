@@ -29,6 +29,7 @@ import {
 } from "./content-chunks.ts";
 import {
 	FilesystemObjectLease,
+	type FilesystemReadView,
 	mapFilesystem,
 	openArtifactImage,
 	openFilesystemFile,
@@ -121,10 +122,23 @@ function hasMetadataSchema(database: DatabaseSync): boolean {
 /** Immutable effects; use store.artifacts to participate in a shared store's publication and retention lifecycle. */
 export class ArtifactCAS {
 	readonly root: string;
-	private readonly publish: typeof publishImmutable;
+	private readonly publish: (
+		target: string,
+		bytes: Uint8Array,
+		reservedRoot?: string,
+		readView?: FilesystemReadView,
+	) => Promise<boolean>;
 	private readonly readers = new Set<ArtifactReadView>();
 	private readonly capture = new AsyncLocalStorage<ArtifactReadView>();
-	constructor(root: string, publish = publishImmutable) {
+	constructor(
+		root: string,
+		publish: (
+			target: string,
+			bytes: Uint8Array,
+			reservedRoot?: string,
+			readView?: FilesystemReadView,
+		) => Promise<boolean> = publishImmutable,
+	) {
 		this.root = path.resolve(root);
 		this.publish = publish;
 	}
@@ -162,23 +176,30 @@ export class ArtifactCAS {
 			(reference) => source.has(reference),
 		);
 		if (!pending.length) return;
-		await mapFilesystem(pending, async (reference) => {
-			const direct = source.readDirect(reference);
-			if (direct) {
-				await this.publish(this.artifactPath(reference.digest), direct);
-				return;
-			}
-			const blocks: Buffer[] = [];
-			for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES)
-				blocks.push(
-					await source.readRange(
-						reference,
-						offset,
-						Math.min(ARTIFACT_BLOCK_BYTES, reference.size - offset),
-					),
+		await withFilesystemReadView(undefined, (readView) =>
+			mapFilesystem(pending, async (reference) => {
+				const direct = source.readDirect(reference);
+				if (direct) {
+					await this.publish(this.artifactPath(reference.digest), direct, undefined, readView);
+					return;
+				}
+				const blocks: Buffer[] = [];
+				for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES)
+					blocks.push(
+						await source.readRange(
+							reference,
+							offset,
+							Math.min(ARTIFACT_BLOCK_BYTES, reference.size - offset),
+						),
+					);
+				await this.publish(
+					this.artifactPath(reference.digest),
+					Buffer.concat(blocks, reference.size),
+					undefined,
+					readView,
 				);
-			await this.publish(this.artifactPath(reference.digest), Buffer.concat(blocks, reference.size));
-		});
+			}),
+		);
 	}
 	async share(references: readonly ArtifactReference[], source: ArtifactReadView): Promise<void> {
 		const captured = this.capture.getStore();
@@ -631,6 +652,7 @@ export class ProvenanceCertificateStore {
 		readonly db: DatabaseSync;
 		readonly dev: bigint;
 		readonly ino: bigint;
+		schemaVersion?: number;
 	};
 	private readonly inputEntrySummaries = new Map<
 		Sha256Digest,
@@ -645,15 +667,27 @@ export class ProvenanceCertificateStore {
 			readonly contentPaths: ReadonlyMap<string, readonly number[]>;
 		}
 	>();
+	private readonly lastPreparedCatalogs = new Map<
+		string,
+		{
+			readonly revision: number;
+			readonly byKey: ReadonlyMap<string, readonly Sha256Digest[]>;
+		}
+	>();
 	constructor(root: string, options: ProvenanceStoreOptions = {}) {
 		this.options = options;
 		this.root = path.resolve(root);
 		this.configure(options);
 		this.reservedRoot = options.reservedRoot === true;
-		this.artifacts = new ArtifactCAS(path.join(this.root, "cas"), (target, bytes) =>
+		this.artifacts = new ArtifactCAS(path.join(this.root, "cas"), (target, bytes, _reservedRoot, readView) =>
 			this.exclusive(
 				async () => {
-					const created = await publishImmutable(target, bytes, this.reservedRoot ? this.root : undefined);
+					const created = await publishImmutable(
+						target,
+						bytes,
+						this.reservedRoot ? this.root : undefined,
+						readView,
+					);
 					this.publication.getStore()?.verifiedSizes.set(target, bytes.byteLength);
 					return created;
 				},
@@ -802,6 +836,60 @@ export class ProvenanceCertificateStore {
 			[query.root, query.binding, query.prepKey, limit], decodeInputVersion, signal,
 		)) candidates.push(record);
 		return candidates;
+	}
+	/** One revision-keyed index supplies preparation candidate hints for a whole resource query. */
+	async preparedInputIndex(root: string, limit: number, signal: AbortSignal) {
+		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
+			throw new Error("invalid input discovery limit");
+		const revisionRows = await this.query("SELECT revision FROM changes WHERE path = ''", [], signal);
+		const revision = revisionRows.length ? Number(revisionRows[0]?.revision ?? 0) : -1;
+		if (revision < 0) return (_binding: string, _prepKey: string): readonly Sha256Digest[] => [];
+		let catalog = this.lastPreparedCatalogs.get(root);
+		if (!catalog || catalog.revision !== revision) {
+			const pageSize = Math.max(1, Math.min(2048, Math.floor(this.maxReadBytes / 512)));
+			const byKey = new Map<string, Sha256Digest[]>();
+			const seenPerKey = new Map<string, Set<Sha256Digest>>();
+			for (let offset = 0; ; offset += pageSize) {
+				const page = await this.query(
+					`SELECT binding, prep_key, input_id FROM input_preparations
+					 WHERE root = ?
+					 ORDER BY updated_at DESC, input_id DESC
+					 LIMIT ? OFFSET ?`,
+					[root, pageSize, offset],
+					signal,
+				);
+				for (const row of page) {
+					if (
+						typeof row.binding !== "string" ||
+						typeof row.prep_key !== "string" ||
+						!isSha256Digest(row.input_id)
+					)
+						continue;
+					const composite = `${row.binding}\0${row.prep_key}`;
+					let seen = seenPerKey.get(composite);
+					if (!seen) seenPerKey.set(composite, (seen = new Set()));
+					if (seen.has(row.input_id)) continue;
+					seen.add(row.input_id);
+					let list = byKey.get(composite);
+					if (!list) byKey.set(composite, (list = []));
+					list.push(row.input_id);
+				}
+				if (page.length < pageSize) break;
+			}
+			catalog = { revision, byKey };
+			this.lastPreparedCatalogs.delete(root);
+			this.lastPreparedCatalogs.set(root, catalog);
+			while (this.lastPreparedCatalogs.size > 32) {
+				const oldest = this.lastPreparedCatalogs.keys().next().value;
+				if (!oldest) break;
+				this.lastPreparedCatalogs.delete(oldest);
+			}
+		}
+		const { byKey } = catalog;
+		return (binding: string, prepKey: string): readonly Sha256Digest[] => {
+			const list = byKey.get(`${binding}\0${prepKey}`);
+			return list ? (list.length <= limit ? list : list.slice(0, limit)) : [];
+		};
 	}
 	/** Finite discovery hints, newest publication first; every row still needs current input and CAS validation. */
 	async *candidatesInputVersions(root: string, limit: number, signal?: AbortSignal): AsyncGenerator<StoredInputVersion> {
@@ -1175,6 +1263,7 @@ export class ProvenanceCertificateStore {
 				);
 				this.inputEntrySummaries.clear();
 				this.lastInputCatalogs.clear();
+				this.lastPreparedCatalogs.clear();
 				return {
 					removedCertificates: before.roots.filter((record) => record.kind !== "input").length,
 					removedInputVersions: before.roots.filter((record) => record.kind === "input").length,
@@ -1448,6 +1537,7 @@ export class ProvenanceCertificateStore {
 		if (!database) {
 			this.readonlyDb?.db.close();
 			this.readonlyDb = undefined;
+			this.lastPreparedCatalogs.clear();
 			const opened = new DatabaseSync(target, { readOnly: true });
 			opened.exec("PRAGMA query_only=ON");
 			this.readonlyDb = { db: opened, dev: present.dev, ino: present.ino };
@@ -1455,7 +1545,14 @@ export class ProvenanceCertificateStore {
 		}
 		database.exec("BEGIN");
 		try {
-			if (!hasMetadataSchema(database)) return;
+			const schemaVersion = Number(
+				(database.prepare("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)
+					?.schema_version ?? -1,
+			);
+			if (this.readonlyDb!.schemaVersion !== schemaVersion) {
+				if (!hasMetadataSchema(database)) return;
+				this.readonlyDb!.schemaVersion = schemaVersion;
+			}
 			const rows: Record<string, SQLOutputValue>[] = [];
 			let bytes = 0;
 			for (const row of database.prepare(sql).iterate(...parameters)) {
@@ -1635,8 +1732,13 @@ async function ensureImmutableDir(directory: string, reservedRoot?: string): Pro
 	ensuredImmutableDirs.add(cacheKey);
 }
 /** Preserve verified objects; a new complete publication atomically replaces a corrupt copy. */
-async function publishImmutable(target: string, bytes: Uint8Array, reservedRoot?: string): Promise<boolean> {
-	if ((await readOptional(target, bytes.byteLength))?.equals(bytes)) {
+async function publishImmutable(
+	target: string,
+	bytes: Uint8Array,
+	reservedRoot?: string,
+	readView?: FilesystemReadView,
+): Promise<boolean> {
+	if ((await readOptional(target, bytes.byteLength, undefined, readView))?.equals(bytes)) {
 		const now = new Date(); // Referencing the same object restarts its orphan grace.
 		try {
 			await utimes(target, now, now);
@@ -1707,9 +1809,9 @@ function decodeInputVersion(value: unknown, writtenID?: Sha256Digest): StoredInp
 	}
 }
 /** Named cache objects may alias source inputs. The returned reader retains the verified noatime mount. */
-async function openArtifactFile(target: string): Promise<FileHandle | undefined> {
+async function openArtifactFile(target: string, readView?: FilesystemReadView): Promise<FileHandle | undefined> {
 	return withFilesystemReadView(
-		undefined,
+		readView,
 		async (view) => {
 			const opened = await openFilesystemFile(target, false, view).catch((error): undefined => {
 				if (!missing(error)) throw error;
@@ -1747,9 +1849,14 @@ async function readArtifactRange(
 	return offset === bytes.length ? bytes : bytes.subarray(0, offset);
 }
 /** One extra byte proves a size mismatch without loading an arbitrarily enlarged corrupt object. */
-async function readOptional(target: string, size: number, signal?: AbortSignal): Promise<Buffer | undefined> {
+async function readOptional(
+	target: string,
+	size: number,
+	signal?: AbortSignal,
+	readView?: FilesystemReadView,
+): Promise<Buffer | undefined> {
 	signal?.throwIfAborted();
-	await using file = await openArtifactFile(target);
+	await using file = await openArtifactFile(target, readView);
 	return file && (await readArtifactRange(file, Buffer.allocUnsafe(size + 1), 0, signal, false));
 }
 async function verifyArtifact(reference: ArtifactReference, bytes?: Buffer): Promise<Buffer | undefined> {

@@ -1585,3 +1585,86 @@ test("execute immediately releases unmatched running depth-0 unbounded predictio
 		await host.dispose();
 	}
 });
+
+test("peer duplicate speculate joining a running exclusive branch does not block join_budget_exceeded abort or re-fork", async () => {
+	const runtimeSandbox: SpeculativeExecutionRoute = {
+		backend: "linux_process_reuse",
+		fingerprint: "sandbox-peer",
+		scope: "runtime",
+		isolation: "runtime_sandbox",
+		reuse: "exclusive_branch",
+	};
+	const cfg = new SpeculativeConfiguration({
+		runtime: {
+			exclusiveJoinWaitBaseMs: 60,
+			exclusiveJoinWaitHeadStartMultiplier: 0,
+			exclusiveJoinWaitMaxMs: 60,
+			exclusiveJoinWaitMinHeadStartMs: 0,
+		},
+	});
+	const stalled = gated();
+	const nativeGate = gated();
+	let forkCount = 0;
+	let firstAborted = false;
+	const rejections: string[] = [];
+	await cfg.run(async () => {
+		const session = new LocalExecutionSession<string>({
+			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+			key: async (call) =>
+				PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, {
+					fingerprint: "sandbox-peer",
+				}),
+			route: async () => runtimeSandbox,
+			authorize: async () => ({ ok: true }),
+			capture: async () => undefined,
+			native: async () => {
+				await nativeGate.wait();
+				return "native-after-jbe";
+			},
+			fork: async (_call, _key, _route, _runID, signal) => {
+				forkCount++;
+				signal.addEventListener("abort", () => {
+					firstAborted = true;
+				}, { once: true });
+				await Promise.race([stalled.wait(), aborted(signal, stalled)]);
+				signal.throwIfAborted();
+				return {
+					...capturedText("speculative-slow", async () => "speculative-slow"),
+					resources: [],
+					commit: async () => "speculative-slow",
+					dispose: async () => {},
+				};
+			},
+			rejection: (_call, rejection) => {
+				rejections.push(rejection.cause.code);
+			},
+		});
+		try {
+			const call: ExecutionCall = { tool: "bash", input: { command: "g++ slow-unit.cpp" } };
+			// 1. Primary speculation (e.g. self-speculation) starts running in sandbox.
+			const primary = session.speculate(call);
+			await stalled.entered;
+			// 2. Peer speculation (e.g. actor_preview) arrives for the exact same key and joins primary.
+			const peer = session.speculate(call);
+			await new Promise((resolve) => setTimeout(resolve, 15));
+			// 3. Actor execute() arrives, hits join_budget_exceeded (60ms), must abort primary AND not wait on peer!
+			const started = performance.now();
+			const execPromise = session.execute(call);
+			await nativeGate.entered;
+			const waitToNativeMs = performance.now() - started;
+			expect(firstAborted).toBe(true);
+			expect(rejections).toEqual(["join_budget_exceeded"]);
+			expect(waitToNativeMs).toBeLessThan(300);
+			// Release native and verify peer never forked a second duplicate sandbox.
+			nativeGate.release();
+			const result = await execPromise;
+			expect(result).toMatchObject({ output: "native-after-jbe", served: false });
+			await Promise.all([primary.completion, peer.completion]);
+			expect(forkCount).toBe(1);
+		} finally {
+			stalled.release();
+			nativeGate.release();
+			await session.close();
+		}
+	});
+});

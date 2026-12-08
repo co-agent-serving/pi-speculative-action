@@ -2150,6 +2150,41 @@ async function watchReadonlyFilesystem(
 		throw error;
 	}
 }
+const parsedPersistentPayloads = new WeakMap<
+	StoredInputVersion,
+	{
+		readonly root: string;
+		readonly payload: PersistentResourcePayload;
+		readonly observationsByKey: ReadonlyMap<string, ResourceObservation>;
+		readonly preparationsByKey: ReadonlyMap<string, PersistentPreparation>;
+	}
+>();
+function parseVerifiedPersistentRecord(record: StoredInputVersion, root: string) {
+	const cached = parsedPersistentPayloads.get(record);
+	if (cached && cached.root === root) return cached;
+	const payload = parsePersistentResourcePayload(record.payload, root);
+	const references = new Map<Sha256Digest, number>();
+	for (const [, entry] of payload.entries) {
+		for (const reference of entry.content?.chunks ?? [])
+			if (reference) validateArtifact(reference, references);
+	}
+	const preparationsByKey = new Map<string, PersistentPreparation>();
+	for (const item of payload.preparations) {
+		validateArtifact(item.value, references);
+		const composite = `${item.binding}\0${item.key}`;
+		if (!preparationsByKey.has(composite)) preparationsByKey.set(composite, item);
+	}
+	if (
+		record.artifacts.length !== references.size ||
+		record.artifacts.some((reference) => references.get(reference.digest) !== reference.size)
+	)
+		throw new Error("persistent input artifact closure mismatch");
+	const observationsByKey = new Map<string, ResourceObservation>();
+	for (const obs of payload.observations) observationsByKey.set(dependencyKey(obs), obs);
+	const entry = { root, payload, observationsByKey, preparationsByKey };
+	parsedPersistentPayloads.set(record, entry);
+	return entry;
+}
 export class ResourceVersionManager {
 	private epoch = 0;
 	private readonly events: ResourceEvent[] = [];
@@ -2323,9 +2358,9 @@ export class ResourceVersionManager {
 		await this.assertPersistentStore();
 		const { store, limits } = this.persistentInputs;
 		return store.read(async (signal) => {
-			const payload = parsePersistentResourcePayload(record.payload, this.root);
-			const selected = preparation && payload.preparations.find((item) =>
-				item.binding === preparation.binding && item.key === preparation.key);
+			const verified = parseVerifiedPersistentRecord(record, this.root);
+			const { payload, observationsByKey, preparationsByKey } = verified;
+			const selected = preparation && preparationsByKey.get(`${preparation.binding}\0${preparation.key}`);
 			if (preparation && !selected) return;
 			const targetKey =
 				!preparation && target !== undefined
@@ -2341,15 +2376,27 @@ export class ResourceVersionManager {
 			if (targetKey !== undefined && !targetEntry) return;
 			const boundaryDependency = dependencyKey({ path: this.root, scope: "resolution" });
 			const keys = selected
-				? new Set(selected.dependencies)
+				? selected.dependencies
 				: targetEntry
-					? new Set([
+					? [
 							boundaryDependency,
 							targetEntry[1].dependency!,
 							...(targetEntry[1].metadata?.dependency ? [targetEntry[1].metadata.dependency] : []),
-						])
+						]
 					: undefined;
-			const required = keys ? payload.observations.filter((entry) => keys.has(dependencyKey(entry))) : payload.observations;
+			const required = keys
+				? (() => {
+						const out: ResourceObservation[] = [];
+						const seen = new Set<string>();
+						for (const key of keys) {
+							if (seen.has(key)) continue;
+							seen.add(key);
+							const obs = observationsByKey.get(key);
+							if (obs) out.push(obs);
+						}
+						return out;
+					})()
+				: payload.observations;
 			const proofBytes = required.reduce(
 				(sum, entry) => sum + observationBytes(dependencyKey(entry), entry),
 				0,
@@ -2378,21 +2425,11 @@ export class ResourceVersionManager {
 			this.references++;
 			const release = releaseOnce(() => this.releaseCapture(observations, view));
 			try {
-				const references = new Map<Sha256Digest, number>();
-				const selectedEntries: PersistentResourceEntry[] = [];
-				for (const item of payload.entries) {
-					const [entryTarget, entry] = item;
-					for (const reference of entry.content?.chunks ?? [])
-						if (reference) validateArtifact(reference, references);
-					if (selected || (targetEntry && entryTarget !== targetEntry[0])) continue;
-					selectedEntries.push(item);
-				}
-				for (const item of payload.preparations) validateArtifact(item.value, references);
-				if (
-					record.artifacts.length !== references.size ||
-					record.artifacts.some((reference) => references.get(reference.digest) !== reference.size)
-				)
-					throw new Error("persistent input artifact closure mismatch");
+				const selectedEntries: PersistentResourceEntry[] = selected
+					? []
+					: targetEntry
+						? [targetEntry]
+						: [...payload.entries];
 				const restoredContents = await mapFilesystem(
 					selectedEntries,
 					([, entry]) =>
@@ -2972,6 +3009,26 @@ export class ResourceInputSession {
 			return lookup(filesystemPathKey(path.resolve(manager.root, target)), contentOnly);
 		};
 	}
+	private preparedCandidates(root: string, signal: AbortSignal) {
+		const manager = this.root(root);
+		const store = this.configuration.store;
+		let catalog: ReturnType<typeof store.preparedInputIndex> | undefined;
+		return async (binding: string, prepKey: string) => {
+			if (!catalog) {
+				const limit = Math.min(store.limits.maxCertificates, speculativeConfig().filesystem.maxHistoryEntries);
+				const pending = manager
+					.assertPersistentStore()
+					.then(() => store.preparedInputIndex(manager.root, limit, signal))
+					.catch((error) => {
+						if (catalog === pending) catalog = undefined;
+						throw error;
+					});
+				catalog = pending;
+			}
+			const lookup = await catalog;
+			return lookup(binding, prepKey);
+		};
+	}
 	/** A native reader verifies its own live file digest. It only needs that file's immutable blocks and receipt. */
 	fileContentReader(root: string, signal: AbortSignal) {
 		const candidates = this.fileCandidates(root, signal);
@@ -3008,6 +3065,7 @@ export class ResourceInputSession {
 		const manager = this.root(root);
 		const store = this.configuration.store;
 		const candidates = this.fileCandidates(root, signal);
+		const prepared = this.preparedCandidates(root, signal);
 		const records = new Map<Sha256Digest, Promise<StoredInputVersion | undefined>>();
 		const restored = new Map<Sha256Digest, Promise<{ record?: StoredInputVersion; token?: ResourceVersionToken }>>();
 		const restoredTargets = new Map<string, Promise<ResourceVersionToken | undefined>>();
@@ -3063,6 +3121,40 @@ export class ResourceInputSession {
 			return single;
 		};
 		return async function* (target?: string, preparation?: PreparationLookup, contentOnly = false) {
+			if (preparation && !session.persistence.inputs && typeof store.preparedInputIndex === "function") {
+				if (!preparation.binding) return;
+				const prepKey = digestObject(preparation.key);
+				for (const id of await prepared(preparation.binding, prepKey)) {
+					signal.throwIfAborted();
+					store.signal.throwIfAborted();
+					const record = await loadRecord(id);
+					if (!record) continue;
+					const payload = record.payload as Partial<PersistentResourcePayload> | null;
+					if (
+						payload?.root !== manager.root ||
+						!payload.preparations?.some(
+							(item) => item.binding === preparation.binding && item.key === preparation.key,
+						)
+					)
+						continue;
+					let token: ResourceVersionToken | undefined;
+					try {
+						token = await manager.restore(record, session.remainingBytes, signal, preparation);
+						signal.throwIfAborted();
+						store.signal.throwIfAborted();
+					} catch {
+						await token?.release();
+						signal.throwIfAborted();
+						store.signal.throwIfAborted();
+						continue;
+					}
+					if (token) {
+						retain(token);
+						yield token;
+					}
+				}
+				return;
+			}
 			if (target === undefined || preparation || session.persistence.inputs) {
 				for await (const { token } of manager.recover(() => session.remainingBytes, { signal, target, preparation })) {
 					retain(token);
@@ -3439,11 +3531,14 @@ async function fingerprintDependencies(
 		});
 	};
 	const entries = new Map<string, ReturnType<typeof captureFilesystemEntry>>();
+	const metaIO = filesystem.isNativeFastStat
+		? <Value>(task: () => Promise<Value>) => task()
+		: fingerprintIO;
 	const capture = (target: string) => {
 		const key = filesystemPathKey(target);
 		const previous = entries.get(key);
 		if (previous) return previous;
-		const pending = fingerprintIO(() => captureFilesystemEntry(target, undefined, filesystem))
+		const pending = metaIO(() => captureFilesystemEntry(target, undefined, filesystem))
 			.then((entry) => {
 				// Eager captures own namespace evidence; ordinary validation joins only pending reads.
 				recordBinding(target, entry);
@@ -3463,7 +3558,7 @@ async function fingerprintDependencies(
 			aliases.set(key, new Map());
 		const { value, ...metrics } =
 			dependency.scope === "resolution"
-				? await fingerprintIO(async () => {
+				? await metaIO(async () => {
 						const resolved = filesystemPathKey(await filesystem.realpath(dependency.path));
 						return {
 							value: resolved,
@@ -3540,11 +3635,11 @@ async function fingerprintDependencies(
 		const pinnedPath = !info.isSymbolicLink() ? resolvedPath : undefined;
 		const realTarget = info.isSymbolicLink()
 			? path.join(
-					parentReal ?? (await fingerprintIO(() => filesystem!.realpath(path.dirname(target)))),
+					parentReal ?? (await metaIO(() => filesystem!.realpath(path.dirname(target)))),
 					path.basename(target),
 				)
 			: parentReal === undefined
-				? (pinnedPath ?? (await fingerprintIO(() => filesystem!.realpath(target))))
+				? (pinnedPath ?? (await metaIO(() => filesystem!.realpath(target))))
 				: path.join(parentReal, path.basename(target));
 		// An entry name joined to a walked directory stays where the directory was proven to be.
 		if (parentReal === undefined) assertInside(realRoot, realTarget);
@@ -3627,7 +3722,7 @@ async function fingerprintDependencies(
 			const after =
 				parentReal !== undefined || pinnedPath !== undefined
 					? info
-					: await fingerprintIO(() => filesystem!.stat(target));
+					: await metaIO(() => filesystem!.stat(target));
 			if (!sameFilesystemIdentity(info, after)) throw new Error(`resource_file_changed:${target}`);
 			const size = ["stat", "entry"].includes(scope) ? Number(after.size) : undefined;
 			const computation = supplied && "computation" in supplied ? supplied.computation : captured.computation;
