@@ -339,9 +339,9 @@ export class ResourceObjectInputs {
 	get contents() {
 		return this.session.contents;
 	}
-	async publish() {
+	async publish(readView?: FilesystemReadView) {
 		if (!this.captured.size) return 0;
-		return withFilesystemReadView(undefined, async () => {
+		return withFilesystemReadView(readView, async (view) => {
 			await using owned = new LeaseScope();
 			const entries = [...this.captured];
 			const maxPartitions = Math.min(4, Math.max(2, Math.ceil(entries.length / 32)));
@@ -364,7 +364,7 @@ export class ResourceObjectInputs {
 						(item) => item.release(),
 					);
 					token.view?.seal();
-					if (!(await validateResourceVersion([token], true)).expired) return [{ token, group }];
+					if (!(await validateResourceVersion([token], true, view)).expired) return [{ token, group }];
 				} catch {
 					this.signal.throwIfAborted();
 				}

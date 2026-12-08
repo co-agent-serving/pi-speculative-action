@@ -808,6 +808,9 @@ export class LinuxProcessReuseBackend {
 				)
 					return execute(request);
 				this.add(undefined, "wholeCommandRequests");
+				let reusableTopLevel:
+					| { readonly prototype: ExecPrototype; readonly scheduling: ProcessSchedulingContext }
+					| undefined;
 				const result = await TimelineInterval.outside(async () => {
 					let committed = false;
 					let plan: Awaited<ReturnType<LinuxProcessReuseBackend["plan"]>>;
@@ -821,9 +824,13 @@ export class LinuxProcessReuseBackend {
 							sourceRoot,
 							workspaceRoot: sourceRoot,
 						});
+						const scheduling = forkedProcessScheduling(await captureProcessScheduling(process.pid));
 						const prototype = (
-							await TimelineInterval.collect(() => this.topLevelPrototype(invocation, request, projection))
+							await TimelineInterval.collect(() =>
+								this.topLevelPrototype(invocation, request, projection, undefined, scheduling),
+							)
 						).output;
+						reusableTopLevel = { prototype, scheduling };
 						plan = await this.planPrototype(prototype, projection, acceptProducer, {
 							signal: request.signal,
 						});
@@ -848,7 +855,7 @@ export class LinuxProcessReuseBackend {
 				if (result) return result;
 				this.add(undefined, "wholeCommandMisses");
 				if (speculativeConfig().processReuse.actorObservationMode === "provenance") {
-					const observed = await this.captureActorExecution(request, options);
+					const observed = await this.captureActorExecution(request, options, reusableTopLevel);
 					if (observed) return observed;
 				}
 				return execute(request);
@@ -858,6 +865,7 @@ export class LinuxProcessReuseBackend {
 	private async captureActorExecution(
 		request: ProcessExecutionRequest,
 		options: CompletedProcessReplayOptions,
+		prepared?: { readonly prototype: ExecPrototype; readonly scheduling: ProcessSchedulingContext },
 	): Promise<
 		| {
 				exitCode: number | null;
@@ -881,10 +889,11 @@ export class LinuxProcessReuseBackend {
 				workspaceRoot: options.sourceRoot,
 			});
 			const scheduling = canAdopt
-				? forkedProcessScheduling(await captureProcessScheduling(process.pid))
+				? (prepared?.scheduling ?? forkedProcessScheduling(await captureProcessScheduling(process.pid)))
 				: undefined;
 			const prototype = canAdopt
-				? await this.topLevelPrototype(invocation, request, projection, undefined, scheduling)
+				? (prepared?.prototype ??
+					(await this.topLevelPrototype(invocation, request, projection, undefined, scheduling)))
 				: undefined;
 			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
 			proof = executionDomainProof(ready.collector, options.sourceRoot);
@@ -1185,13 +1194,17 @@ export class LinuxProcessReuseBackend {
 				};
 				admit(candidates);
 			}
-			await this.publishFileInputs(files);
+			await this.publishFileInputs(files, undefined, view);
 			return captured;
 		});
 	}
-	private async publishFileInputs(files: ResourceObjectInputs, session?: ActiveSession) {
+	private async publishFileInputs(
+		files: ResourceObjectInputs,
+		session?: ActiveSession,
+		readView?: FilesystemReadView,
+	) {
 		this.add(session, "fileInputHits", files.hits);
-		this.add(session, "fileInputsPublished", await TimelineInterval.outside(() => files.publish().catch(() => 0)));
+		this.add(session, "fileInputsPublished", await TimelineInterval.outside(() => files.publish(readView).catch(() => 0)));
 	}
 	fileInputs(workspace: string, signal: AbortSignal, lookup?: ExecutionResourceContext["inputs"]) {
 		const limits = this.configuration.current.runtime;

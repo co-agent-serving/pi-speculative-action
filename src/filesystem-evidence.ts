@@ -6,8 +6,10 @@ import {
 	openSync,
 	read,
 	readFileSync,
+	readSync,
 	readlinkSync,
 	statfsSync,
+	writeSync,
 	type BigIntStats,
 	type Stats,
 } from "node:fs";
@@ -285,6 +287,29 @@ export function sealArtifactImage(fd: number, seal = false): boolean {
 	request.writeInt32LE(Number(seal), 4);
 	return nativeFilesystem?.(-14, request) === 1;
 }
+/** Fast-path creation of a kernel-sealed in-memory artifact image directly from an owned RAM buffer. */
+export async function createSealedArtifactImage(bytes: Buffer): Promise<{
+	readonly handle: FilesystemObjectHandle;
+	readonly stat: BigIntStats;
+}> {
+	const reader = nativeFilesystem ?? (await ensureNativeFilesystem());
+	const fd = reader!(-13, Buffer.alloc(0), (native) => adoptFilesystemDescriptor(native, constants.O_RDWR));
+	if (!Number.isInteger(fd) || fd < 0)
+		throw new Error("immutable artifact images unavailable; rebuild the Linux backend");
+	try {
+		for (let offset = 0; offset < bytes.length;) {
+			const written = writeSync(fd, bytes, offset, bytes.length - offset);
+			if (!written) throw new Error("artifact image write made no progress");
+			offset += written;
+		}
+		if (!sealArtifactImage(fd, true)) throw new Error("artifact image sealing failed");
+		const stat = fstatSync(fd, { bigint: true });
+		return { handle: filesystemDescriptorHandle(fd, true), stat };
+	} catch (error) {
+		closeSync(fd);
+		throw error;
+	}
+}
 /** Resolve a proposed destination through its existing ancestors without creating any names. */
 export async function resolveFilesystemDestination(
 	target: string,
@@ -331,10 +356,25 @@ export async function pinFilesystemObject(target: string): Promise<{
 			throw error;
 		}
 	}
-	const handle = await fs.open(
-		target,
-		process.platform === "linux" ? 0x200000 | constants.O_NOFOLLOW : constants.O_RDONLY,
-	);
+	if (process.platform === "linux") {
+		const fd = openSync(target, 0x200000 | constants.O_NOFOLLOW);
+		let closed = false;
+		try {
+			return {
+				stat: fstatSync(fd, { bigint: true }),
+				close: async () => {
+					if (!closed) {
+						closed = true;
+						closeSync(fd);
+					}
+				},
+			};
+		} catch (error) {
+			closeSync(fd);
+			throw error;
+		}
+	}
+	const handle = await fs.open(target, constants.O_RDONLY);
 	try {
 		return {
 			stat: await handle.stat({ bigint: true }),
@@ -1087,6 +1127,76 @@ export async function captureStableFile(
 	const startedAt = performance.now();
 	const takenAtMs = Date.now();
 	const verifyPath = observed?.verifyPath !== false;
+	if (
+		view.isNativeFastStat &&
+		!observed?.retainObject &&
+		process.platform === "linux" &&
+		(process.arch === "x64" || process.arch === "arm64") &&
+		(!observed?.stat || (observed.stat.isFile() && observed.stat.size <= 65536n))
+	) {
+		const binding = await view.pin(target, !verifyPath);
+		let dataFd: number | undefined;
+		try {
+			const before = fstatSync(binding.fd, { bigint: true });
+			if (!before.isFile()) throw new Error("not_regular_file");
+			if (before.size <= 65536n) {
+				if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
+					throw new FilesystemCaptureChangedError("file_changed_during_capture");
+				const beforePath = verifyPath ? (observed?.realPath ?? (await view.realpath(target))) : target;
+				if (Number.isFinite(maxBytes) && before.size > BigInt(Math.floor(maxBytes)))
+					throw new Error(`file_too_large:${before.size}`);
+				const expectedSize = Number(before.size);
+				const flags =
+					constants.O_RDONLY |
+					(constants.O_NONBLOCK ?? 0) |
+					(before.uid === BigInt(process.getuid!()) ? constants.O_NOATIME : 0);
+				dataFd = openSync(`/proc/self/fd/${binding.fd}`, flags);
+				if (!sameFilesystemIdentity(before, fstatSync(dataFd, { bigint: true })))
+					throw new FilesystemCaptureChangedError("file_changed_during_capture");
+				const buf = Buffer.allocUnsafe(expectedSize + 1);
+				let bytesRead = 0;
+				for (;;) {
+					const n = readSync(dataFd, buf, bytesRead, buf.length - bytesRead, null);
+					if (n === 0) break;
+					bytesRead += n;
+					if (bytesRead > maxBytes) throw new Error(`file_too_large:${bytesRead}`);
+					if (bytesRead > expectedSize)
+						throw new FilesystemCaptureChangedError("file_changed_during_capture");
+				}
+				const after = fstatSync(dataFd, { bigint: true });
+				closeSync(dataFd);
+				dataFd = undefined;
+				signal?.throwIfAborted();
+				if (bytesRead !== expectedSize || !sameFilesystemIdentity(before, after))
+					throw new FilesystemCaptureChangedError("file_changed_during_capture");
+				const payload = buf.subarray(0, bytesRead);
+				const hash = observed?.digest !== false ? createHash("sha256").update(payload) : undefined;
+				if (observed?.onChunk && bytesRead > 0) await observed.onChunk(payload);
+				if (verifyPath) {
+					const afterPath = await view.realpath(target);
+					const pathStat = await view.stat(target);
+					if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
+						throw new FilesystemCaptureChangedError("file_changed_during_capture");
+				}
+				const result = {
+					hash: hash?.digest("hex") ?? "",
+					bytesRead,
+					stat: after,
+					...(retainContent ? { content: payload } : {}),
+					realPath: beforePath,
+					computation: TimelineInterval.own(new TimelineInterval(startedAt, performance.now())),
+				};
+				if (hash) rememberCapture(result, takenAtMs);
+				return result;
+			}
+		} catch (error) {
+			signal?.throwIfAborted();
+			throw error;
+		} finally {
+			if (dataFd !== undefined) closeSync(dataFd);
+			await binding.close();
+		}
+	}
 	let { handle, binding, stat: before } = await openFilesystemFile(target, verifyPath, view);
 	try {
 		if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
@@ -1210,7 +1320,8 @@ export async function captureFilesystemEntry(
 		return { info, entries, link: undefined, resolvedPath, computation };
 	}
 	const link = before.isSymbolicLink() ? await view.readlink(target) : undefined;
-	const info = link !== undefined || read !== undefined ? await view.stat(target) : before;
+	const info =
+		link !== undefined || (read !== undefined && before.isDirectory()) ? await view.stat(target) : before;
 	if (!sameFilesystemIdentity(before, info))
 		throw new FilesystemCaptureChangedError(
 			`${link !== undefined ? "symlink" : "directory"}_changed_during_capture`,

@@ -3,8 +3,19 @@ import { isUtf8 } from "node:buffer";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { on, once } from "node:events";
-import { closeSync, constants, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
-import { chmod, mkdir, open, readFile, readdir, readlink, rm } from "node:fs/promises";
+import {
+	closeSync,
+	constants,
+	lstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	readSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
+import { chmod, mkdir, readFile, rm } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { getSystemErrorName } from "node:util";
@@ -829,12 +840,10 @@ async function observeCompletion(
 /** Inspect the installed, stopped image and its complete inherited descriptor table. */
 export async function inspectHeldExecProcess(pid: number, executable: string) {
 	const root = `/proc/${pid}`;
-	const [cwd, command, environmentBytes, descriptorNames] = await Promise.all([
-		readlink(`${root}/cwd`),
-		readFile(`${root}/cmdline`),
-		readFile(`${root}/environ`),
-		readdir(`${root}/fd`),
-	]);
+	const cwd = readlinkSync(`${root}/cwd`);
+	const command = readFileSync(`${root}/cmdline`);
+	const environmentBytes = readFileSync(`${root}/environ`);
+	const descriptorNames = readdirSync(`${root}/fd`);
 	const context = await captureProcessContext(pid, descriptorNames);
 	const argv = decodeNullFields(command);
 	if (!argv.length) throw new Error("held process argv is empty");
@@ -846,13 +855,14 @@ export async function inspectHeldExecProcess(pid: number, executable: string) {
 		environment[entry.slice(0, separator)] = entry.slice(separator + 1);
 	}
 	let invokedPath: string | undefined;
-	const auxiliary = await readFile(`${root}/auxv`);
-	const memory = await open(`${root}/mem`, "r");
+	const auxiliary = readFileSync(`${root}/auxv`);
+	const memFd = openSync(`${root}/mem`, constants.O_RDONLY);
 	try {
 		for (let at = 0; at + 16 <= auxiliary.length; at += 16)
 			if (auxiliary.readBigUInt64LE(at) === 31n) {
 				const bytes = Buffer.alloc(speculativeConfig().processReuse.invocationPathBytes);
-				const { bytesRead } = await memory.read(
+				const bytesRead = readSync(
+					memFd,
 					bytes,
 					0,
 					bytes.length,
@@ -863,7 +873,7 @@ export async function inspectHeldExecProcess(pid: number, executable: string) {
 				break;
 			}
 	} finally {
-		await memory.close();
+		closeSync(memFd);
 	}
 	if (!invokedPath) throw new Error("held process invocation name is unavailable");
 	return {
@@ -873,7 +883,7 @@ export async function inspectHeldExecProcess(pid: number, executable: string) {
 		cwd,
 		environment,
 		context,
-		invocation: [invokedPath, (await readFile(`${root}/comm`, "utf8")).replace(/\n$/, "")] as const,
+		invocation: [invokedPath, readFileSync(`${root}/comm`, "utf8").replace(/\n$/, "")] as const,
 	};
 }
 function decodeNullFields(bytes: Buffer): string[] {

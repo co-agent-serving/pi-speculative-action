@@ -28,6 +28,7 @@ import {
 	type ArtifactReference,
 } from "./content-chunks.ts";
 import {
+	createSealedArtifactImage,
 	FilesystemObjectLease,
 	type FilesystemReadView,
 	mapFilesystem,
@@ -289,6 +290,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			readonly reference: ArtifactReference;
 			readonly object?: FilesystemObjectLease;
 			readonly image?: Buffer;
+			readonly inMemory?: boolean;
 			owners: number;
 		}
 	>();
@@ -403,15 +405,22 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			let snapshot: FileHandle | undefined;
 			let handle: FilesystemObjectHandle | undefined;
 			try {
-				snapshot = await openArtifactImage();
-				for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
-					signal?.throwIfAborted();
-					await snapshot.writeFile(bytes.subarray(offset, offset + ARTIFACT_BLOCK_BYTES));
+				let stat: Awaited<ReturnType<FilesystemObjectHandle["stat"]>>;
+				if (reference.size <= ARTIFACT_BLOCK_BYTES) {
+					const sealed = await createSealedArtifactImage(bytes);
+					handle = sealed.handle;
+					stat = sealed.stat;
+				} else {
+					snapshot = await openArtifactImage();
+					for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
+						signal?.throwIfAborted();
+						await snapshot.writeFile(bytes.subarray(offset, offset + ARTIFACT_BLOCK_BYTES));
+					}
+					if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
+					handle = snapshot;
+					snapshot = undefined;
+					stat = await handle.stat({ bigint: true });
 				}
-				if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
-				handle = snapshot;
-				snapshot = undefined;
-				const stat = await handle.stat({ bigint: true });
 				signal?.throwIfAborted();
 				if (this.values.has(reference.digest)) {
 					if (!this.has(reference)) throw new Error("conflicting artifact size");
@@ -425,6 +434,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				this.values.set(reference.digest, {
 					reference: Object.freeze({ ...reference }),
 					object,
+					inMemory: true,
 					owners: 1,
 				});
 				this.storedBytes += reference.size;
@@ -587,6 +597,12 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			const value = this.value(reference);
 			const result = this.range(reference, offset, length);
 			if (value.image) value.image.copy(result, 0, offset, offset + length);
+			else if (value.inMemory)
+				for (let count = 0; count < length;) {
+					const n = readSync(value.object!.handle.fd, result, count, length - count, offset + count);
+					if (!n) throw new Error("artifact truncated");
+					count += n;
+				}
 			else await readArtifactRange(value.object!.handle, result, offset);
 			return result;
 		});

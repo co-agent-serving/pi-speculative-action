@@ -1,18 +1,27 @@
 import { serialize } from "node:v8";
 import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats, Stats } from "node:fs";
-import { constants as fsConstants } from "node:fs";
+import {
+	chmodSync,
+	closeSync,
+	constants as fsConstants,
+	lstatSync,
+	lutimesSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	utimesSync,
+	writeSync,
+} from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import {
 	access,
 	chmod,
 	link,
 	lstat,
-	lutimes,
 	mkdir,
 	mkdtemp,
 	open,
-	readFile,
 	realpath,
 	rename,
 	rm,
@@ -605,6 +614,7 @@ export class WorkspaceStructureCapture {
 				);
 			return retained;
 		}
+		return withFilesystemReadView(options.view, async (view) => {
 		const capturedEntries = new Map<string, WorkspaceCapturedVersion>();
 		const admission: {
 			dev: bigint;
@@ -634,7 +644,7 @@ export class WorkspaceStructureCapture {
 					const captured = reused
 						? prior.captured
 						: await captureFilesystemEntry(path.join(absoluteRoot, relative),
-							!options.directories || subtree || options.directories.has(relative) ? "directory" : "identity", options.view);
+							!options.directories || subtree || options.directories.has(relative) ? "directory" : "identity", view);
 					if (!reused)
 						admission.push({
 							dev: captured.info.dev,
@@ -697,10 +707,20 @@ export class WorkspaceStructureCapture {
 					async (relative, entry) => {
 						options.signal?.throwIfAborted();
 						const target = path.join(absoluteRoot, relative);
-						const stat = capturedEntries.get(relative)!.captured.info;
+						const capturedEntry = capturedEntries.get(relative)!.captured;
+						const stat = capturedEntry.info;
 						const pool = options.content!.pool;
-						const retained = pool && await inputs?.borrow(target, stat, pool);
-						return retained ?? captureFileContent(target, entry.size, pool, { stat }, options.signal);
+						const retained = pool && await inputs?.borrow(target, stat, pool, view);
+						return (
+							retained ??
+							captureFileContent(
+								target,
+								entry.size,
+								pool,
+								{ stat, view, ...(capturedEntry.resolvedPath ? { realPath: capturedEntry.resolvedPath } : {}) },
+								options.signal,
+							)
+						);
 					},
 					{ ...options.content, signal: options.signal },
 				)
@@ -725,6 +745,7 @@ export class WorkspaceStructureCapture {
 			({ captured }) => captured.info.isDirectory() && !captured.entries,
 		);
 		return { ...content, snapshot: partial ? { ...snapshot, complete: false } : snapshot, entries: capturedEntries };
+		});
 	}
 }
 /** Resolve namespace aliases in the same captured structure, including layered mutation frontiers. */
@@ -3114,7 +3135,7 @@ async function preserveSnapshotMetadata(
 	signal?.throwIfAborted();
 	const original = captured ?? (await captureSnapshotMetadata(sourceRoot));
 	const names = [...original.keys()].sort((a, b) => a.length - b.length);
-	const mounts = native ? await readFile("/proc/self/mountinfo", "utf8") : undefined;
+	const mounts = native ? readFileSync("/proc/self/mountinfo", "utf8") : undefined;
 	const policies = mounts
 		? mounts
 				.trim()
@@ -3148,8 +3169,28 @@ async function preserveSnapshotMetadata(
 			if (group) group.push(resource);
 			else directoryLevels.set(depth, [resource]);
 		}
+	const linuxSync = process.platform === "linux";
+	const lstatIfPresentSync = (target: string, bigint: true): BigIntStats | undefined => {
+		try {
+			return lstatSync(target, { bigint });
+		} catch (error) {
+			if (isMissing(error)) return undefined;
+			throw error;
+		}
+	};
 	for (const [, level] of [...directoryLevels].sort(([a], [b]) => a - b)) {
 		signal?.throwIfAborted();
+		if (linuxSync) {
+			for (let i = 0; i < level.length; i++) {
+				if ((i & 63) === 0) signal?.throwIfAborted();
+				const resource = level[i]!;
+				const target = path.join(sandboxRoot, resource);
+				const current = lstatIfPresentSync(target, true);
+				if (!current) mkdirSync(target);
+				else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
+			}
+			continue;
+		}
 		await mapFilesystem(
 			level,
 			async (resource) => {
@@ -3168,17 +3209,22 @@ async function preserveSnapshotMetadata(
 	const translated: [string, BigIntStats][] = [];
 	const objects = new Map<string, string>();
 	const reversed = [...names].reverse();
-	const currentStats = await mapFilesystem(
-		reversed,
-		(resource) =>
-			lstat(path.join(sandboxRoot, resource), { bigint: true }).catch((error) => {
-				if (isMissing(error)) return undefined;
-				throw error;
-			}),
-		signal,
-	);
-	const nonDirectories: [string, BigIntStats][] = [];
-	const directoryModes = new Map<number, [string, BigIntStats][]>();
+	const currentStats = linuxSync
+		? reversed.map((resource, i) => {
+				if ((i & 63) === 0) signal?.throwIfAborted();
+				return lstatIfPresentSync(path.join(sandboxRoot, resource), true);
+			})
+		: await mapFilesystem(
+				reversed,
+				(resource) =>
+					lstat(path.join(sandboxRoot, resource), { bigint: true }).catch((error) => {
+						if (isMissing(error)) return undefined;
+						throw error;
+					}),
+				signal,
+			);
+	const nonDirectories: [string, BigIntStats, BigIntStats][] = [];
+	const directoryModes = new Map<number, [string, BigIntStats, BigIntStats][]>();
 	for (const [index, resource] of reversed.entries()) {
 		const current = currentStats[index];
 		if (!current) continue; // A warmup can predate this name; exact input validation still decides adoption.
@@ -3194,20 +3240,40 @@ async function preserveSnapshotMetadata(
 		if (source.isDirectory()) {
 			const depth = resourceDepth(resource);
 			const group = directoryModes.get(depth);
-			if (group) group.push([target, source]);
-			else directoryModes.set(depth, [[target, source]]);
-		} else nonDirectories.push([target, source]);
+			if (group) group.push([target, source, current]);
+			else directoryModes.set(depth, [[target, source, current]]);
+		} else nonDirectories.push([target, source, current]);
 	}
-	const applyMetadata = async ([target, source]: [string, BigIntStats]) => {
-		if (!source.isSymbolicLink()) await chmod(target, Number(source.mode & 4095n));
-		if (process.platform === "linux" || !source.isSymbolicLink())
-			await (source.isSymbolicLink() ? lutimes : utimes)(target, source.atime, source.mtime);
-	};
-	await mapFilesystem(nonDirectories, applyMetadata, signal);
-	// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
-	for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
-		signal?.throwIfAborted();
-		await mapFilesystem(level, applyMetadata, signal);
+	if (linuxSync) {
+		const applyMetadataSync = ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
+			if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
+				chmodSync(target, Number(source.mode & 4095n));
+			(source.isSymbolicLink() ? lutimesSync : utimesSync)(target, source.atime, source.mtime);
+		};
+		for (let i = 0; i < nonDirectories.length; i++) {
+			if ((i & 63) === 0) signal?.throwIfAborted();
+			applyMetadataSync(nonDirectories[i]!);
+		}
+		// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
+		for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
+			signal?.throwIfAborted();
+			for (let i = 0; i < level.length; i++) {
+				if ((i & 63) === 0) signal?.throwIfAborted();
+				applyMetadataSync(level[i]!);
+			}
+		}
+	} else {
+		const applyMetadata = async ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
+			if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
+				await chmod(target, Number(source.mode & 4095n));
+			if (!source.isSymbolicLink()) await utimes(target, source.atime, source.mtime);
+		};
+		await mapFilesystem(nonDirectories, applyMetadata, signal);
+		// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
+		for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
+			signal?.throwIfAborted();
+			await mapFilesystem(level, applyMetadata, signal);
+		}
 	}
 	signal?.throwIfAborted();
 	await restoreModifiedTimes(translated.map(([target, source]) => [target, String(source.mtimeNs)]));
@@ -4221,6 +4287,23 @@ async function materializeWorkspaceTree(
 		primaryFiles,
 		async ({ target, mode, content }) => {
 			signal?.throwIfAborted();
+			if (process.platform === "linux" && content.byteLength <= 65536) {
+				const block = content.byteLength > 0 ? await readContent(content, 0, content.byteLength) : undefined;
+				signal?.throwIfAborted();
+				const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
+				try {
+					if (block) {
+						for (let written = 0; written < block.length;) {
+							const count = writeSync(fd, block, written, block.length - written);
+							if (!count) throw new Error("content write made no progress");
+							written += count;
+						}
+					}
+				} finally {
+					closeSync(fd);
+				}
+				return;
+			}
 			await using handle = await open(target, "wx", mode);
 			await writeContent(handle, content);
 		},

@@ -838,7 +838,7 @@ export class SelfSpeculationCoordinator {
 							options: {
 								...forkPayload(settings),
 								...(reusePrewarmed && probe.outputChunks === 0
-									? { prewarm_wait_ms: Math.min(1500, settings.timeoutMs) }
+									? { prewarm_wait_ms: Math.min(3500, settings.timeoutMs) }
 									: {}),
 							},
 						},

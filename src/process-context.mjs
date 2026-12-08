@@ -1,7 +1,7 @@
 // @ts-check
 
 import fs from "node:fs";
-import { readFile, readlink, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { speculativeConfig } from "./config-schema.ts";
 import { ensureNativeFilesystem, nativeFilesystem } from "./process-startup.mjs";
 /** @typedef {import("./provenance-certificate.js").InheritedFileDescriptor["type"]} DescriptorType */
@@ -53,33 +53,29 @@ export async function captureProcessContext(pid, inheritedDescriptors) {
 		);
 	/** @type {[string, string]} */
 	const outputEndpoints = ["", ""];
-	const [status, limits, processStat, shell, native, descriptors] = await Promise.all([
-		readFile(`${root}/status`, "utf8"),
-		readFile(`${root}/limits`, "utf8"),
-		readFile(`${root}/stat`, "utf8"),
-		stat("/bin/sh", { bigint: true }),
-		nativeFilesystem ? Promise.resolve(nativeFilesystem) : ensureNativeFilesystem().catch(() => undefined),
-		Promise.all([0, 1, 2].map(async (fd) => {
-			if (fd === 0 && !inheritedDescriptors.some((name) => Number(name) === 0))
-				return { fd, type: /** @type {DescriptorType} */ ("closed"), flags: 0, alias: "closed:0" };
-			const [metadata, endpoint, fdinfo] = await Promise.all([
-				stat(`${root}/fd/${fd}`, { bigint: true }),
-				readlink(`${root}/fd/${fd}`),
-				readFile(`${root}/fdinfo/${fd}`, "utf8"),
-			]);
-			const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
-			if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
-			const type = descriptorTypes.get(metadata.mode & 0o170000n) ?? "other";
-			if (fd) outputEndpoints[fd - 1] = endpoint;
-			return {
-				fd,
-				type,
-				flags: Number.parseInt(flags, 8) & ~0o2000000,
-				alias: type === "device" && endpoint === "/dev/null" ? endpoint : `${metadata.dev}:${metadata.ino}`,
-				...(type === "device" ? { endpoint } : {}),
-			};
-		})),
-	]);
+	const native = nativeFilesystem ?? (await ensureNativeFilesystem().catch(() => undefined));
+	const status = fs.readFileSync(`${root}/status`, "utf8");
+	const limits = fs.readFileSync(`${root}/limits`, "utf8");
+	const processStat = fs.readFileSync(`${root}/stat`, "utf8");
+	const shell = fs.statSync("/bin/sh", { bigint: true });
+	const descriptors = [0, 1, 2].map((fd) => {
+		if (fd === 0 && !inheritedDescriptors.some((name) => Number(name) === 0))
+			return { fd, type: /** @type {DescriptorType} */ ("closed"), flags: 0, alias: "closed:0" };
+		const metadata = fs.statSync(`${root}/fd/${fd}`, { bigint: true });
+		const endpoint = fs.readlinkSync(`${root}/fd/${fd}`);
+		const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
+		const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
+		if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
+		const type = descriptorTypes.get(metadata.mode & 0o170000n) ?? "other";
+		if (fd) outputEndpoints[fd - 1] = endpoint;
+		return {
+			fd,
+			type,
+			flags: Number.parseInt(flags, 8) & ~0o2000000,
+			alias: type === "device" && endpoint === "/dev/null" ? endpoint : `${metadata.dev}:${metadata.ino}`,
+			...(type === "device" ? { endpoint } : {}),
+		};
+	});
 	/** @param {string} name */
 	const field = (name) => {
 		const value = new RegExp(`^${name}:\\s*(.*)$`, "m").exec(status)?.[1];

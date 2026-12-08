@@ -421,11 +421,14 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												if (operation) {
 													const result = await session.executeBinding(operation);
 													return {
-														result: {
-															content: [],
-															details: { exit: result.exit },
+														output: {
+															result: {
+																content: [],
+																details: { exit: result.exit },
+															},
+															isError: false,
 														},
-														isError: false,
+														changes: [],
 													};
 												}
 												const result = await coordinator.runWith(
@@ -439,10 +442,10 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												);
 												if (!launches)
 													throw new Error("process-backed tool bypassed the process execution outlet");
-												return { result, isError: false };
+												return { output: { result, isError: false }, changes: [] };
 											} catch (error) {
 												if (launches !== 1 || typeof exitCode !== "number" || exitCode === 0) throw error;
-												return { ...toolErrorSettlement(error), exitCode };
+												return { output: { ...toolErrorSettlement(error), exitCode }, changes: [] };
 											} finally {
 												await session.close();
 											}
