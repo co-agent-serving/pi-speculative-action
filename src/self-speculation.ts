@@ -1232,7 +1232,7 @@ function providerPayload(
 	if (!isRecord(payload)) return payload;
 	const identified = { ...payload, [settings.requestIDField]: requestID };
 	if (settings.forkTransport === "sidecar") return identified;
-	const { temperature, decoder, forced_prefix, ...fork } = forkPayload(settings);
+	const { temperature, decoder, forced_prefix, async_feedback: _asyncFeedback, ...fork } = forkPayload(settings);
 	return {
 		...identified,
 		self_speculation: {
@@ -1261,6 +1261,7 @@ function forkPayload(settings: SelfSpeculationSettings) {
 		require_logprobs: requiresForkLogprobs(settings),
 		max_draft_tokens: settings.maxDraftTokens,
 		...(settings.forkMaxCalls > 0 ? { max_calls: settings.forkMaxCalls } : {}),
+		...(settings.forkActionEnabled ? { async_feedback: true } : {}),
 		...(settings.draftBoundary === "auto" ? {} : { draft_boundary: settings.draftBoundary }),
 	};
 }

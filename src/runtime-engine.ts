@@ -841,7 +841,42 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					lease = entry.work.acquire(this.nextID());
 					if (!lease) continue;
 				}
-				const waiting = await waitForCompletion(entry.work.completion, signal);
+				let waitSignal = signal;
+				let joinController: AbortController | undefined;
+				let joinTimer: ReturnType<typeof setTimeout> | undefined;
+				const runtimeCfg = speculativeConfig().runtime;
+				if (
+					actor &&
+					entry.route.isolation === "runtime_sandbox" &&
+					entry.route.reuse === "exclusive_branch" &&
+					entry.work.execution.status === "running" &&
+					runtimeCfg.processJoinWaitMinMs > 0
+				) {
+					const headStartMs = Math.max(0, performance.now() - entry.work.execution.startedAt);
+					const joinBudgetMs = Math.max(
+						runtimeCfg.processJoinWaitMinMs,
+						Math.round(headStartMs * runtimeCfg.processJoinWaitHeadStartMultiplier),
+					);
+					joinController = new AbortController();
+					joinTimer = setTimeout(() => joinController!.abort(), joinBudgetMs);
+					joinTimer.unref?.();
+					waitSignal = AbortSignal.any([signal, joinController.signal]);
+				}
+				let waiting: Awaited<ReturnType<typeof waitForCompletion<typeof entry.work.completion extends Promise<infer T> ? T : never>>>;
+				try {
+					waiting = await waitForCompletion(entry.work.completion, waitSignal);
+				} finally {
+					if (joinTimer !== undefined) clearTimeout(joinTimer);
+				}
+				if (joinController?.signal.aborted && !signal.aborted) {
+					if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
+					this.hooks.rejection?.(call, {
+						candidateID: entry.id,
+						match,
+						cause: cause("control", "join_budget_exceeded"),
+					});
+					continue;
+				}
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)
 					continue;
 				const execution = waiting.value;

@@ -6,6 +6,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { fauxText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
+import { SpeculativeConfiguration } from "../src/config-schema.ts";
 import { LocalExecutionSession } from "../src/runtime-engine.ts";
 import type { ExecutionCall, ExecutionSession, RunCompletion } from "../src/execution-session.ts";
 import { registerExecutionWorld, ToolExecutionGateway, WORKSPACE_PATH_MUTATION_EFFECTS } from "../src/execution-world.ts";
@@ -1103,4 +1104,59 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		await host.dispose();
 		await sandbox.dispose();
 	}
+});
+
+test("aborts a stalled low-lead runtime_sandbox candidate when its join budget expires and falls back natively", async () => {
+	const runtimeSandbox: SpeculativeExecutionRoute = {
+		backend: "linux_process_reuse",
+		fingerprint: "sandbox",
+		scope: "runtime",
+		isolation: "runtime_sandbox",
+		reuse: "exclusive_branch",
+	};
+	const stalled = gated();
+	const rejections: string[] = [];
+	let forkAborted = false;
+	const cfg = new SpeculativeConfiguration({
+		runtime: { processJoinWaitMinMs: 60, processJoinWaitHeadStartMultiplier: 2 },
+	});
+	await cfg.run(async () => {
+		const session = new LocalExecutionSession<string>({
+			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd()),
+			route: async () => runtimeSandbox,
+			authorize: async () => ({ ok: true }),
+			capture: async () => undefined,
+			native: async () => "native-fast",
+			fork: async (_call, _key, _route, _runID, signal) => {
+				signal.addEventListener("abort", () => {
+					forkAborted = true;
+				}, { once: true });
+				await Promise.race([stalled.wait(), aborted(signal, stalled)]);
+				signal.throwIfAborted();
+				return {
+					...capturedText("speculative-slow", async () => "speculative-slow"),
+					resources: [],
+					commit: async () => "speculative-slow",
+					dispose: async () => {},
+				};
+			},
+			rejection: (_call, rejection) => {
+				rejections.push(rejection.cause.code);
+			},
+		});
+		try {
+			const call: ExecutionCall = { tool: "bash", input: { command: "echo slow-in-sandbox" } };
+			const handle = session.speculate(call);
+			await stalled.entered;
+			const result = await session.execute(call);
+			expect(result).toMatchObject({ output: "native-fast", served: false });
+			expect(rejections).toContain("join_budget_exceeded");
+			expect(forkAborted).toBe(true);
+			await handle.completion;
+		} finally {
+			stalled.release();
+			await session.close();
+		}
+	});
 });
