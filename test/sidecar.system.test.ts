@@ -840,3 +840,80 @@ test("stops cleanly on HTTP 409 superseded without counting failure and preserve
 		await coordinator.dispose();
 	}
 });
+
+test("preserves confident call prefix when multi-call fork reports per_call logprobs", async () => {
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(JSON.stringify({ capabilities: { fork: true, logprobs: true, provider: true }, cached_context: true }));
+			return;
+		}
+		if (request.path !== defaults.forkPath) {
+			response.end("{}");
+			return;
+		}
+		response.end(
+			JSON.stringify({
+				registered: true,
+				draft_token_count: 16,
+				details: {
+					bundle: {
+						candidate_count: 1,
+						candidates: [
+							{
+								candidate_ids: ["self:multi-prefix"],
+								sources: ["self-speculation"],
+								tool_calls: [
+									{ name: "read", arguments: { path: "confident.txt" }, index: 0 },
+									{ name: "read", arguments: { path: "uncertain.txt" }, index: 1 },
+								],
+								fork: {
+									total_ms: 8,
+									logprobs: {
+										token_count: 12,
+										mean: -0.45,
+										tool_name: { minimum_probability: 0.40 },
+										per_call: [
+											{ token_count: 6, mean: -0.02, tool_name: { minimum_probability: 0.96 } },
+											{ token_count: 6, mean: -0.88, tool_name: { minimum_probability: 0.40 } },
+										],
+									},
+								},
+							},
+						],
+					},
+				},
+			}),
+		);
+	});
+	const roots = temporaryDirectories("pi-sidecar-prefix-");
+	const cwd = await roots.create();
+	const settings = normalizeSelfSpeculationSettings({
+		enabled: true,
+		endpoint: http.endpoint,
+		forkTransport: "sidecar",
+		forkMaxAttempts: 2,
+		forkActionMinConfidence: 0.85,
+	});
+	const coordinator = new SelfSpeculationCoordinator({ settings: () => settings, requestID: () => "req-prefix" });
+	const host = systemHost(cwd, [createReadTool(cwd)], {
+		actorForkPlanSource: coordinator.actorForkPlanSource,
+	}, { selfSpeculation: settings });
+	try {
+		await writeFile(path.join(cwd, "confident.txt"), "confident-ok");
+		await writeFile(path.join(cwd, "uncertain.txt"), "uncertain-no");
+		coordinator.startTurn("t-prefix", testModel("actor"), { messages: [] }, 1);
+		await host.start("t-prefix");
+		coordinator.decorateActorPayload({ model: "actor", messages: [] });
+		coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: "plan", partial: undefined as never });
+		await host.ready(["confident.txt"], "self-speculation");
+		expect(await host.execute("read", { path: "confident.txt" })).toMatchObject({
+			content: [{ type: "text", text: "confident-ok" }],
+		});
+		expect(host.fallbacks).toEqual([]);
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await Promise.all([host.dispose(), coordinator.dispose()]);
+		await roots.dispose();
+	}
+});

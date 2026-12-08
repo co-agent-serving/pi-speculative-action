@@ -1170,36 +1170,49 @@ export class SelfSpeculationCoordinator {
 			const logprobs = record(forkObservation?.logprobs);
 			const logprobTokens = nonNegativeCount(logprobs?.token_count);
 			const meanLogprob = finiteNumber(logprobs?.mean);
-			const toolNameProb = probability(record(logprobs?.tool_name)?.minimum_probability, undefined);
-			const meanProb = meanLogprob !== undefined ? Math.exp(meanLogprob) : undefined;
-			const confidence =
-				toolNameProb === undefined
+			const scoreLogprobs = (entry: Readonly<Record<string, unknown>> | undefined) => {
+				const entryMean = finiteNumber(entry?.mean);
+				const entryToolProb = probability(record(entry?.tool_name)?.minimum_probability, undefined);
+				const entryMeanProb = entryMean !== undefined ? Math.exp(entryMean) : undefined;
+				return entryToolProb === undefined
 					? undefined
-					: meanProb === undefined
-						? toolNameProb
-						: toolNameProb ** 0.25 * meanProb ** 0.75;
+					: entryMeanProb === undefined
+						? entryToolProb
+						: entryToolProb ** 0.25 * entryMeanProb ** 0.75;
+			};
+			const thresholdFor = (selected: typeof calls) =>
+				this.toolEffect &&
+				selected.length > 0 &&
+				selected.every((call) => this.toolEffect!(call.tool, call.input) === "observation")
+					? Math.min(state.settings.forkActionMinConfidence, state.settings.forkObservationMinConfidence)
+					: state.settings.forkActionMinConfidence;
+			const confidence = scoreLogprobs(logprobs);
 			if (logprobTokens > 0 && meanLogprob !== undefined) {
 				this.totalForkLogprob += meanLogprob * logprobTokens;
 				this.counters.forkLogprobTokens += logprobTokens;
 			}
-			const minConfidence =
-				this.toolEffect &&
-				calls.length > 0 &&
-				calls.every((call) => this.toolEffect!(call.tool, call.input) === "observation")
-					? Math.min(state.settings.forkActionMinConfidence, state.settings.forkObservationMinConfidence)
-					: state.settings.forkActionMinConfidence;
-			if (
-				!rawCalls.length ||
-				calls.length !== rawCalls.length ||
-				(minConfidence > 0 && (confidence === undefined || confidence < minConfidence))
-			)
-				continue;
-			const fingerprint = stableStringify(calls);
+			if (!rawCalls.length || calls.length !== rawCalls.length) continue;
+			const minConfidence = thresholdFor(calls);
+			let acceptedCalls = calls;
+			if (minConfidence > 0 && (confidence === undefined || confidence < minConfidence)) {
+				const perCall = array(logprobs?.per_call);
+				if (calls.length <= 1 || perCall.length !== calls.length) continue;
+				let prefixLength = 0;
+				for (let index = 0; index < calls.length; index++) {
+					const callConfidence = scoreLogprobs(record(perCall[index]));
+					const callThreshold = thresholdFor([calls[index]!]);
+					if (callThreshold > 0 && (callConfidence === undefined || callConfidence < callThreshold)) break;
+					prefixLength = index + 1;
+				}
+				if (!prefixLength) continue;
+				acceptedCalls = calls.slice(0, prefixLength);
+			}
+			const fingerprint = stableStringify(acceptedCalls);
 			if (actionBatches.has(fingerprint)) continue;
 			const batchID = sidecarActionBatchID(fingerprint);
 			actionBatches.set(fingerprint, {
 				id: batchID,
-				calls: calls.map((call, index) => ({ id: `${index}:fork`, ...call })),
+				calls: acceptedCalls.map((call, index) => ({ id: `${index}:fork`, ...call })),
 			});
 		}
 		if (!fork) return undefined;

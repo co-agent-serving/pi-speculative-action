@@ -2807,6 +2807,7 @@ export class ResourceVersionManager {
 				restoredInputs,
 				undefined, undefined, this.persistentInputs?.inputs,
 				filesystem,
+				sealing || checkStamps,
 			);
 			if (sealing) await watcherTurn();
 			const lateFailure = this.invalidation(token, sealing);
@@ -3511,7 +3512,7 @@ type FingerprintResult = {
 export function resourceStatSignature(stat: BigIntStats, target: string): string {
 	return stat.isDirectory() ? digest([statStamp(stat), []]) : digest(["file", statStamp(stat), filesystemPathKey(target)]);
 }
-function fingerprintFile(content: StableFilesystemCapture) {
+function fingerprintFile(content: StableFilesystemCapture, needStamp = true) {
 	return {
 		value: {
 			type: "file",
@@ -3520,7 +3521,7 @@ function fingerprintFile(content: StableFilesystemCapture) {
 			hash: content.hash,
 			resolved: filesystemPathKey(content.realPath),
 		},
-		stamp: resourceStatSignature(content.stat, content.realPath),
+		stamp: needStamp ? resourceStatSignature(content.stat, content.realPath) : "",
 	};
 }
 function fingerprintDirectory(
@@ -3532,6 +3533,7 @@ function fingerprintDirectory(
 		value: unknown;
 		stamp: string;
 	}[] = [],
+	needStamp = true,
 ) {
 	return {
 		value: {
@@ -3541,7 +3543,7 @@ function fingerprintDirectory(
 			order: names,
 			children: children.map(({ name, value }) => ({ name, value })),
 		},
-		stamp: digest([statStamp(stat), children.map(({ name, stamp }) => [name, stamp])]),
+		stamp: needStamp ? digest([statStamp(stat), children.map(({ name, stamp }) => [name, stamp])]) : "",
 	};
 }
 /** A sealed names view reserves its first verified kernel image, just as write/edit reserve file pins. */
@@ -3565,6 +3567,7 @@ async function fingerprintDependencies(
 	providedInputs?: ReadonlyMap<string, ResourceInput>,
 	inputs?: ResourceInputPersistence["inputs"],
 	filesystem?: FilesystemReadView,
+	needStamp = true,
 ): Promise<
 	(ResourceObservation & {
 		readonly bytesRead: number;
@@ -3573,10 +3576,10 @@ async function fingerprintDependencies(
 > {
 	if (!filesystem)
 		return withFilesystemReadView(undefined, (active) =>
-			fingerprintDependencies(dependencies, realRoot, excludes, view, bindings, providedInputs, inputs, active),
+			fingerprintDependencies(dependencies, realRoot, excludes, view, bindings, providedInputs, inputs, active, needStamp),
 		);
 	const files = new Map<string, Promise<FingerprintResult>>();
-	const nearestExisting = missingResourceResolver(realRoot, filesystem);
+	const nearestExisting = missingResourceResolver(realRoot, filesystem, needStamp);
 	const aliases = new Map<
 		string,
 		Map<
@@ -3597,6 +3600,7 @@ async function fingerprintDependencies(
 		});
 	};
 	const entries = new Map<string, ReturnType<typeof captureFilesystemEntry>>();
+	const recordTiming = Boolean(view);
 	const metaIO = filesystem.isNativeFastStat
 		? <Value>(task: () => Promise<Value>) => task()
 		: fingerprintIO;
@@ -3604,15 +3608,12 @@ async function fingerprintDependencies(
 		const key = filesystemPathKey(target);
 		const previous = entries.get(key);
 		if (previous) return previous;
-		const pending = metaIO(() => captureFilesystemEntry(target, undefined, filesystem))
+		const pending = metaIO(() => captureFilesystemEntry(target, undefined, filesystem, recordTiming))
 			.then((entry) => {
-				// Eager captures own namespace evidence; ordinary validation joins only pending reads.
 				recordBinding(target, entry);
 				return entry;
-			})
-			.finally(() => {
-				if (!bindings) entries.delete(key);
 			});
+		// Deduplicate multiple scopes on the same path within this single proof batch; never cached across validations.
 		entries.set(key, pending);
 		return pending;
 	};
@@ -3692,7 +3693,7 @@ async function fingerprintDependencies(
 					error: errorCode(error),
 					resolved: nearest.realPath,
 				},
-				stamp: digest([filesystemPathKey(target), nearest.fingerprint]),
+				stamp: needStamp ? digest([filesystemPathKey(target), nearest.fingerprint]) : "",
 				bytesRead: 0,
 				filesRead: 0,
 			};
@@ -3710,8 +3711,15 @@ async function fingerprintDependencies(
 		// An entry name joined to a walked directory stays where the directory was proven to be.
 		if (parentReal === undefined) assertInside(realRoot, realTarget);
 		const identity = filesystemPathKey(realTarget);
+		const validationCachedFile =
+			!view && !providedInputs && scope === "content" && info.isFile()
+				? cachedCapture(info, realTarget)
+				: undefined;
 		const cacheable = (scope === "content" && info.isFile()) || (scope === "names" && info.isDirectory());
-		const token = !providedInputs && cacheable ? await inputs?.({ path: target, scope }, info, realTarget) : undefined;
+		const token =
+			!providedInputs && !validationCachedFile && cacheable
+				? await inputs?.({ path: target, scope }, info, realTarget)
+				: undefined;
 		const hot = token?.view?.snapshotInput(target, view);
 		const supplied = providedInputs?.get(filesystemPathKey(target)) ?? hot;
 		const suppliedContent = inputContent(supplied);
@@ -3775,7 +3783,7 @@ async function fingerprintDependencies(
 					resolved: identity,
 					target: followed?.value,
 				},
-				stamp: digest(["symlink", link, statStamp(info), links, followed?.stamp]),
+				stamp: needStamp ? digest(["symlink", link, statStamp(info), links, followed?.stamp]) : "",
 				bytesRead: followed?.bytesRead ?? 0,
 				filesRead: followed?.filesRead ?? 0,
 			};
@@ -3804,12 +3812,20 @@ async function fingerprintDependencies(
 					resolved: identity,
 					size,
 				},
-				stamp: digest([statStamp(after), identity]),
+				stamp: needStamp ? digest([statStamp(after), identity]) : "",
 				bytesRead: 0,
 				filesRead: 0,
 			};
 		}
 		if (info.isFile()) {
+			if (validationCachedFile) {
+				assertInside(realRoot, validationCachedFile.realPath);
+				return {
+					...fingerprintFile(validationCachedFile, needStamp),
+					bytesRead: 0,
+					filesRead: 0,
+				};
+			}
 			const key = JSON.stringify([
 				filesystemPathKey(target),
 				identity,
@@ -3884,7 +3900,7 @@ async function fingerprintDependencies(
 					retain ? reserved : 0,
 				);
 				return {
-					...fingerprintFile(content),
+					...fingerprintFile(content, needStamp),
 					bytesRead: bytes || content.shared ? 0 : content.bytesRead,
 					filesRead: bytes || content.shared ? 0 : 1,
 				};
@@ -3922,7 +3938,7 @@ async function fingerprintDependencies(
 					type: "tree",
 					entries: children.map(({ name, value }) => ({ name, value })),
 				},
-				stamp: digest(children.map(({ name, stamp }) => [name, stamp])),
+				stamp: needStamp ? digest(children.map(({ name, stamp }) => [name, stamp])) : "",
 				bytesRead: children.reduce((total, child) => total + child.bytesRead, 0),
 				filesRead: children.reduce((total, child) => total + child.filesRead, 0),
 			};
@@ -3936,7 +3952,7 @@ async function fingerprintDependencies(
 				...directoryObjectSlot(supplied.names, view),
 			});
 			return {
-				...fingerprintDirectory(info, realTarget, supplied.names),
+				...fingerprintDirectory(info, realTarget, supplied.names, [], needStamp),
 				bytesRead: 0,
 				filesRead: 0,
 			};
@@ -3979,7 +3995,7 @@ async function fingerprintDependencies(
 			...directoryObjectSlot(names, view),
 		});
 		return {
-			...fingerprintDirectory(directory.info, realTarget, names, children),
+			...fingerprintDirectory(directory.info, realTarget, names, children, needStamp),
 			bytesRead: children.reduce((total, child) => total + child.bytesRead, 0),
 			filesRead: children.reduce((total, child) => total + child.filesRead, 0),
 		};
@@ -4008,26 +4024,38 @@ function specialFileType(value: FilesystemTypeEvidence) {
 	const kind = filesystemEntryType(value);
 	return kind === "char" ? "character_device" : kind === "block" ? "block_device" : kind;
 }
-function missingResourceResolver(realRoot: string, filesystem: FilesystemReadView) {
-	// Negative queries commonly share ancestors. Join only concurrent reads in this proof batch;
+function missingResourceResolver(realRoot: string, filesystem: FilesystemReadView, needStamp = true) {
+	// Negative queries commonly share ancestors. Deduplicate within this single proof batch;
 	// settled observations are never cached for another query or Actor validation.
 	type Resolution = {
 		readonly realPath: string;
 		readonly fingerprint: string;
 	};
+	const metaIO = filesystem.isNativeFastStat
+		? <Value>(task: () => Promise<Value>) => task()
+		: fingerprintIO;
 	const pending = new Map<string, Promise<Resolution>>();
 	const resolve = (target: string): Promise<Resolution> => {
-		const current = path.resolve(target);
+		const current = filesystemPathKey(target);
 		const existing = pending.get(current);
 		if (existing) return existing;
 		const task = (async () => {
 			try {
-				const real = await fingerprintIO(() => filesystem.realpath(current));
-				const stat = await fingerprintIO(() => filesystem.stat(current));
+				let real: string;
+				let stat: BigIntStats;
+				if (filesystem.isNativeFastStat) {
+					const observed = await filesystem.statWithPath(current, true);
+					stat = observed.stat;
+					real = observed.resolvedPath ?? (await filesystem.realpath(current));
+				} else {
+					real = await metaIO(() => filesystem.realpath(current));
+					stat = await metaIO(() => filesystem.stat(current));
+				}
 				assertInside(realRoot, real);
+				const realKey = filesystemPathKey(real);
 				return {
-					realPath: filesystemPathKey(real),
-					fingerprint: digest([filesystemPathKey(real), statStamp(stat)]),
+					realPath: realKey,
+					fingerprint: needStamp ? digest([realKey, statStamp(stat)]) : "",
 				};
 			} catch (error) {
 				if (!missingResource(error)) throw error;
@@ -4039,7 +4067,7 @@ function missingResourceResolver(realRoot: string, filesystem: FilesystemReadVie
 				realPath: filesystemPathKey(path.join(ancestor.realPath, path.basename(current))),
 				fingerprint: ancestor.fingerprint,
 			};
-		})().finally(() => pending.delete(current));
+		})();
 		pending.set(current, task);
 		return task;
 	};

@@ -41,6 +41,11 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __PIC__
+#include <dlfcn.h>
+#include <spawn.h>
+extern char **environ;
+#endif
 
 static const long options = PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACEEXIT |
                             PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC;
@@ -96,7 +101,7 @@ static void register_startup(void) {
 /* One detached read-only mount tree per capture. The raw child never enters
  * libc's atfork launch gate and uses no allocator, stdio, or inherited locks.
  */
-static int readonly_root(void) {
+static int readonly_root_direct_ex(pid_t *out_child) {
   int channel[2];
   int descriptor = -1;
   int error = 0;
@@ -105,6 +110,8 @@ static int readonly_root(void) {
   char gid[48];
   int uid_length = snprintf(uid, sizeof(uid), "0 %u 1\n", getuid());
   int gid_length = snprintf(gid, sizeof(gid), "0 %u 1\n", getgid());
+  if (out_child)
+    *out_child = -1;
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel))
     return -1;
   pid_t parent = getpid();
@@ -187,6 +194,10 @@ static int readonly_root(void) {
       header->cmsg_len == CMSG_LEN(sizeof(descriptor)))
     descriptor = *(int *)CMSG_DATA(header);
   close(channel[0]);
+  if (!error && descriptor >= 0 && out_child) {
+    *out_child = child;
+    return descriptor;
+  }
   pid_t reaped;
   do {
     reaped = waitpid(child, &status, 0);
@@ -201,6 +212,244 @@ static int readonly_root(void) {
   }
   return descriptor;
 }
+
+static int readonly_root_direct(void) {
+  return readonly_root_direct_ex(NULL);
+}
+
+#if !PI_SPEC_AUTHORITY_ONLY
+static void close_descriptors_from(int min_fd) {
+#ifdef SYS_close_range
+  if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0)
+    return;
+#endif
+  DIR *dir = opendir("/proc/self/fd");
+  if (!dir) {
+    for (int fd = min_fd; fd < 1024; fd++)
+      close(fd);
+    return;
+  }
+  int dir_fd = dirfd(dir);
+  struct dirent *entry;
+  while ((entry = readdir(dir)) != NULL) {
+    char *end = NULL;
+    long fd = strtol(entry->d_name, &end, 10);
+    if (!*entry->d_name || *end || fd < min_fd || fd == dir_fd || fd > INT_MAX)
+      continue;
+    close((int)fd);
+  }
+  closedir(dir);
+}
+
+static int run_readonly_root_helper(pid_t expected_ppid) {
+  if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 || getppid() != expected_ppid)
+    return 70;
+  int devnull = open("/dev/null", O_RDWR);
+  if (devnull >= 0) {
+    for (int fd = 0; fd <= 2; fd++) {
+      if (devnull != fd)
+        dup2(devnull, fd);
+    }
+    if (devnull > 2)
+      close(devnull);
+  }
+  close_descriptors_from(4);
+  for (;;) {
+    char req = 0;
+    ssize_t n;
+    do {
+      n = recv(3, &req, 1, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0)
+      return 0;
+    pid_t child = -1;
+    int fd = readonly_root_direct_ex(&child);
+    int err = fd >= 0 ? 0 : (errno ? errno : EIO);
+    char control[CMSG_SPACE(sizeof(fd))] = {0};
+    struct iovec data = {.iov_base = &err, .iov_len = sizeof(err)};
+    struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1};
+    if (!err && fd >= 0) {
+      message.msg_control = control;
+      message.msg_controllen = sizeof(control);
+      struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+      header->cmsg_level = SOL_SOCKET;
+      header->cmsg_type = SCM_RIGHTS;
+      header->cmsg_len = CMSG_LEN(sizeof(fd));
+      *(int *)CMSG_DATA(header) = fd;
+    }
+    ssize_t sent;
+    do {
+      sent = sendmsg(3, &message, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    if (fd >= 0)
+      close(fd);
+    if (child > 0) {
+      int status = 0;
+      while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    }
+    if (sent != sizeof(err))
+      return 0;
+  }
+}
+#endif
+
+#ifdef __PIC__
+static pthread_mutex_t ro_helper_mu = PTHREAD_MUTEX_INITIALIZER;
+static int ro_helper_fd = -1;
+static pid_t ro_helper_pid = -1;
+static pid_t ro_helper_owner_pid = -1;
+static uid_t ro_helper_uid = (uid_t)-1;
+static gid_t ro_helper_gid = (gid_t)-1;
+static dev_t ro_helper_mnt_dev = 0;
+static ino_t ro_helper_mnt_ino = 0;
+static int ro_helper_disabled = 0;
+
+static int ro_helper_locate(char *buf, size_t size) {
+  Dl_info dl;
+  if (dladdr((const void *)(uintptr_t)&readonly_root_direct, &dl) && dl.dli_fname) {
+    size_t len = strlen(dl.dli_fname);
+    if (len > 5 && !strcmp(dl.dli_fname + len - 5, ".node") && len - 5 < size) {
+      memcpy(buf, dl.dli_fname, len - 5);
+      buf[len - 5] = '\0';
+      if (access(buf, X_OK) == 0)
+        return 0;
+    }
+  }
+  const char *env_path = getenv("PI_SPEC_HELD_EXEC");
+  if (env_path && *env_path && strlen(env_path) < size && access(env_path, X_OK) == 0) {
+    strcpy(buf, env_path);
+    return 0;
+  }
+  return -1;
+}
+
+static void ro_helper_reset_locked(void) {
+  if (ro_helper_fd >= 0) {
+    close(ro_helper_fd);
+    ro_helper_fd = -1;
+  }
+  if (ro_helper_pid > 0 && ro_helper_owner_pid == getpid()) {
+    int status = 0;
+    while (waitpid(ro_helper_pid, &status, 0) < 0 && errno == EINTR) {}
+  }
+  ro_helper_pid = -1;
+  ro_helper_owner_pid = -1;
+}
+
+static int ro_helper_ensure_locked(void) {
+  struct stat ns;
+  if (stat("/proc/self/ns/mnt", &ns) < 0)
+    return -1;
+  pid_t pid = getpid();
+  uid_t uid = getuid();
+  gid_t gid = getgid();
+  if (ro_helper_fd >= 0 && ro_helper_owner_pid == pid && ro_helper_uid == uid &&
+      ro_helper_gid == gid && ro_helper_mnt_dev == ns.st_dev && ro_helper_mnt_ino == ns.st_ino)
+    return 0;
+  ro_helper_reset_locked();
+  char helper_path[PATH_MAX];
+  if (ro_helper_locate(helper_path, sizeof(helper_path)) < 0) {
+    ro_helper_disabled = 1;
+    return -1;
+  }
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0)
+    return -1;
+  int child_sock = pair[1];
+  if (child_sock == 3) {
+    int moved = fcntl(child_sock, F_DUPFD_CLOEXEC, 4);
+    close(child_sock);
+    if (moved < 0) {
+      close(pair[0]);
+      return -1;
+    }
+    child_sock = moved;
+  }
+  posix_spawn_file_actions_t fa;
+  if (posix_spawn_file_actions_init(&fa) != 0) {
+    close(pair[0]);
+    close(child_sock);
+    return -1;
+  }
+  if (posix_spawn_file_actions_adddup2(&fa, child_sock, 3) != 0) {
+    posix_spawn_file_actions_destroy(&fa);
+    close(pair[0]);
+    close(child_sock);
+    return -1;
+  }
+  char ppid_buf[32];
+  snprintf(ppid_buf, sizeof(ppid_buf), "%d", (int)pid);
+  char *argv[] = {helper_path, (char *)"--readonly-root-helper", ppid_buf, NULL};
+  pid_t hpid = -1;
+  int rc = posix_spawn(&hpid, helper_path, &fa, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  close(child_sock);
+  if (rc != 0 || hpid <= 0) {
+    close(pair[0]);
+    return -1;
+  }
+  ro_helper_fd = pair[0];
+  ro_helper_pid = hpid;
+  ro_helper_owner_pid = pid;
+  ro_helper_uid = uid;
+  ro_helper_gid = gid;
+  ro_helper_mnt_dev = ns.st_dev;
+  ro_helper_mnt_ino = ns.st_ino;
+  return 0;
+}
+
+static int readonly_root(void) {
+  pthread_mutex_lock(&ro_helper_mu);
+  if (!ro_helper_disabled) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+      if (ro_helper_ensure_locked() < 0)
+        break;
+      char req = 1;
+      ssize_t sent;
+      do {
+        sent = send(ro_helper_fd, &req, 1, MSG_NOSIGNAL);
+      } while (sent < 0 && errno == EINTR);
+      if (sent != 1) {
+        ro_helper_reset_locked();
+        continue;
+      }
+      int err = EIO;
+      int descriptor = -1;
+      char control[CMSG_SPACE(sizeof(descriptor))] = {0};
+      struct iovec data = {.iov_base = &err, .iov_len = sizeof(err)};
+      struct msghdr message = {.msg_iov = &data,
+                               .msg_iovlen = 1,
+                               .msg_control = control,
+                               .msg_controllen = sizeof(control)};
+      ssize_t count;
+      do {
+        count = recvmsg(ro_helper_fd, &message, MSG_CMSG_CLOEXEC);
+      } while (count < 0 && errno == EINTR);
+      if (count != sizeof(err) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+        ro_helper_reset_locked();
+        continue;
+      }
+      struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+      if (header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
+          header->cmsg_len == CMSG_LEN(sizeof(descriptor)))
+        descriptor = *(int *)CMSG_DATA(header);
+      pthread_mutex_unlock(&ro_helper_mu);
+      if (!err && descriptor >= 0)
+        return descriptor;
+      if (descriptor >= 0)
+        close(descriptor);
+      errno = err ? err : EIO;
+      return -1;
+    }
+  }
+  pthread_mutex_unlock(&ro_helper_mu);
+  return readonly_root_direct();
+}
+#else
+static int readonly_root(void) {
+  return readonly_root_direct();
+}
+#endif
 
 /* Open a gate (0), bind its observer PID (>0), or release the parent ends (-1).
  * Thread-local state cannot lend one worker's launch to another callback. */
@@ -1532,5 +1781,15 @@ int main(int argc, char **argv) {
     int extra = has_unmodeled_descriptors();
     return extra < 0 ? 70 : extra ? 65 : 0;
   }
+#if !PI_SPEC_AUTHORITY_ONLY
+  if (argc == 3 && !strcmp(argv[1], "--readonly-root-helper")) {
+    char *end;
+    errno = 0;
+    long expected = strtol(argv[2], &end, 10);
+    if (!*argv[2] || errno || *end || expected <= 0 || expected > INT_MAX)
+      return 64;
+    return run_readonly_root_helper((pid_t)expected);
+  }
+#endif
   return 64;
 }

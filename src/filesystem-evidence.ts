@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
@@ -754,6 +755,29 @@ let sharedReadView:
 			references: number;
 	  }
 	| undefined;
+const scopedReadView = new AsyncLocalStorage<{
+	held?: typeof sharedReadView;
+}>();
+/** Keep one detached mount tree warm across sequential captures inside one execution scope; each capture still verifies mount topology. */
+export async function withRetainedFilesystemReadView<T>(work: () => Promise<T>): Promise<T> {
+	if (scopedReadView.getStore()) return work();
+	const holder: { held?: typeof sharedReadView } = {};
+	try {
+		return await scopedReadView.run(holder, work);
+	} finally {
+		const held = holder.held;
+		if (held) {
+			holder.held = undefined;
+			if (!--held.references) {
+				if (sharedReadView === held) sharedReadView = undefined;
+				await held.view.then(
+					(view) => view.close(),
+					() => {},
+				);
+			}
+		}
+	}
+}
 /** Overlapping captures share a mount tree, each retaining its own reads and topology verification. */
 export async function withFilesystemReadView<T>(
 	view: FilesystemReadView | undefined,
@@ -768,11 +792,21 @@ export async function withFilesystemReadView<T>(
 	shared.references++;
 	try {
 		const owned = await shared.view;
+		const scope = scopedReadView.getStore();
+		if (scope && !scope.held && sharedReadView === shared) {
+			shared.references++;
+			scope.held = shared;
+		}
 		const result = await capture(owned);
 		try {
 			await owned.verify();
 			return result;
 		} catch (error) {
+			const activeScope = scopedReadView.getStore();
+			if (activeScope?.held === shared) {
+				activeScope.held = undefined;
+				shared.references--;
+			}
 			try {
 				await discard?.(result);
 			} finally {
@@ -781,7 +815,7 @@ export async function withFilesystemReadView<T>(
 		}
 	} finally {
 		if (!--shared.references) {
-			sharedReadView = undefined;
+			if (sharedReadView === shared) sharedReadView = undefined;
 			await shared.view.then(
 				(view) => view.close(),
 				() => {},
@@ -1337,6 +1371,7 @@ export async function captureFilesystemEntry(
 	target: string,
 	read?: "directory" | "identity",
 	view?: FilesystemReadView,
+	recordTiming = true,
 ): Promise<{
 	info: BigIntStats;
 	link: string | undefined;
@@ -1345,7 +1380,7 @@ export async function captureFilesystemEntry(
 	computation: TimelineInterval;
 }> {
 	view ??= FilesystemReadView.ambient();
-	const startedAt = performance.now();
+	const startedAt = recordTiming ? performance.now() : 0;
 	const { stat: before, resolvedPath } = await view.statWithPath(target);
 	if (read === "directory" && before.isDirectory()) {
 		const { info, entries, computation } = await captureFilesystemDirectory(target, { view, stat: before });
@@ -1363,7 +1398,9 @@ export async function captureFilesystemEntry(
 		link,
 		entries: undefined,
 		resolvedPath: link === undefined ? resolvedPath : undefined,
-		computation: TimelineInterval.own(new TimelineInterval(startedAt, performance.now())),
+		computation: recordTiming
+			? TimelineInterval.own(new TimelineInterval(startedAt, performance.now()))
+			: new TimelineInterval(0, 0),
 	};
 }
 /** Resolve link targets within the caller's view; its owner verifies the completed capture. */

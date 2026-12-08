@@ -35,6 +35,7 @@ import {
 	sameFilesystemIdentity,
 	settledFilesystemStat,
 	withFilesystemReadView,
+	withRetainedFilesystemReadView,
 } from "./filesystem-evidence.ts";
 import { containsFilesystemPath, relativeFilesystemPath, resourceBudgetError } from "./primitives.ts";
 import {
@@ -829,13 +830,15 @@ export async function createCommittedResourceInputs(
 		readonly inputsOnly: true;
 	}
 > {
-	const version = await captureResourceVersion(undefined, root, PI_ACTION_SEMANTICS, maxBytes, inputs);
-	try {
-		return resourceSnapshotBranch({ inputsOnly: true }, [version], action, PI_ACTION_SEMANTICS);
-	} catch (error) {
-		await version.release();
-		throw error;
-	}
+	return withRetainedFilesystemReadView(async () => {
+		const version = await captureResourceVersion(undefined, root, PI_ACTION_SEMANTICS, maxBytes, inputs);
+		try {
+			return resourceSnapshotBranch({ inputsOnly: true }, [version], action, PI_ACTION_SEMANTICS);
+		} catch (error) {
+			await version.release();
+			throw error;
+		}
+	});
 }
 export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlement>>(
 	outcome: Outcome,

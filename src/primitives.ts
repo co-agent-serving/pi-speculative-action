@@ -120,7 +120,10 @@ export function normalizeLogicalPath(value: string): string {
 	return normalized === "/" || /^[A-Za-z]:\/$/.test(normalized) ? normalized : normalized.replace(/\/$/, "");
 }
 /** Preserve the spelling of a resolved physical path; the backing volume may distinguish case. */
+/** An absolute POSIX path without an empty, `.` or `..` segment, backslash, or trailing slash. */
+const NORMALIZED_POSIX_KEY = /^\/(?:(?!\.{1,2}(?:\/|$))[^/\\]+(?:\/(?!\.{1,2}(?:\/|$))[^/\\]+)*)?$/;
 export function filesystemPathKey(value: string): string {
+	if (path.sep === "/" && NORMALIZED_POSIX_KEY.test(value)) return value;
 	return slash(path.resolve(value));
 }
 /** Windows drive letters never distinguish case; directory names may, so they keep their exact spelling. */
@@ -132,8 +135,12 @@ export function sameFilesystemPath(left: string, right: string): boolean {
 /** An absolute POSIX path without an empty, `.` or `..` segment or a trailing slash: between two, containment is a prefix. */
 const NORMALIZED_ABSOLUTE = /^(?:\/(?!\.{1,2}(?:\/|$))[^/]+)+$/;
 export function relativeFilesystemPath(root: string, target: string): string | undefined {
-	if (path.sep === "/" && NORMALIZED_ABSOLUTE.test(root) && NORMALIZED_ABSOLUTE.test(target))
-		return target === root ? "" : target.startsWith(`${root}/`) ? target.slice(root.length + 1) : undefined;
+	if (path.sep === "/") {
+		if (root === "/" && (target === "/" || NORMALIZED_ABSOLUTE.test(target)))
+			return target === "/" ? "" : target.slice(1);
+		if (NORMALIZED_ABSOLUTE.test(root) && NORMALIZED_ABSOLUTE.test(target))
+			return target === root ? "" : target.startsWith(`${root}/`) ? target.slice(root.length + 1) : undefined;
+	}
 	const resolvedRoot = path.resolve(root);
 	const resolvedTarget = path.resolve(target);
 	const relative = path.relative(resolvedRoot, resolvedTarget);

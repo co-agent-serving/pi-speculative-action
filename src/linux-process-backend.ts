@@ -58,8 +58,8 @@ import {
 	FilesystemReadView,
 	hashExecutableFile,
 	mapFilesystem,
-	openFilesystemReadView,
 	withFilesystemReadView,
+	withRetainedFilesystemReadView,
 	sameFilesystemIdentity,
 	sharedWalk,
 } from "./filesystem-evidence.ts";
@@ -820,31 +820,33 @@ export class LinuxProcessReuseBackend {
 						if (!invocation || !(await this.store.mayHaveCertificates(invocation.shell, request.signal)))
 							return;
 						assertInvocationMatches(invocation, request);
-						const projection = new ExecutionPathProjection({
-							sourceRoot,
-							workspaceRoot: sourceRoot,
+						return await withRetainedFilesystemReadView(async () => {
+							const projection = new ExecutionPathProjection({
+								sourceRoot,
+								workspaceRoot: sourceRoot,
+							});
+							const scheduling = forkedProcessScheduling(await captureProcessScheduling(process.pid));
+							const prototype = (
+								await TimelineInterval.collect(() =>
+									this.topLevelPrototype(invocation, request, projection, undefined, scheduling),
+								)
+							).output;
+							reusableTopLevel = { prototype, scheduling };
+							plan = await this.planPrototype(prototype, projection, acceptProducer, {
+								signal: request.signal,
+							});
+							if (this.disposal || !plan?.certificate.result.exit) return;
+							request.signal?.throwIfAborted();
+							const replay = this.prepareReplay(plan, projection);
+							if (!replay.validate()) return;
+							await replay.commitEffects();
+							committed = true;
+							for (const event of replay.output) request.onData(event.data);
+							TimelineInterval.use(replay.computation.computation);
+							this.add(undefined, "wholeCommandReusedProcessMs", replay.observedMs);
+							this.add(undefined, "wholeCommandHits");
+							return { exitCode: replay.exit.kind === "code" ? replay.exit.code : null };
 						});
-						const scheduling = forkedProcessScheduling(await captureProcessScheduling(process.pid));
-						const prototype = (
-							await TimelineInterval.collect(() =>
-								this.topLevelPrototype(invocation, request, projection, undefined, scheduling),
-							)
-						).output;
-						reusableTopLevel = { prototype, scheduling };
-						plan = await this.planPrototype(prototype, projection, acceptProducer, {
-							signal: request.signal,
-						});
-						if (this.disposal || !plan?.certificate.result.exit) return;
-						request.signal?.throwIfAborted();
-						const replay = this.prepareReplay(plan, projection);
-						if (!replay.validate()) return;
-						await replay.commitEffects();
-						committed = true;
-						for (const event of replay.output) request.onData(event.data);
-						TimelineInterval.use(replay.computation.computation);
-						this.add(undefined, "wholeCommandReusedProcessMs", replay.observedMs);
-						this.add(undefined, "wholeCommandHits");
-						return { exitCode: replay.exit.kind === "code" ? replay.exit.code : null };
 					} catch (error) {
 						this.setError(undefined, `actor_replay:${errorMessage(error)}`);
 						if (committed || isPoisonedEffectCommit(error)) throw error;
@@ -874,47 +876,32 @@ export class LinuxProcessReuseBackend {
 	> {
 		const invocation = options.invocation(request);
 		if (!invocation) return;
+		return withRetainedFilesystemReadView(async () => {
 		const channel = controlledSubcomputeChannel(request.environment);
 		let recording: ReturnType<ReadyBackend["collector"]["open"]> | undefined;
 		let proof: ReturnType<typeof executionDomainProof> | undefined;
 		let output: SpawnOutcome | undefined;
 		let started = false;
-		let actorViewPromise: Promise<FilesystemReadView> | undefined;
-		let actorViewRefs = 0;
-		let actorExecutionDone = false;
 		let actorDepCache: ActorDependencyCaptureCache | undefined;
-		const releaseActorView = async () => {
-			if (!actorExecutionDone || actorViewRefs > 0 || !actorViewPromise) return;
-			const pending = actorViewPromise;
-			actorViewPromise = undefined;
-			actorDepCache = undefined;
-			await pending.then(
-				(view) => view.close(),
-				() => {},
-			);
-		};
+		const actorWorkspaceFiles = new Map<string, BorrowedFileDigest>();
 		const withActorReadView = async <T>(
 			work: (view: FilesystemReadView, cache: ActorDependencyCaptureCache) => Promise<T>,
-		): Promise<T> => {
-			actorViewRefs++;
-			try {
-				const view = await (actorViewPromise ??= openFilesystemReadView().catch((error) => {
-					actorViewPromise = undefined;
-					throw error;
-				}));
-				const cache = (actorDepCache ??= {
-					view,
-					deniedPaths: sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
-					entries: new Map(),
-				});
-				const result = await work(view, cache);
-				await view.verify();
-				return result;
-			} finally {
-				actorViewRefs--;
-				await releaseActorView();
-			}
-		};
+		): Promise<T> =>
+			withFilesystemReadView(undefined, async (view) => {
+				if (!actorDepCache || actorDepCache.view !== view) {
+					actorDepCache = {
+						view,
+						deniedPaths: sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
+						entries: new Map(),
+					};
+				}
+				return work(view, actorDepCache);
+			});
+		await using files = this.fileInputs(
+			options.sourceRoot,
+			request.signal ?? this.store.signal,
+			this.observations.getStore()?.inputs,
+		);
 		try {
 			assertInvocationMatches(invocation, request);
 			const ready = await this.resolveReady();
@@ -949,6 +936,7 @@ export class LinuxProcessReuseBackend {
 				const boundary = await this.heldBoundary();
 				const native = this.nativeObservation(options.sourceRoot, this.observations.getStore()?.scope, request.signal);
 				const dispatcherExecutable = await realpath(ready.dispatcher).catch(() => ready.dispatcher);
+				const collectorExecutable = await realpath(command[0]!).catch(() => command[0]!);
 				const shellExecutable = await realpath(invocation.shell).catch(() => invocation.shell);
 				let rootPid: number | undefined;
 				let rootShellContinued = false;
@@ -985,12 +973,32 @@ export class LinuxProcessReuseBackend {
 								const childExit = { kind: "code" as const, code: terminal.result >> 8 };
 								const childInterval = new TimelineInterval(clock.startedAt, clock.completedAt);
 								if (canPublishActorObservation(observed)) {
-									await withActorReadView((view, cache) =>
-										this.publishActorProcess(
+									await withActorReadView(async (view, cache) => {
+										const hasChildWorkspaceInputs =
+											Boolean(files) &&
+											observed.paths.some(
+												(input) =>
+													input.role !== "metadata" &&
+													!input.lookupFailure &&
+													pathContains(options.sourceRoot, input.path),
+											);
+										const childFiles = hasChildWorkspaceInputs
+											? await this.captureActorFiles(
+													observed,
+													options.sourceRoot,
+													files!,
+													proof!,
+													true,
+													view,
+													actorWorkspaceFiles,
+													false,
+												)
+											: undefined;
+										await this.publishActorProcess(
 											child, observed, childExit, childInterval, proof!, request.signal, channel,
-											undefined, false, view, cache,
-										),
-									);
+											childFiles, false, view, cache,
+										);
+									});
 								} else {
 									await this.publishActorProcess(
 										child, observed, childExit, childInterval, proof!, request.signal, channel,
@@ -1014,7 +1022,7 @@ export class LinuxProcessReuseBackend {
 								} catch {
 									exe = undefined;
 								}
-								if (exe === dispatcherExecutable) return { kind: "continue" };
+								if (exe === dispatcherExecutable || exe === collectorExecutable) return { kind: "continue" };
 								if (exe === shellExecutable) {
 									rootShellContinued = true;
 									return { kind: "continue" };
@@ -1071,9 +1079,6 @@ export class LinuxProcessReuseBackend {
 			});
 			if (canAdopt) observation = verifyProcessOutput(observation, output.output);
 			if (channel) observation = await channel.observe(observation);
-			await using files = this.fileInputs(
-				options.sourceRoot, request.signal ?? this.store.signal, this.observations.getStore()?.inputs,
-			);
 			const willAttemptPublish =
 				canAdopt &&
 				Boolean(prototype) &&
@@ -1082,13 +1087,23 @@ export class LinuxProcessReuseBackend {
 			const canPublishProcess = willAttemptPublish && canPublishActorObservation(observation);
 			const hasWorkspaceInputs =
 				Boolean(files) &&
-				observation.paths.some(
-					(input) => input.role !== "metadata" && !input.lookupFailure && pathContains(options.sourceRoot, input.path),
-				);
+				(actorWorkspaceFiles.size > 0 ||
+					observation.paths.some(
+						(input) => input.role !== "metadata" && !input.lookupFailure && pathContains(options.sourceRoot, input.path),
+					));
 			if (hasWorkspaceInputs || canPublishProcess) {
 				await withActorReadView(async (view, cache) => {
 					const workspaceFiles = hasWorkspaceInputs
-						? await this.captureActorFiles(observation, options.sourceRoot, files!, proof!, canPublishProcess, view)
+						? await this.captureActorFiles(
+								observation,
+								options.sourceRoot,
+								files!,
+								proof!,
+								canPublishProcess,
+								view,
+								actorWorkspaceFiles,
+								true,
+							)
 						: undefined;
 					if (willAttemptPublish)
 						await this.publishActorProcess(
@@ -1122,12 +1137,12 @@ export class LinuxProcessReuseBackend {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
 			if (started && !output) throw error;
 		} finally {
-			actorExecutionDone = true;
-			await releaseActorView();
+			actorDepCache = undefined;
 			proof?.close();
 			recording?.close();
 		}
 		return output ? { exitCode: output.code } : undefined;
+		});
 	}
 	private async publishActorProcess(
 		prototype: ExecPrototype,
@@ -1197,61 +1212,71 @@ export class LinuxProcessReuseBackend {
 		proof: ReturnType<typeof executionDomainProof>,
 		sealDependencies = true,
 		readView?: FilesystemReadView,
+		existing?: Map<string, BorrowedFileDigest>,
+		publish = true,
 	) {
 		const captured = new Map<string, BorrowedFileDigest>();
 		const denied = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
 		const inputs = observation.paths.filter((input) => input.role !== "metadata" && !input.lookupFailure && pathContains(root, input.path));
-		if (!inputs.length) return captured;
 		return withFilesystemReadView(readView, async (view) => {
-			const named = await mapFilesystem(inputs, async (input) => {
-				try {
-					const { stat, resolvedPath } = await view.statWithPath(input.path, true);
-					const target = resolvedPath ?? (await view.realpath(input.path));
-					if (!pathContains(root, target) || denied.some((dir) => pathContains(dir, target))) return;
-					if (stat.isFile() && stat.size <= BigInt(speculativeConfig().filesystem.maxReadBytes))
-						return { target, stat, role: input.role as DependencyRole };
-				} catch { this.store.signal.throwIfAborted(); }
-			}, this.store.signal);
-			const seen = new Set<string>();
-			const unique = named.filter((item): item is NonNullable<typeof item> => {
-				if (!item || seen.has(item.target)) return false;
-				seen.add(item.target);
-				return true;
-			});
-			let budget = files.remainingBytes;
-			let coldBudget = speculativeConfig().processReuse.maxActorFileInputs;
-			const values = await mapFilesystem(unique, async ({ target, stat, role }) => {
-				try {
-					let file: BorrowedFileDigest | undefined = await files.borrowDigest(target, stat, files.contents, view);
-					if (!file) {
-						const bytes = Number(stat.size);
-						if (coldBudget <= 0 || bytes > budget) return;
-						coldBudget--;
-						budget -= bytes;
-						file = await captureFileContent(target, bytes, files.contents, { stat, realPath: target, view });
-					}
-					const digest = file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest);
-					const dependency = { kind: "file", path: target, role, contentDigest: digest } as const;
-					return { target, file, dependency };
-				} catch { this.store.signal.throwIfAborted(); }
-			}, this.store.signal);
-			const candidates = values.filter((item): item is NonNullable<typeof item> => item !== undefined);
-			for (const { target, file } of candidates) files.remember(target, file);
-			if (sealDependencies) {
-				// Isolate changes without repeating every pathname walk for a single racing file.
-				const admit = (group: typeof candidates) => {
-					if (!group.length) return;
-					if (proof.seal(group.map((item) => item.dependency), (name) => name)()) {
-						for (const { target, file } of group) captured.set(target, file);
-					} else if (group.length > 1) {
-						const middle = Math.ceil(group.length / 2);
-						admit(group.slice(0, middle));
-						admit(group.slice(middle));
-					}
-				};
-				admit(candidates);
+			if (inputs.length) {
+				const named = await mapFilesystem(inputs, async (input) => {
+					try {
+						const { stat, resolvedPath } = await view.statWithPath(input.path, true);
+						const target = resolvedPath ?? (await view.realpath(input.path));
+						if (!pathContains(root, target) || denied.some((dir) => pathContains(dir, target))) return;
+						if (stat.isFile() && stat.size <= BigInt(speculativeConfig().filesystem.maxReadBytes))
+							return { target, stat, role: input.role as DependencyRole };
+					} catch { this.store.signal.throwIfAborted(); }
+				}, this.store.signal);
+				const seen = new Set<string>();
+				const unique = named.filter((item): item is NonNullable<typeof item> => {
+					if (!item || seen.has(item.target)) return false;
+					seen.add(item.target);
+					return true;
+				});
+				let budget = files.remainingBytes;
+				let coldBudget = speculativeConfig().processReuse.maxActorFileInputs;
+				const values = await mapFilesystem(unique, async ({ target, stat, role }) => {
+					try {
+						const prior = existing?.get(target);
+						let file: BorrowedFileDigest | undefined =
+							prior && sameFilesystemIdentity(stat, prior.stat)
+								? prior
+								: await files.borrowDigest(target, stat, files.contents, view);
+						if (!file) {
+							const bytes = Number(stat.size);
+							if (coldBudget <= 0 || bytes > budget) return;
+							coldBudget--;
+							budget -= bytes;
+							file = await captureFileContent(target, bytes, files.contents, { stat, realPath: target, view });
+						}
+						const digest = file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest);
+						const dependency = { kind: "file", path: target, role, contentDigest: digest } as const;
+						return { target, file, dependency };
+					} catch { this.store.signal.throwIfAborted(); }
+				}, this.store.signal);
+				const candidates = values.filter((item): item is NonNullable<typeof item> => item !== undefined);
+				for (const { target, file } of candidates) {
+					files.remember(target, file);
+					existing?.set(target, file);
+				}
+				if (sealDependencies) {
+					// Isolate changes without repeating every pathname walk for a single racing file.
+					const admit = (group: typeof candidates) => {
+						if (!group.length) return;
+						if (proof.seal(group.map((item) => item.dependency), (name) => name)()) {
+							for (const { target, file } of group) captured.set(target, file);
+						} else if (group.length > 1) {
+							const middle = Math.ceil(group.length / 2);
+							admit(group.slice(0, middle));
+							admit(group.slice(middle));
+						}
+					};
+					admit(candidates);
+				}
 			}
-			await this.publishFileInputs(files, undefined, view);
+			if (publish) await this.publishFileInputs(files, undefined, view);
 			return captured;
 		});
 	}

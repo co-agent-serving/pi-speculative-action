@@ -533,6 +533,40 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			let handle: FilesystemObjectHandle | undefined;
 			let snapshot: FileHandle | undefined;
 			try {
+				if (process.platform === "linux" && !supplied && pin && reference.size <= ARTIFACT_BLOCK_BYTES) {
+					const fastBytes = await withFilesystemReadView(undefined, (view) =>
+						readOptionalFast(this.cas.artifactPath(reference.digest), reference.size, view),
+					);
+					signal?.throwIfAborted();
+					if (!fastBytes) return false;
+					if (fastBytes.length !== reference.size)
+						throw new Error("artifact integrity check failed: length");
+					if (sha256Digest(fastBytes) !== reference.digest)
+						throw new Error(`artifact integrity check failed for ${reference.digest}`);
+					const sealed = await createSealedArtifactImage(fastBytes);
+					handle = sealed.handle;
+					signal?.throwIfAborted();
+					if (this.values.has(reference.digest)) {
+						if (!this.has(reference)) throw new Error("conflicting artifact size");
+						return true;
+					}
+					this.checkBudget(reference);
+					const object = new FilesystemObjectLease(handle, sealed.stat, true);
+					this.descriptors++;
+					if (reservedDescriptor) {
+						this.pendingDescriptors--;
+						reservedDescriptor = false;
+					}
+					this.values.set(reference.digest, {
+						reference: Object.freeze({ ...reference }),
+						object,
+						inMemory: true,
+						owners: 1,
+					});
+					this.storedBytes += reference.size;
+					handle = undefined;
+					return true;
+				}
 				let image =
 					supplied && "bytes" in supplied
 						? Buffer.from(supplied.bytes)

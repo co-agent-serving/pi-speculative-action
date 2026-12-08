@@ -95,6 +95,7 @@ import {
 	sharedWalk,
 	FILESYSTEM_METADATA_FIELDS as SNAPSHOT_METADATA_FIELDS,
 	withFilesystemReadView,
+	withRetainedFilesystemReadView,
 } from "./filesystem-evidence.ts";
 import type { LinuxOverlayfsOptions } from "./linux-overlayfs.ts";
 import { LinuxOverlayfsCapabilityRegistry, mountLinuxOverlayfs } from "./linux-overlayfs.ts";
@@ -2399,6 +2400,7 @@ export class WorkspaceSandboxService {
 				resolvedDriver.driver,
 				options,
 				async (workspace) => {
+					const runCapture = async () => {
 					options.signal?.throwIfAborted();
 					const before = parent
 						? await captureSandboxStructure(workspace, true, options.signal)
@@ -2435,6 +2437,10 @@ export class WorkspaceSandboxService {
 						executionMetrics: { ...options.executionMetrics?.() },
 						dispose: retainWorkspaceChanges([...changes, ...ancestors]),
 					});
+					};
+					return resolvedDriver.driver === "in_memory"
+						? withRetainedFilesystemReadView(runCapture)
+						: runCapture();
 				},
 				parent,
 				processDirectories,
