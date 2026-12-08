@@ -118,6 +118,8 @@ export interface ActorProbeSnapshot extends Readonly<
 }
 export interface ActorProbeSchedule {
 	readonly maxAttempts: number;
+	/** Non-empty Actor stream updates required before the first fork (0 enables pre-stream probing). */
+	readonly initialStreamUpdates?: number;
 	/** Non-empty Actor stream updates required between sidecar retries. */
 	readonly retryStreamUpdates: number;
 	/** Fewer updates suffice at a sentence end; a finished thought needs one. */
@@ -125,6 +127,7 @@ export interface ActorProbeSchedule {
 }
 export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 	maxAttempts: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkMaxAttempts,
+	initialStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkInitialStreamUpdates,
 	retryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkRetryStreamUpdates,
 	boundaryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkBoundaryStreamUpdates,
 });
@@ -169,7 +172,9 @@ export class ActorForkPlanSource {
 			...(typeof this.configuration === "function" ? this.configuration() : this.configuration),
 		};
 		for (const [field, value] of Object.entries(normalized)) {
-			if (!isSafeCount(value, 1)) throw new Error(`${field} must be a positive integer`);
+			const min = field === "initialStreamUpdates" ? 0 : 1;
+			if (!isSafeCount(value, min))
+				throw new Error(`${field} must be a ${min === 0 ? "non-negative" : "positive"} integer`);
 		}
 		return Object.freeze(normalized);
 	}
@@ -222,10 +227,11 @@ export class ActorForkPlanSource {
 	};
 	startTurn(turnID: string, reuseFeedback?: unknown): void {
 		this.closeTurn(turnID);
+		const schedule = this.schedule;
 		const { promise, resolve } = Promise.withResolvers<readonly ActorForkActionBatch[]>();
 		const { promise: settled, resolve: resolveSettled } = Promise.withResolvers<void>();
 		this.pending.set(turnID, {
-			schedule: this.schedule,
+			schedule,
 			reuseFeedback,
 			promise,
 			resolve,
@@ -242,7 +248,7 @@ export class ActorForkPlanSource {
 			attempts: 0,
 			lastProbeOutputChunks: 0,
 			lastIntentProbeChunks: -Infinity,
-			retryAt: 1,
+			retryAt: schedule.initialStreamUpdates ?? 1,
 			boundaryReady: false,
 			boundaryProbed: false,
 			stopped: false,
@@ -263,7 +269,8 @@ export class ActorForkPlanSource {
 				pending.boundaryReady = true;
 				if (
 					pending.phase === "probing" &&
-					pending.outputChunks - pending.lastProbeOutputChunks >= pending.schedule.retryStreamUpdates
+					pending.outputChunks - pending.lastProbeOutputChunks >=
+						Math.min(8, pending.schedule.retryStreamUpdates)
 				) {
 					pending.probeController?.abort();
 					pending.probeController = undefined;
@@ -606,6 +613,7 @@ export class SelfSpeculationCoordinator {
 				const settings = this.active?.settings ?? this.settings();
 				return {
 					maxAttempts: settings.forkMaxAttempts,
+					initialStreamUpdates: settings.forkInitialStreamUpdates,
 					retryStreamUpdates: settings.forkRetryStreamUpdates,
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,
 				};
@@ -635,7 +643,9 @@ export class SelfSpeculationCoordinator {
 			actorContext: context,
 			settings,
 			candidates,
-			dirty: candidates.size > 0,
+			dirty: [...candidates.values()].some(
+				(candidate) => settings.forkTransport === "drafter" || hasExternalCandidateSource(candidate),
+			),
 			actorActionKeys: new Set(),
 			forkCandidateKeys: new Set(),
 			agreedForkKeys: new Set(),
@@ -657,6 +667,7 @@ export class SelfSpeculationCoordinator {
 		state.providerPayload = cloneSerializable(payload);
 		this.actorForkPlanSource.bindActorRequest(state.turnID);
 		this.scheduleFlush(state);
+		this.schedulePreStreamProbe(state);
 		// Only the runtime exposing the control plane accepts these fields; hosted APIs reject unknown ones.
 		return settings.forkTransport !== "drafter" &&
 			this.capabilities.get(controlPlaneKey(settings))?.provider !== false &&
@@ -691,8 +702,10 @@ export class SelfSpeculationCoordinator {
 			this.reconcileForkMatches(state);
 		}
 		if (candidates !== state?.candidates || !state) return;
-		state.dirty = true;
-		this.scheduleFlush(state);
+		if (state.settings.forkTransport === "drafter" || hasExternalCandidateSource(record)) {
+			state.dirty = true;
+			this.scheduleFlush(state);
+		}
 	}
 	private mergeCandidate(
 		candidates: Map<string, CandidateRecord>,
@@ -755,6 +768,22 @@ export class SelfSpeculationCoordinator {
 	finishActorOutput(): void {
 		if (this.active) this.actorForkPlanSource.finishActorStream(this.active.turnID);
 	}
+	private schedulePreStreamProbe(state: TurnState): void {
+		const settings = state.settings;
+		if (
+			!settings.forkEnabled ||
+			settings.forkTransport !== "sidecar" ||
+			settings.forkInitialStreamUpdates !== 0 ||
+			!state.requestID ||
+			state.forkTask ||
+			this.active !== state
+		)
+			return;
+		if (this.capabilities.get(controlPlaneKey(settings))?.fork !== true) return;
+		queueMicrotask(() => {
+			if (this.active === state && !state.forkTask && state.requestID) this.scheduleActorProbe(state);
+		});
+	}
 	private scheduleActorProbe(state: TurnState, snapshot?: ActorProbeSnapshot): void {
 		if (
 			this.active !== state ||
@@ -802,7 +831,12 @@ export class SelfSpeculationCoordinator {
 								chunk_count: probe.outputChunks,
 								output_chunk_count: probe.outputChunks,
 							},
-							options: forkPayload(settings),
+							options: {
+								...forkPayload(settings),
+								...(reusePrewarmed && probe.outputChunks === 0
+									? { prewarm_wait_ms: Math.min(500, settings.timeoutMs) }
+									: {}),
+							},
 						},
 						settings,
 						signal,
@@ -1046,7 +1080,11 @@ export class SelfSpeculationCoordinator {
 		while (state.dirty && state.requestID) {
 			state.dirty = false;
 			const settings = state.settings;
-			const candidates = rankedCandidates(state.candidates.values(), (candidate) =>
+			const eligible =
+				settings.forkTransport === "drafter"
+					? state.candidates.values()
+					: [...state.candidates.values()].filter(hasExternalCandidateSource);
+			const candidates = rankedCandidates(eligible, (candidate) =>
 				this.candidateCalibration(state, candidate),
 			).slice(0, settings.maxCandidates);
 			if (!candidates.length) continue;
@@ -1172,20 +1210,21 @@ export class SelfSpeculationCoordinator {
 			.then(async (response) => {
 				const body = response.ok ? record(await response.json()) : undefined;
 				const declared = record(body?.capabilities);
-				if (declared)
-					this.capabilities.set(
-						key,
-						{
-							...Object.fromEntries(
-								(["fork", "candidates", "logprobs", "provider"] as const).map((name) => [
-									name,
-									declared[name] === true,
-								]),
-							),
-							cachedContext: body?.cached_context === true,
-							prewarmedContext: body?.prewarmed_context === true,
-						},
-					);
+				if (declared) {
+					const negotiated: ControlPlaneCapabilities = {
+						...Object.fromEntries(
+							(["fork", "candidates", "logprobs", "provider"] as const).map((name) => [
+								name,
+								declared[name] === true,
+							]),
+						),
+						cachedContext: body?.cached_context === true,
+						prewarmedContext: body?.prewarmed_context === true,
+					};
+					this.capabilities.set(key, negotiated);
+					if (negotiated.fork === true && this.active && controlPlaneKey(this.active.settings) === key)
+						this.schedulePreStreamProbe(this.active);
+				}
 			})
 			.catch(() => undefined);
 		this.background.track(task);
@@ -1286,6 +1325,10 @@ function candidatePayload(
 			empirical_probability: candidate.empiricalProbability,
 		},
 	};
+}
+function hasExternalCandidateSource(candidate: CandidateRecord): boolean {
+	for (const source of candidate.sources) if (source !== "self-speculation") return true;
+	return false;
 }
 function rankedCandidates(
 	candidates: Iterable<CandidateRecord>,

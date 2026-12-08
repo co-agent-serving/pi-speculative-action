@@ -568,3 +568,85 @@ test("reuses prewarmed context on attempt 1 with max_calls=1, falls back on 422,
 		await roots.dispose();
 	}
 });
+
+test("fires 0-chunk pre-stream fork after decorateActorPayload and skips self-speculation-only /candidates echo", async () => {
+	const forkBodies: Record<string, unknown>[] = [];
+	const candidateBodies: Record<string, unknown>[] = [];
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(JSON.stringify({
+				capabilities: { fork: true, candidates: true, logprobs: true, provider: true },
+				cached_context: true,
+				prewarmed_context: true,
+			}));
+			return;
+		}
+		if (request.path === defaults.candidatePath) {
+			candidateBodies.push(request.body);
+			response.end("{}");
+			return;
+		}
+		if (request.path === defaults.forkPath) {
+			forkBodies.push(request.body);
+			response.end(forkReply("prestream.txt", 0.96));
+			return;
+		}
+		response.end("{}");
+	});
+	const roots = temporaryDirectories("pi-sidecar-prestream-");
+	const cwd = await roots.create();
+	const settings = normalizeSelfSpeculationSettings({
+		enabled: true,
+		endpoint: http.endpoint,
+		forkTransport: "sidecar",
+		forkMaxAttempts: 4,
+		forkInitialStreamUpdates: 0,
+		forkRetryStreamUpdates: 2,
+	});
+	const coordinator = new SelfSpeculationCoordinator({
+		settings: () => settings,
+		requestID: () => "req-prestream",
+	});
+	const host = systemHost(
+		cwd,
+		[createReadTool(cwd)],
+		{ actorForkPlanSource: coordinator.actorForkPlanSource },
+		{ selfSpeculation: settings },
+	);
+	try {
+		await writeFile(path.join(cwd, "prestream.txt"), "prestream contents");
+		const sameOriginModel = { ...testModel("actor"), baseUrl: `${http.endpoint}/v1` };
+		coordinator.startTurn("t1", sameOriginModel, { messages: [] }, 1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		await host.start("t1");
+		const payload = { model: "actor", messages: [{ role: "user", content: "read prestream" }] };
+		coordinator.decorateActorPayload(payload);
+		// Without any observeActorOutput delta, 0-chunk pre-stream fork must launch automatically.
+		await expect.poll(() => forkBodies.length).toBe(1);
+		expect(forkBodies[0]!.context).toEqual({});
+		expect((forkBodies[0]!.snapshot as Record<string, unknown>).output_chunk_count).toBe(0);
+		expect((forkBodies[0]!.options as Record<string, unknown>).prewarm_wait_ms).toBeGreaterThan(0);
+		await host.ready(["prestream.txt"], "self-speculation");
+		// Adding a self-speculation-only candidate must NOT echo back to /candidates.
+		const input = { path: "prestream.txt" };
+		coordinator.addCandidate({
+			sessionID: "session", turnID: "t1", tool: "read", source: "self-speculation",
+			actionID: "0:fork", proposalID: "p1", targetDecision: 1, lastDecision: 1, input,
+			predictedAction: PI_ACTION_SEMANTICS.buildKey("read", input, cwd)!,
+		});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(candidateBodies.length).toBe(0);
+		// Adding an external candidate (e.g. pattern_aware) MUST still submit to /candidates.
+		coordinator.addCandidate({
+			sessionID: "session", turnID: "t1", tool: "read", source: "pattern_aware",
+			actionID: "pa-1", proposalID: "p2", targetDecision: 1, lastDecision: 1, input,
+			predictedAction: PI_ACTION_SEMANTICS.buildKey("read", input, cwd)!,
+		});
+		await expect.poll(() => candidateBodies.length).toBe(1);
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await Promise.all([host.dispose(), coordinator.dispose()]);
+		await roots.dispose();
+	}
+});
