@@ -465,37 +465,65 @@ export function classifyObservedSpecialPath(
 	return undefined;
 }
 
+export interface SymlinkPrefixInspection {
+	readonly links: DynamicDependency[];
+	readonly leaf?: {
+		readonly stat: BigIntStats | null;
+		readonly resolvedPath?: string;
+	};
+}
+
 export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPaths: readonly string[]) {
-	const prefixes = new Map<string, Promise<DynamicDependency | undefined>>();
-	const symlinkAt = (prefix: string) => {
+	type PrefixEntry = {
+		readonly stat: BigIntStats | null;
+		readonly resolvedPath?: string;
+		readonly link?: DynamicDependency;
+		readonly resolvedLink?: string;
+	};
+	const prefixes = new Map<string, Promise<PrefixEntry>>();
+	const probeAt = (prefix: string): Promise<PrefixEntry> => {
 		let pending = prefixes.get(prefix);
 		if (!pending)
 			prefixes.set(
 				prefix,
 				(pending = view
-					.stat(prefix, false)
+					.statWithPath(prefix, false)
 					.catch(ignoreMissing)
-					.then((info) =>
-						info?.isSymbolicLink() ? captureSymlinkDependency(prefix, prefix, view) : info && undefined,
-					)),
+					.then(async (result): Promise<PrefixEntry> => {
+						if (!result) return { stat: null };
+						if (result.stat.isSymbolicLink()) {
+							const [link, resolvedLink] = await Promise.all([
+								captureSymlinkDependency(prefix, prefix, view),
+								view.realpath(prefix).catch(ignoreMissing),
+							]);
+							return { stat: result.stat, resolvedPath: result.resolvedPath, link, resolvedLink };
+						}
+						return { stat: result.stat, resolvedPath: result.resolvedPath };
+					})),
 			);
 		return pending;
 	};
-	return async (observedPathname: string): Promise<DynamicDependency[]> => {
+	const inspect = async (observedPathname: string): Promise<SymlinkPrefixInspection> => {
 		const links: DynamicDependency[] = [];
 		let prefix = path.parse(observedPathname).root;
+		let leaf: PrefixEntry | undefined;
 		for (const segment of observedPathname.slice(prefix.length).split(path.sep).filter(Boolean)) {
 			prefix = path.join(prefix, segment);
-			const link = await symlinkAt(prefix);
-			if (link) {
-				const resolved = await view.realpath(prefix).catch(ignoreMissing);
-				if (resolved && deniedPaths.some((denied) => pathContains(denied, resolved)))
-					throw new Error(`actor_denied_input:${resolved}`);
-				links.push(link);
+			const entry = await probeAt(prefix);
+			leaf = entry;
+			if (entry.link) {
+				if (entry.resolvedLink && deniedPaths.some((denied) => pathContains(denied, entry.resolvedLink!)))
+					throw new Error(`actor_denied_input:${entry.resolvedLink}`);
+				links.push(entry.link);
 			}
 		}
-		return links;
+		return {
+			links,
+			leaf: leaf ? { stat: leaf.stat, resolvedPath: leaf.resolvedPath } : undefined,
+		};
 	};
+	const collect = async (observedPathname: string): Promise<DynamicDependency[]> => (await inspect(observedPathname)).links;
+	return Object.assign(collect, { inspect });
 }
 
 export function sensitivePaths(storeRoot: string, additional: readonly string[] | undefined) {

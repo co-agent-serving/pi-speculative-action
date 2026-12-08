@@ -1,6 +1,8 @@
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
+import { createBashTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
+import { fauxText } from "@earendil-works/pi-ai";
+import { createActorForkPlanSource } from "../src/self-speculation.ts";
 import { afterEach, expect, test } from "vitest";
 import type { AgentExecutionWorld } from "../src/agent-execution-world.ts";
 import { resourceWorld, systemHost, expectHiddenCompute } from "./agent-system-fixture.ts";
@@ -14,6 +16,7 @@ import {
 } from "../src/linux-process-world.ts";
 import {
 	registerExecutionWorld,
+	UNRESTRICTED_PROCESS_EFFECTS,
 	WORKSPACE_PATH_MUTATION_EFFECTS,
 	type ExecutionWorldEntry,
 } from "../src/execution-world.ts";
@@ -262,4 +265,120 @@ test("qualified providers pin their methods and reject routes after stale inputs
 	await host.dispose();
 	await world.dispose();
 	expect(disposed).toBe(1);
+});
+
+test("reconcileActorOutput cancels unmatched running unbounded predictions while preserving matched and observation runs", async () => {
+	const cwd = await directories.create();
+	await writeFile(path.join(cwd, "keep.txt"), "keep\n");
+	const release = gated();
+	const started = new Map<string, AbortSignal>();
+	let allStarted!: () => void;
+	const ready = new Promise<void>((resolve) => {
+		allStarted = resolve;
+	});
+	const markStarted = (key: string, signal: AbortSignal) => {
+		started.set(key, signal);
+		if (started.size === 3) allStarted();
+	};
+	const backend = "mock-unbounded-reconcile";
+	const unboundedWorld = registerExecutionWorld<AgentExecutionWorld>(
+		{
+			id: backend,
+			scope: "runtime",
+			isolation: "runtime_sandbox",
+			speculation: {
+				capabilities: UNRESTRICTED_PROCESS_EFFECTS.capabilities,
+				execute: async ({ action, args, signal }) => {
+					const command = String((args as { command?: string }).command ?? "");
+					markStarted(`bash:${command}`, signal);
+					await new Promise<void>((resolve, reject) => {
+						if (signal.aborted) {
+							reject(signal.reason ?? new Error("aborted"));
+							return;
+						}
+						const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", onAbort, { once: true });
+						void release.wait().then(() => {
+							signal.removeEventListener("abort", onAbort);
+							resolve();
+						});
+					});
+					const output = { isError: false, result: { content: [fauxText(`ran:${command}`)], details: {} } };
+					return {
+						backend,
+						output,
+						resources: [],
+						capturedBytes: 0,
+						executionMetrics: {},
+						compatibility: { status: "compatible", backend, executionFingerprint: action.executionFingerprint },
+						validate: async () => ({ status: "valid", metrics: zeroValidationMetrics() }),
+						commit: async () => output,
+						dispose: () => {},
+					};
+				},
+			},
+		},
+		{
+			operations: ["speculation"],
+			verify: async () => ({ fingerprint: backend, externalEffects: "excluded" }),
+		},
+	);
+	const baseResource = resourceWorld();
+	const gatedResource: AgentExecutionWorld = {
+		...baseResource,
+		speculation: {
+			...baseResource.speculation!,
+			execute: async (context) => {
+				markStarted(`read:${String((context.args as { path?: string }).path ?? "")}`, context.signal);
+				await release.wait();
+				return baseResource.speculation!.execute(context);
+			},
+		},
+	};
+	const tools = [createBashTool(cwd), createReadTool(cwd)];
+	const forkSource = createActorForkPlanSource();
+	await using f = systemHost(
+		cwd,
+		tools,
+		{
+			executionWorlds: [unboundedWorld, gatedResource],
+			actorForkPlanSource: forkSource,
+		},
+		{
+			drafterEnabled: false,
+			maxConcurrentActions: 4,
+			selfSpeculation: {
+				enabled: true,
+				forkEnabled: true,
+				forkActionEnabled: true,
+				forkTransport: "sidecar",
+			},
+		},
+	);
+	try {
+		forkSource.startTurn("turn-1");
+		await f.start("turn-1");
+		forkSource.publish("turn-1", [
+			{
+				id: "batch-1",
+				calls: [
+					{ id: "c-miss", index: 0, tool: "bash", input: { command: "echo miss" } },
+					{ id: "c-hit", index: 1, tool: "bash", input: { command: "echo hit" } },
+					{ id: "c-read", index: 2, tool: "read", input: { path: "keep.txt" } },
+				],
+			},
+		]);
+		await ready;
+		await f.host.reconcileActorOutput!("turn-1", [{ tool: "bash", args: { command: "echo hit" } }], tools);
+		await expect.poll(() => started.get("bash:echo miss")?.aborted).toBe(true);
+		expect(started.get("bash:echo hit")?.aborted).toBe(false);
+		expect(started.get("read:keep.txt")?.aborted).toBe(false);
+		release.release();
+		await expect.poll(() => f.completed().some((event) => event.candidate.tool === "bash")).toBe(true);
+		expect(textOutput(await f.execute("bash", { command: "echo hit" }))).toBe("ran:echo hit");
+		expect(f.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "exact" } });
+		await f.finish();
+	} finally {
+		release.release();
+	}
 });

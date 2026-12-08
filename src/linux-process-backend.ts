@@ -882,23 +882,32 @@ export class LinuxProcessReuseBackend {
 		let actorViewPromise: Promise<FilesystemReadView> | undefined;
 		let actorViewRefs = 0;
 		let actorExecutionDone = false;
+		let actorDepCache: ActorDependencyCaptureCache | undefined;
 		const releaseActorView = async () => {
 			if (!actorExecutionDone || actorViewRefs > 0 || !actorViewPromise) return;
 			const pending = actorViewPromise;
 			actorViewPromise = undefined;
+			actorDepCache = undefined;
 			await pending.then(
 				(view) => view.close(),
 				() => {},
 			);
 		};
-		const withActorReadView = async <T>(work: (view: FilesystemReadView) => Promise<T>): Promise<T> => {
+		const withActorReadView = async <T>(
+			work: (view: FilesystemReadView, cache: ActorDependencyCaptureCache) => Promise<T>,
+		): Promise<T> => {
 			actorViewRefs++;
 			try {
 				const view = await (actorViewPromise ??= openFilesystemReadView().catch((error) => {
 					actorViewPromise = undefined;
 					throw error;
 				}));
-				const result = await work(view);
+				const cache = (actorDepCache ??= {
+					view,
+					deniedPaths: sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
+					entries: new Map(),
+				});
+				const result = await work(view, cache);
 				await view.verify();
 				return result;
 			} finally {
@@ -976,10 +985,10 @@ export class LinuxProcessReuseBackend {
 								const childExit = { kind: "code" as const, code: terminal.result >> 8 };
 								const childInterval = new TimelineInterval(clock.startedAt, clock.completedAt);
 								if (canPublishActorObservation(observed)) {
-									await withActorReadView((view) =>
+									await withActorReadView((view, cache) =>
 										this.publishActorProcess(
 											child, observed, childExit, childInterval, proof!, request.signal, channel,
-											undefined, false, view,
+											undefined, false, view, cache,
 										),
 									);
 								} else {
@@ -1077,7 +1086,7 @@ export class LinuxProcessReuseBackend {
 					(input) => input.role !== "metadata" && !input.lookupFailure && pathContains(options.sourceRoot, input.path),
 				);
 			if (hasWorkspaceInputs || canPublishProcess) {
-				await withActorReadView(async (view) => {
+				await withActorReadView(async (view, cache) => {
 					const workspaceFiles = hasWorkspaceInputs
 						? await this.captureActorFiles(observation, options.sourceRoot, files!, proof!, canPublishProcess, view)
 						: undefined;
@@ -1093,6 +1102,7 @@ export class LinuxProcessReuseBackend {
 							workspaceFiles,
 							true,
 							view,
+							cache,
 						);
 				});
 			} else if (willAttemptPublish) {
@@ -1130,6 +1140,7 @@ export class LinuxProcessReuseBackend {
 		files?: ReadonlyMap<string, BorrowedFileDigest>,
 		whole = false,
 		readView?: FilesystemReadView,
+		depCache?: ActorDependencyCaptureCache,
 	) {
 		if (!speculativeConfig().processReuse.persistCompletedCertificates) return;
 		const reasons = actorUnpublishedReasons(observation);
@@ -1143,6 +1154,7 @@ export class LinuxProcessReuseBackend {
 			signal,
 			files,
 			readView,
+			depCache,
 		);
 		const lateTaints = taints.filter((taint) => !acceptedReplayTaints().includes(taint));
 		if (lateTaints.length) {
@@ -4609,12 +4621,19 @@ function canPublishActorObservation(observation: ExecutionObservation): boolean 
 		actorUnpublishedReasons(observation).length === 0
 	);
 }
+interface ActorDependencyCaptureCache {
+	readonly view: FilesystemReadView;
+	readonly deniedPaths: readonly string[];
+	symlinkCollector?: ReturnType<typeof createSymlinkPrefixCollector>;
+	readonly entries: Map<string, Promise<readonly DynamicDependency[]>>;
+}
 async function captureActorDependencies(
 	observation: ExecutionObservation,
 	deniedPaths: readonly string[],
 	signal?: AbortSignal,
 	files?: ReadonlyMap<string, BorrowedFileDigest>,
 	readView?: FilesystemReadView,
+	depCache?: ActorDependencyCaptureCache,
 ): Promise<{ dependencies: DynamicDependency[]; taints: ProvenanceTaint[] }> {
 	const dependencies = new Map<string, DynamicDependency>();
 	const taints = new Set<ProvenanceTaint>(observation.taints);
@@ -4626,8 +4645,12 @@ async function captureActorDependencies(
 			if (merged === "conflict") throw new Error(`actor_dependency_conflict:${key}`);
 			dependencies.set(key, merged);
 		};
-		const collectSymlinkPrefixes = createSymlinkPrefixCollector(view, deniedPaths);
-		const relevant: ExecutionObservation["paths"][number][] = [];
+		const sharedCache = depCache && depCache.view === view ? depCache : undefined;
+		const collectSymlinkPrefixes =
+			sharedCache
+				? (sharedCache.symlinkCollector ??= createSymlinkPrefixCollector(view, sharedCache.deniedPaths))
+				: createSymlinkPrefixCollector(view, deniedPaths);
+		const relevant: Array<{ input: ExecutionObservation["paths"][number]; dedupKey: string; observedPath: string }> = [];
 		const seenInputs = new Set<string>();
 		for (const input of observation.paths) {
 			signal?.throwIfAborted();
@@ -4649,65 +4672,112 @@ async function captureActorDependencies(
 					: `p\0${input.path}\0${input.role}\0${Boolean(input.listed)}`;
 			if (seenInputs.has(dedupKey)) continue;
 			seenInputs.add(dedupKey);
-			relevant.push(input);
+			relevant.push({ input, dedupKey, observedPath });
 		}
+		const captureOne = async (
+			input: ExecutionObservation["paths"][number],
+			observedPath: string,
+		): Promise<{ items: DynamicDependency[]; sharedComputation?: TimelineInterval }> => {
+			signal?.throwIfAborted();
+			const inspected = await collectSymlinkPrefixes.inspect(input.path);
+			const items = [...inspected.links];
+			let sharedComputation: TimelineInterval | undefined;
+			const contentAddressed = await captureContentAddressedDependency(observedPath, input.role, view, settings);
+			if (contentAddressed) {
+				items.push(contentAddressed);
+				return { items, sharedComputation };
+			}
+			const follow = input.role === "metadata" ? input.followSymlinks : true;
+			const leaf = inspected.leaf;
+			let info: BigIntStats | undefined;
+			let resolvedPath: string | undefined;
+			let leafConfirmedMissing = false;
+			if (leaf && leaf.stat === null && input.path === observedPath) {
+				// lstat on the exact canonical path already returned ENOENT/ENOTDIR (not a dangling symlink).
+				info = undefined;
+				leafConfirmedMissing = true;
+			} else if (leaf?.stat && !leaf.stat.isSymbolicLink() && (input.path === observedPath || !follow)) {
+				info = leaf.stat;
+				resolvedPath = leaf.resolvedPath;
+			} else {
+				const statResult = await view.statWithPath(input.path, follow).catch(ignoreMissing);
+				info = statResult?.stat;
+				resolvedPath = statResult?.resolvedPath;
+			}
+			if (!info) {
+				const absence = leafConfirmedMissing
+					? ({ kind: "absence", path: input.path } as const)
+					: await captureHostObjectDependency(input.path, input.path, "input", false, undefined, view);
+				if (!absence) throw new Error(`actor_absence_changed:${input.path}`);
+				items.push(absence);
+			} else if (input.role === "metadata") {
+				const item = await captureMetadataDependency(
+					input.path,
+					input.path,
+					input.followSymlinks,
+					input.fields,
+					view,
+				);
+				if (item.digest !== input.digest) throw new Error(`actor_metadata_changed:${input.path}`);
+				items.push(item);
+			} else if (info.isDirectory())
+				items.push(
+					(await captureHostObjectDependency(input.path, input.path, input.role, !!input.listed, info, view, {}))!,
+				);
+			else if (info.isFile()) {
+				const target = resolvedPath ?? (await view.realpath(input.path));
+				if (deniedPaths.some((denied) => pathContains(denied, target)))
+					throw new Error(`actor_denied_input:${target}`);
+				const file = files?.get(target);
+				if (file && sameFilesystemIdentity(info, file.stat)) {
+					items.push({
+						kind: "file",
+						path: target,
+						role: input.role,
+						contentDigest: file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest),
+						metadataDigest: filesystemMetadataDigest(info),
+					});
+					if (file.shared) sharedComputation = file.computation;
+				} else {
+					items.push(
+						(await captureHostObjectDependency(target, target, input.role, false, info, view, {
+							signal,
+							maxFileBytes: settings.maxCaptureBytes,
+						}))!,
+					);
+				}
+			} else throw new Error(`actor_special_input:${input.path}`);
+			return { items, sharedComputation };
+		};
 		const captured = await mapFilesystem(
 			relevant,
-			async (input) => {
-				signal?.throwIfAborted();
-				const observedPath = path.resolve(input.path);
-				const items = await collectSymlinkPrefixes(input.path);
-				let sharedComputation: TimelineInterval | undefined;
-				const contentAddressed = await captureContentAddressedDependency(observedPath, input.role, view, settings);
-				if (contentAddressed) {
-					items.push(contentAddressed);
-					return { items, sharedComputation };
-				}
-				const follow = input.role === "metadata" ? input.followSymlinks : true;
-				const statResult = await view.statWithPath(input.path, follow).catch(ignoreMissing);
-				const info = statResult?.stat;
-				if (!info) {
-					const absence = await captureHostObjectDependency(input.path, input.path, "input", false, undefined, view);
-					if (!absence) throw new Error(`actor_absence_changed:${input.path}`);
-					items.push(absence);
-				} else if (input.role === "metadata") {
-					const item = await captureMetadataDependency(
-						input.path,
-						input.path,
-						input.followSymlinks,
-						input.fields,
-						view,
-					);
-					if (item.digest !== input.digest) throw new Error(`actor_metadata_changed:${input.path}`);
-					items.push(item);
-				} else if (info.isDirectory())
-					items.push(
-						(await captureHostObjectDependency(input.path, input.path, input.role, !!input.listed, info, view, {}))!,
-					);
-				else if (info.isFile()) {
-					const target = statResult?.resolvedPath ?? (await view.realpath(input.path));
-					if (deniedPaths.some((denied) => pathContains(denied, target)))
-						throw new Error(`actor_denied_input:${target}`);
-					const file = files?.get(target);
-					if (file && sameFilesystemIdentity(info, file.stat)) {
-						items.push({
-							kind: "file",
-							path: target,
-							role: input.role,
-							contentDigest: file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest),
-							metadataDigest: filesystemMetadataDigest(info),
-						});
-						if (file.shared) sharedComputation = file.computation;
-					} else {
-						items.push(
-							(await captureHostObjectDependency(target, target, input.role, false, info, view, {
-								signal,
-								maxFileBytes: settings.maxCaptureBytes,
-							}))!,
-						);
+			async ({ input, dedupKey, observedPath }) => {
+				if (sharedCache && !files?.size) {
+					let pending = sharedCache.entries.get(dedupKey);
+					if (!pending) {
+						pending = captureOne(input, observedPath)
+							.then((res) => res.items)
+							.catch((error) => {
+								if (sharedCache.entries.get(dedupKey) === pending) sharedCache.entries.delete(dedupKey);
+								throw error;
+							});
+						sharedCache.entries.set(dedupKey, pending);
 					}
-				} else throw new Error(`actor_special_input:${input.path}`);
-				return { items, sharedComputation };
+					return { items: await pending, sharedComputation: undefined };
+				}
+				if (sharedCache) {
+					const cached = sharedCache.entries.get(dedupKey);
+					if (cached && !files?.has(observedPath)) {
+						try {
+							const items = await cached;
+							if (!items.some((dep) => dep.kind === "file" && files?.has(dep.path)))
+								return { items, sharedComputation: undefined };
+						} catch {
+							// Re-evaluate directly on failure
+						}
+					}
+				}
+				return captureOne(input, observedPath);
 			},
 			signal,
 		);

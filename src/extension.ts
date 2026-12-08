@@ -298,7 +298,21 @@ export function createSpeculativeActionExtension(
 			}
 		});
 		pi.on("message_end", (event) => {
-			if (event.message.role === "assistant") controller?.finishActorOutput();
+			if (event.message.role === "assistant") {
+				const content = (event.message as { content?: unknown }).content;
+				const toolCalls = Array.isArray(content)
+					? content
+							.filter(
+								(part): part is { type: "toolCall"; name: string; arguments: unknown } =>
+									Boolean(part) &&
+									typeof part === "object" &&
+									(part as { type?: unknown }).type === "toolCall" &&
+									typeof (part as { name?: unknown }).name === "string",
+							)
+							.map((part) => ({ tool: part.name, args: part.arguments }))
+					: [];
+				controller?.finishActorOutput(toolCalls);
+			}
 		});
 		pi.on("turn_end", () => controller?.finishTurn(false));
 		pi.on("agent_settled", () => controller?.finishTurn(true));
@@ -679,7 +693,7 @@ async function installController(
 		readonly timer: ReturnType<typeof setTimeout>;
 		readonly detach?: () => void;
 	};
-	const PROCESS_STREAM_PREVIEW_DEFER_MS = 150;
+	const PROCESS_STREAM_PREVIEW_DEFER_MS = 350;
 	let pendingProcessPreviews: PendingProcessPreview[] = [];
 	const cancelPendingPreview = (item: PendingProcessPreview) => {
 		clearTimeout(item.timer);
@@ -895,9 +909,13 @@ async function installController(
 				flushPendingProcessPreviews("contentIndex" in event ? event.contentIndex : undefined);
 			return selfSpeculation.observeActorOutput(event);
 		},
-		finishActorOutput: () => {
+		finishActorOutput: (toolCalls?: readonly { readonly tool: string; readonly args: unknown }[]) => {
 			clearPendingProcessPreviews();
 			selfSpeculation.finishActorOutput();
+			const turnID = currentTurnID;
+			const reconcile = host.reconcileActorOutput;
+			if (turnID && toolCalls !== undefined && reconcile)
+				void recoverSpeculation(() => reconcile(turnID, toolCalls, turnTools));
 		},
 		finishTurn: async (terminal = false) => {
 			clearPendingProcessPreviews();

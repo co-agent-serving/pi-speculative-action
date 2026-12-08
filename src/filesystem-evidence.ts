@@ -1006,7 +1006,7 @@ export async function captureFileDigest(
 	const cached = Number(stat.size) <= maxBytes ? cachedCapture(stat, target) : undefined;
 	signal?.throwIfAborted();
 	if (cached) return cached;
-	return captureStableFile(target, maxBytes, false, { verifyPath, view }, signal);
+	return captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
 }
 function directoryImage(
 	content: Buffer,

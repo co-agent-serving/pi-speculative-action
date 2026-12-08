@@ -382,6 +382,12 @@ export interface SpeculativeActionHost {
 		executor?: (operation: AgentToolOperation) => Promise<AgentToolResult<unknown>>,
 	) => Promise<AgentToolResult<unknown>>;
 	readonly finishTurn: (turnID: string, terminal?: boolean) => Promise<void>;
+	/** Cancel running current-turn unbounded predictions that do not match any finalized Actor tool call. */
+	readonly reconcileActorOutput?: (
+		turnID: string,
+		toolCalls: readonly { readonly tool: string; readonly args: unknown }[],
+		tools: readonly AgentTool[],
+	) => Promise<void>;
 	readonly drafterBudgetSnapshot: () => ActionDrafterBudgetSnapshot;
 	readonly dispose: () => Promise<void>;
 }
@@ -1592,6 +1598,42 @@ function assembleAgentExecutionHost(
 			}
 		},
 		finishTurn,
+		reconcileActorOutput: async (turnID, toolCalls, tools) => {
+			if (closed || !predictions.size) return;
+			const turn = turns.get(turnID);
+			if (!turn) return;
+			const candidates: Array<[string, NonNullable<ReturnType<typeof predictions.get>>]> = [];
+			for (const [id, p] of predictions) {
+				if (
+					p.state.kind === "running" &&
+					p.lastDecision <= decision &&
+					!p.after &&
+					actionSemantics.effect(p.key) === "unbounded"
+				)
+					candidates.push([id, p]);
+			}
+			if (!candidates.length) return;
+			const data = catalog(tools);
+			const finalizedActions: ActionKey[] = [];
+			for (const call of toolCalls) {
+				const tool = data.tools.get(call.tool);
+				if (!tool) continue;
+				const args = prepareToolArguments(tool, call.args);
+				if (args === undefined) continue;
+				const binding = await resolveBinding(tool.name, args, data.schemaHashes[tool.name], tool).catch(
+					() => undefined,
+				);
+				if (binding?.action) finalizedActions.push(binding.action);
+			}
+			for (const [id, p] of candidates) {
+				if (
+					p.state.kind !== "running" ||
+					finalizedActions.some((action) => actionKeyMatch(p.key, action))
+				)
+					continue;
+				void releaseRun(id);
+			}
+		},
 		drafterBudgetSnapshot: drafterPlans.snapshot,
 		dispose: async () => {
 			if (closed) return;
