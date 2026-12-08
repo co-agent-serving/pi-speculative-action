@@ -852,6 +852,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					runtimeCfg.exclusiveJoinWaitBaseMs > 0
 				) {
 					const headStartMs = Math.max(0, performance.now() - entry.work.execution.startedAt);
+					if (
+						runtimeCfg.exclusiveJoinWaitMinHeadStartMs > 0 &&
+						headStartMs < runtimeCfg.exclusiveJoinWaitMinHeadStartMs
+					) {
+						if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
+						this.hooks.rejection?.(call, {
+							candidateID: entry.id,
+							match,
+							cause: cause("control", "join_budget_exceeded"),
+						});
+						continue;
+					}
 					const scaledBudgetMs =
 						runtimeCfg.exclusiveJoinWaitBaseMs +
 						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);

@@ -22,7 +22,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { finished } from "node:stream/promises";
-import { ResourceObjectInputs } from "./agent-execution-world.ts";
+import { type BorrowedFileDigest, ResourceObjectInputs } from "./agent-execution-world.ts";
 import {
 	currentSpeculativeConfiguration,
 	projectProcessEnvironment,
@@ -33,7 +33,6 @@ import {
 	captureFileContent,
 	contentDigest,
 	publishContent,
-	type FileContentVersion,
 } from "./content-chunks.ts";
 import type {
 	ExecutionResourceContext,
@@ -1068,7 +1067,7 @@ export class LinuxProcessReuseBackend {
 		proof: ReturnType<typeof executionDomainProof>,
 		signal: AbortSignal | undefined,
 		channel: ReturnType<typeof controlledSubcomputeChannel>,
-		files?: ReadonlyMap<string, FileContentVersion>,
+		files?: ReadonlyMap<string, BorrowedFileDigest>,
 		whole = false,
 		readView?: FilesystemReadView,
 	) {
@@ -1133,7 +1132,7 @@ export class LinuxProcessReuseBackend {
 		sealDependencies = true,
 		readView?: FilesystemReadView,
 	) {
-		const captured = new Map<string, FileContentVersion>();
+		const captured = new Map<string, BorrowedFileDigest>();
 		const denied = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
 		const inputs = observation.paths.filter((input) => input.role !== "metadata" && !input.lookupFailure && pathContains(root, input.path));
 		if (!inputs.length) return captured;
@@ -1154,16 +1153,19 @@ export class LinuxProcessReuseBackend {
 				return true;
 			});
 			let budget = files.remainingBytes;
+			let coldBudget = speculativeConfig().processReuse.maxActorFileInputs;
 			const values = await mapFilesystem(unique, async ({ target, stat, role }) => {
 				try {
-					let file = await files.borrow(target, stat, files.contents);
+					let file: BorrowedFileDigest | undefined = await files.borrowDigest(target, stat, files.contents, view);
 					if (!file) {
 						const bytes = Number(stat.size);
-						if (bytes > budget) return;
+						if (coldBudget <= 0 || bytes > budget) return;
+						coldBudget--;
 						budget -= bytes;
 						file = await captureFileContent(target, bytes, files.contents, { stat, realPath: target, view });
 					}
-					const dependency = { kind: "file", path: target, role, contentDigest: contentDigest(file.content) } as const;
+					const digest = file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest);
+					const dependency = { kind: "file", path: target, role, contentDigest: digest } as const;
 					return { target, file, dependency };
 				} catch { this.store.signal.throwIfAborted(); }
 			}, this.store.signal);
@@ -1194,7 +1196,7 @@ export class LinuxProcessReuseBackend {
 	fileInputs(workspace: string, signal: AbortSignal, lookup?: ExecutionResourceContext["inputs"]) {
 		const limits = this.configuration.current.runtime;
 		return limits.resourceCacheMaxEntries && limits.resourceCacheMaxBytes
-			? new ResourceObjectInputs(workspace, this.store, signal, lookup)
+			? new ResourceObjectInputs(workspace, this.store, signal, lookup, limits.resourceCacheMaxEntries)
 			: undefined;
 	}
 	async open(
@@ -4527,7 +4529,7 @@ async function captureActorDependencies(
 	observation: ExecutionObservation,
 	deniedPaths: readonly string[],
 	signal?: AbortSignal,
-	files?: ReadonlyMap<string, FileContentVersion>,
+	files?: ReadonlyMap<string, BorrowedFileDigest>,
 	readView?: FilesystemReadView,
 ): Promise<{ dependencies: DynamicDependency[]; taints: ProvenanceTaint[] }> {
 	const dependencies = new Map<string, DynamicDependency>();
@@ -4608,7 +4610,7 @@ async function captureActorDependencies(
 							kind: "file",
 							path: target,
 							role: input.role,
-							contentDigest: contentDigest(file.content),
+							contentDigest: file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest),
 							metadataDigest: filesystemMetadataDigest(info),
 						});
 						if (file.shared) sharedComputation = file.computation;

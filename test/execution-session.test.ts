@@ -1123,7 +1123,7 @@ test("aborts a stalled low-lead exclusive_branch candidate when its join budget 
 	await cfg.run(async () => {
 		const session = new LocalExecutionSession<string>({
 			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
-			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd()),
+			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
 			route: async () => runtimeSandbox,
 			authorize: async () => ({ ok: true }),
 			capture: async () => undefined,
@@ -1173,6 +1173,7 @@ test("caps head-start-scaled exclusive_branch join wait at exclusiveJoinWaitMaxM
 	const rejections: string[] = [];
 	const cfg = new SpeculativeConfiguration({
 		runtime: {
+			exclusiveJoinWaitMinHeadStartMs: 0,
 			exclusiveJoinWaitBaseMs: 20,
 			exclusiveJoinWaitHeadStartMultiplier: 20,
 			exclusiveJoinWaitMaxMs: 90,
@@ -1181,7 +1182,7 @@ test("caps head-start-scaled exclusive_branch join wait at exclusiveJoinWaitMaxM
 	await cfg.run(async () => {
 		const session = new LocalExecutionSession<string>({
 			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
-			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd()),
+			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
 			route: async () => runtimeSandbox,
 			authorize: async () => ({ ok: true }),
 			capture: async () => undefined,
@@ -1233,6 +1234,7 @@ test("applies smooth exclusiveJoinWaitBaseMs to any exclusive_branch world regar
 	const rejections: string[] = [];
 	const cfg = new SpeculativeConfiguration({
 		runtime: {
+			exclusiveJoinWaitMinHeadStartMs: 0,
 			exclusiveJoinWaitBaseMs: 70,
 			exclusiveJoinWaitHeadStartMultiplier: 5,
 			exclusiveJoinWaitMaxMs: 3500,
@@ -1241,7 +1243,7 @@ test("applies smooth exclusiveJoinWaitBaseMs to any exclusive_branch world regar
 	await cfg.run(async () => {
 		const session = new LocalExecutionSession<string>({
 			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
-			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd()),
+			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
 			route: async () => fsBranch,
 			authorize: async () => ({ ok: true }),
 			capture: async () => undefined,
@@ -1372,6 +1374,165 @@ test("finishTurn immediately releases unmatched still-running unbounded predicti
 		readPending.resolve(okCompletion("read-run"));
 		await expect.poll(() => released).toEqual(["bash-run", "read-run"]);
 	} finally {
+		bashPending.resolve({ status: "cancelled", reason: "closed" });
+		readPending.resolve({ status: "cancelled", reason: "closed" });
+		await host.dispose();
+	}
+});
+
+test("immediately aborts barely-started exclusive_branch below exclusiveJoinWaitMinHeadStartMs while adopting settled branches", async () => {
+	const runtimeSandbox: SpeculativeExecutionRoute = {
+		backend: "linux_process_reuse",
+		fingerprint: "sandbox",
+		scope: "runtime",
+		isolation: "runtime_sandbox",
+		reuse: "exclusive_branch",
+	};
+	const stalled = gated();
+	const rejections: string[] = [];
+	let forkAborted = false;
+	const cfg = new SpeculativeConfiguration({
+		runtime: {
+			exclusiveJoinWaitMinHeadStartMs: 250,
+			exclusiveJoinWaitBaseMs: 1000,
+			exclusiveJoinWaitHeadStartMultiplier: 4,
+			exclusiveJoinWaitMaxMs: 5000,
+		},
+	});
+	await cfg.run(async () => {
+		const session = new LocalExecutionSession<string>({
+			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
+			route: async () => runtimeSandbox,
+			authorize: async () => ({ ok: true }),
+			capture: async () => undefined,
+			native: async () => "native-fast",
+			fork: async (call, _key, _route, _runID, signal) => {
+				if (String(call.input.command).includes("fast")) {
+					return {
+						...capturedText("speculative-settled", async () => "speculative-settled"),
+						backend: runtimeSandbox.backend,
+						compatibility: {
+							status: "compatible",
+							backend: runtimeSandbox.backend,
+							executionFingerprint: runtimeSandbox.fingerprint,
+						},
+						resources: [],
+						commit: async () => "speculative-settled",
+						dispose: async () => {},
+					};
+				}
+				signal.addEventListener("abort", () => {
+					forkAborted = true;
+				}, { once: true });
+				await Promise.race([stalled.wait(), aborted(signal, stalled)]);
+				signal.throwIfAborted();
+				return {
+					...capturedText("speculative-slow", async () => "speculative-slow"),
+					resources: [],
+					commit: async () => "speculative-slow",
+					dispose: async () => {},
+				};
+			},
+			rejection: (_call, rejection) => {
+				rejections.push(rejection.cause.code);
+			},
+		});
+		try {
+			// Case 1: barely-started running branch (< 250ms head start) aborts immediately without waiting 1000ms.
+			const slowCall: ExecutionCall = { tool: "bash", input: { command: "echo slow-barely-started" } };
+			const slowHandle = session.speculate(slowCall);
+			await stalled.entered;
+			const started = performance.now();
+			const slowResult = await session.execute(slowCall);
+			const elapsedMs = performance.now() - started;
+			expect(slowResult).toMatchObject({ output: "native-fast", served: false });
+			expect(rejections).toContain("join_budget_exceeded");
+			expect(forkAborted).toBe(true);
+			expect(elapsedMs).toBeLessThan(200);
+			await slowHandle.completion;
+
+			// Case 2: already-settled branch still adopts immediately even if elapsed < 250ms.
+			const fastCall: ExecutionCall = { tool: "bash", input: { command: "echo fast-settled" } };
+			const fastHandle = session.speculate(fastCall);
+			await fastHandle.completion;
+			const fastResult = await session.execute(fastCall);
+			expect(fastResult).toMatchObject({ output: "speculative-settled", served: true });
+		} finally {
+			stalled.release();
+			await session.close();
+		}
+	});
+});
+
+test("execute immediately releases unmatched running depth-0 unbounded predictions on single-tool turns", async () => {
+	const cwd = await directories.create();
+	const bashPending = Promise.withResolvers<RunCompletion<ToolSettlement>>();
+	const readPending = Promise.withResolvers<RunCompletion<ToolSettlement>>();
+	const actorGate = gated();
+	const released: string[] = [];
+	const fork = createActorForkPlanSource();
+	vi.spyOn(fork.source, "start").mockImplementation((turn) => {
+		if (turn.startInput.turnID === "t1") {
+			void turn.issue({
+				source: "self-speculation",
+				group: "g-bash",
+				id: "bash-pred",
+				tool: "bash",
+				input: { command: "pytest tests/" },
+			});
+			void turn.issue({
+				source: "self-speculation",
+				group: "g-read",
+				id: "read-pred",
+				tool: "read",
+				input: { path: "notes.txt" },
+			});
+		}
+	});
+	const host = systemHost(cwd, [createBashTool(cwd), createReadTool(cwd)], {
+		actorForkPlanSource: fork,
+		complete: vi.fn(),
+		executionSession: {
+			speculate(call) {
+				const runID = `${call.tool}-run`;
+				return {
+					runID,
+					completion: call.tool === "bash" ? bashPending.promise : readPending.promise,
+				};
+			},
+			async execute() {
+				await actorGate.wait();
+				return {
+					output: { result: { content: [{ type: "text", text: "ok" }], details: {} }, isError: false },
+					served: false,
+					toolExecution: new TimelineInterval(0, 1),
+					rejections: [],
+					cause: { stage: "matching", code: "no_reusable_candidate" },
+				};
+			},
+			async release(id) {
+				released.push(id);
+			},
+			async flush() {},
+			async close() {},
+		},
+		getSettings: () => ({ enabled: true, drafterEnabled: false }),
+	});
+	try {
+		await host.start("t1");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const execPromise = host.execute("bash", { command: "pytest tests/specific.py" });
+		await actorGate.entered;
+		// Unmatched running unbounded prediction must be cancelled while the Actor bash is still executing.
+		expect(released).toEqual(["bash-run"]);
+		actorGate.release();
+		await execPromise;
+		await host.finish();
+		readPending.resolve(okCompletion("read-run"));
+		await expect.poll(() => released).toEqual(["bash-run", "read-run"]);
+	} finally {
+		actorGate.release();
 		bashPending.resolve({ status: "cancelled", reason: "closed" });
 		readPending.resolve({ status: "cancelled", reason: "closed" });
 		await host.dispose();

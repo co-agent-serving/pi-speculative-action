@@ -29,6 +29,7 @@ import {
 import {
 	cachedCapture,
 	captureFileDigest,
+	type FilesystemReadView,
 	mapFilesystem,
 	openFilesystemFile,
 	sameFilesystemIdentity,
@@ -210,6 +211,9 @@ function readonlyResourceInvocation(
 const resourceVersions = new WeakMap<object, () => readonly ResourceVersionToken[]>();
 const inputBytes = (versions: readonly ResourceVersionToken[]) =>
 	versions.reduce((bytes, token) => bytes + (token.view?.bytes ?? 0), 0);
+export type BorrowedFileDigest = Omit<FileContentVersion, "content"> & {
+	readonly content?: FileContentVersion["content"];
+};
 /** A native call borrows and publishes the same file-content records as filesystem tools. */
 export class ResourceObjectInputs {
 	private readonly reader: ReturnType<ResourceInputSession["fileContentReader"]>;
@@ -223,16 +227,19 @@ export class ResourceObjectInputs {
 	private readonly workspace: string;
 	private readonly signal: AbortSignal;
 	private readonly lookup?: ExecutionResourceContext["inputs"];
+	private readonly maxEntries: number;
 
 	constructor(
 		workspace: string,
 		store: ProvenanceCertificateStore,
 		signal: AbortSignal,
 		lookup?: ExecutionResourceContext["inputs"],
+		maxEntries = speculativeConfig().runtime.resourceCacheMaxEntries,
 	) {
 		this.workspace = workspace;
 		this.signal = signal;
 		this.lookup = lookup;
+		this.maxEntries = maxEntries;
 		this.root = path.parse(workspace).root;
 		this.session = new ResourceInputSession(
 			{ store, internalCache: true, limits: { maxOpenChunks: 0 } },
@@ -248,7 +255,30 @@ export class ResourceObjectInputs {
 			}
 		yield* this.reader(target);
 	}
-	async borrow(target: string, stat: BigIntStats, destination: ContentChunkPool): Promise<FileContentVersion | undefined> {
+	async borrow(
+		target: string,
+		stat: BigIntStats,
+		destination: ContentChunkPool,
+		view?: FilesystemReadView,
+	): Promise<FileContentVersion | undefined> {
+		return (await this.borrowInternal(target, stat, destination, view, false)) as FileContentVersion | undefined;
+	}
+	/** Verify persisted/shared digest without restoring immutable blocks when the caller only needs the digest. */
+	async borrowDigest(
+		target: string,
+		stat: BigIntStats,
+		destination: ContentChunkPool,
+		view?: FilesystemReadView,
+	): Promise<BorrowedFileDigest | undefined> {
+		return this.borrowInternal(target, stat, destination, view, true);
+	}
+	private async borrowInternal(
+		target: string,
+		stat: BigIntStats,
+		destination: ContentChunkPool,
+		view: FilesystemReadView | undefined,
+		digestOnly: boolean,
+	): Promise<BorrowedFileDigest | undefined> {
 		if (!stat.isFile() || !containsFilesystemPath(this.workspace, target)) return;
 		let current = cachedCapture(stat, target);
 		if (!current && !settledFilesystemStat(stat, Date.now(), target)) return;
@@ -257,8 +287,13 @@ export class ResourceObjectInputs {
 				const persisted = "manifest" in input;
 				if (stat.size !== BigInt(persisted ? input.manifest.size : input.content.byteLength)) continue;
 				const digest = persisted ? input.manifest.digest : contentDigest(input.content);
-				current ??= await captureFileDigest(target, this.session.maxBytes, this.signal);
+				current ??= await captureFileDigest(target, this.session.maxBytes, this.signal, true, view, stat);
 				if (!sameFilesystemIdentity(stat, current.stat) || digest !== `sha256:${current.hash}`) continue;
+				if (persisted && digestOnly) {
+					const borrowed: BorrowedFileDigest = { ...current, shared: true, computation: input.computation };
+					this.persisted.add(borrowed);
+					return borrowed;
+				}
 				const { handle, binding, stat: opened } = await openFilesystemFile(target, true);
 				try {
 					if (!sameFilesystemIdentity(stat, opened)) return;
@@ -283,12 +318,15 @@ export class ResourceObjectInputs {
 		}
 	}
 	/** Only publish immutable inputs from the current workspace; each consumer validates its own read. */
-	remember(target: string, file: Pick<FileContentVersion, "content" | "computation" | "shared">) {
+	remember(target: string, file: Pick<BorrowedFileDigest, "content" | "computation" | "shared">) {
 		if (this.seen.has(target) || !containsFilesystemPath(this.workspace, target)) return;
 		const persisted = this.persisted.has(file);
-		if (!persisted && file.content.byteLength > this.session.maxBytes - this.bytes) return;
-		this.seen.add(target);
 		if (!persisted) {
+			if (!file.content || this.captured.size >= this.maxEntries) return;
+			if (file.content.byteLength > this.session.maxBytes - this.bytes) return;
+		}
+		this.seen.add(target);
+		if (!persisted && file.content) {
 			this.bytes += file.content.byteLength;
 			this.captured.set(target, file.computation ? { content: file.content, computation: file.computation } : file.content);
 		}

@@ -1455,6 +1455,21 @@ function assembleAgentExecutionHost(
 						tool: call.tool,
 						input: action.input,
 					});
+				// Release still-running unmatched depth-0 unbounded predictions immediately on single-tool turns
+				// so missed heavy sandboxes do not compete for CPU during the Actor's own unbounded execution.
+				if (action && actionSemantics.effect(action) === "unbounded" && (!turn || !previews.get(turn)?.size)) {
+					for (const [id, p] of predictions) {
+						if (
+							p.lastDecision <= decision &&
+							!p.after &&
+							p.identity.source !== "actor_preview" &&
+							p.state.kind === "running" &&
+							actionSemantics.effect(p.key) === "unbounded" &&
+							!actionKeyMatch(p.key, action)
+						)
+							void releaseRun(id);
+					}
+				}
 				const result = await measured(call, () => session.execute(call, { signal }));
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];

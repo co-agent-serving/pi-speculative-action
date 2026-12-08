@@ -1,6 +1,6 @@
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import type { ActionKey } from "./action-semantics.ts";
 import type { SpeculativeAgentExecutionWorld } from "./agent-execution-world.ts";
@@ -614,10 +614,27 @@ function initialProcessPreparation(
 			if (!/[*?[\]]/.test(probe)) {
 				statBudget--;
 				try {
-					const st = lstatSync(path.join(sourceRoot, probe));
+					const fullProbe = path.join(sourceRoot, probe);
+					const st = lstatSync(fullProbe);
 					if (st.isDirectory()) {
 						seedAncestors(probe);
-						if (flagSubtree && probe === rel) directories.set(probe, "subtree");
+						if (flagSubtree && probe === rel) {
+							directories.set(probe, "subtree");
+						} else if (probe === rel && probe !== "") {
+							// Promote compact explicitly named subdirectories to subtree to avoid a full retry when traversed.
+							try {
+								const dirents = readdirSync(fullProbe, { withFileTypes: true });
+								if (dirents.length <= 128) {
+									let subdirs = 0;
+									for (const entry of dirents) {
+										if (entry.isDirectory() && entry.name !== ".git") subdirs++;
+									}
+									if (subdirs > 0 && subdirs <= 16) directories.set(probe, "subtree");
+								}
+							} catch {
+								/* Ignore unreadable directory; keep shallow entries. */
+							}
+						}
 						break;
 					}
 					const parent = path.posix.dirname(probe);
