@@ -60,6 +60,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		forkEnabled: true,
 		forkActionEnabled: true,
 		forkActionMinConfidence: 0.9,
+		forkObservationMinConfidence: 0.75,
 		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
 		forkTemperature: 0,
 		forkMaxAttempts: 8,
@@ -344,7 +345,12 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 			)
 				return fail(field);
 			if (field.endsWith("Ms") && value > 2147483647) return fail(field);
-			if (/(?:Probability|hotFraction|futureGapCoverage|forkActionMinConfidence)$/.test(field) && value > 1)
+			if (
+				/(?:Probability|hotFraction|futureGapCoverage|forkActionMinConfidence|forkObservationMinConfidence)$/.test(
+					field,
+				) &&
+				value > 1
+			)
 				return fail(field);
 		} else if (Array.isArray(expected)) {
 			if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || item.includes("\0")))

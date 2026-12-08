@@ -8,7 +8,7 @@ import { createReadTool } from "@earendil-works/pi-coding-agent";
 import { temporaryDirectories } from "./filesystem.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { afterEach, expect, test, vi } from "vitest";
-import { SelfSpeculationCoordinator, normalizeSelfSpeculationSettings } from "../src/self-speculation.ts";
+import { SelfSpeculationCoordinator, createActorForkPlanSource, normalizeSelfSpeculationSettings } from "../src/self-speculation.ts";
 import { SpeculativeConfiguration } from "../src/config-schema.ts";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { testModel } from "./model.ts";
@@ -649,4 +649,118 @@ test("fires 0-chunk pre-stream fork after decorateActorPayload and skips self-sp
 		await Promise.all([host.dispose(), coordinator.dispose()]);
 		await roots.dispose();
 	}
+});
+
+test("uses lower forkObservationMinConfidence for read-only observation tools while keeping 0.90 for unbounded tools", async () => {
+	let calls = 0;
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(JSON.stringify({ capabilities: { fork: true, logprobs: true, provider: true }, cached_context: true }));
+			return;
+		}
+		if (request.path !== defaults.forkPath) {
+			response.end("{}");
+			return;
+		}
+		calls++;
+		if (calls === 1) {
+			// Unbounded tool (bash) with confidence ~0.848 (< 0.90) must be rejected.
+			response.end(JSON.stringify({
+				details: { bundle: { candidates: [{
+					sources: ["self-speculation"],
+					tool_calls: [{ name: "bash", arguments: { command: "echo nope" } }],
+					fork: { logprobs: { token_count: 10, mean: -0.18, tool_name: { minimum_probability: 0.90 } } },
+				}] } },
+			}));
+			return;
+		}
+		// Pure observation tool (read) with confidence ~0.818 (>= 0.75, < 0.90) must be accepted!
+		response.end(JSON.stringify({
+			details: { bundle: { candidates: [{
+				sources: ["self-speculation"],
+				tool_calls: [{ name: "read", arguments: { path: "obs-only.txt" } }],
+				fork: { logprobs: { token_count: 10, mean: -0.22, tool_name: { minimum_probability: 0.87 } } },
+			}] } },
+		}));
+	});
+	const roots = temporaryDirectories("pi-sidecar-obs-conf-");
+	const cwd = await roots.create();
+	const settings = normalizeSelfSpeculationSettings({
+		enabled: true,
+		endpoint: http.endpoint,
+		forkTransport: "sidecar",
+		forkActionMinConfidence: 0.9,
+		forkObservationMinConfidence: 0.75,
+		forkInitialStreamUpdates: 1,
+		forkRetryStreamUpdates: 2,
+		forkMaxAttempts: 4,
+	});
+	const coordinator = new SelfSpeculationCoordinator({
+		settings: () => settings,
+		requestID: () => "req-obs-conf",
+		toolEffect: (tool) => PI_ACTION_SEMANTICS.effect(tool),
+	});
+	const host = systemHost(
+		cwd,
+		[createReadTool(cwd)],
+		{ actorForkPlanSource: coordinator.actorForkPlanSource },
+		{ selfSpeculation: settings },
+	);
+	try {
+		await writeFile(path.join(cwd, "obs-only.txt"), "observation ok");
+		coordinator.startTurn("t1", testModel("actor"), { messages: [] }, 1);
+		await host.start("t1");
+		coordinator.decorateActorPayload({ model: "actor", messages: [{ role: "user", content: "read obs" }] });
+		const thinkDelta = { type: "thinking_delta" as const, contentIndex: 0, delta: "a", partial: undefined as never };
+		// Attempt 1 -> bash rejected at ~0.848
+		coordinator.observeActorOutput(thinkDelta);
+		await expect.poll(() => calls).toBe(1);
+		expect(coordinator.snapshot().forkCandidates).toBe(0);
+		// Attempt 2 -> read accepted at ~0.818 (>= 0.75)
+		coordinator.observeActorOutput(thinkDelta);
+		coordinator.observeActorOutput(thinkDelta);
+		await expect.poll(() => calls).toBe(2);
+		await host.ready(["obs-only.txt"], "self-speculation");
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await Promise.all([host.dispose(), coordinator.dispose()]);
+		await roots.dispose();
+	}
+});
+
+test("caps late-attempt action-intent spacing at 2x retryStreamUpdates so late cues trigger before thinking_end", () => {
+	const plan = createActorForkPlanSource({
+		maxAttempts: 8,
+		initialStreamUpdates: 0,
+		retryStreamUpdates: 10,
+		boundaryStreamUpdates: 1,
+	});
+	plan.startTurn("t-intent");
+	plan.bindActorRequest("t-intent");
+	// Claim attempt 1 at chunk 0 (pre-stream)
+	expect(plan.claimPendingProbe("t-intent")?.attempt).toBe(1);
+	plan.finishProbe("t-intent");
+	const think = (delta: string) =>
+		plan.observeActorDelta("t-intent", {
+			type: "thinking_delta",
+			contentIndex: 0,
+			delta,
+			partial: undefined as never,
+		});
+	// Drive attempts 2, 3, 4, 5 via periodic ticks so attempts reaches 5 (late regime).
+	let attempts = 1;
+	for (let step = 0; step < 300 && attempts < 5; step++) {
+		const snap = think("x");
+		if (snap) {
+			attempts = snap.attempt;
+			plan.finishProbe("t-intent");
+		}
+	}
+	expect(attempts).toBe(5);
+	// At attempts=5, normal backoff is 8*10 = 80 chunks, whereas capped intentSpacing is 2*10 = 20 chunks (previously 3*10 = 30, and 4*10 = 40 at att>=6).
+	for (let i = 0; i < 19; i++) expect(think("y")).toBeUndefined();
+	const lateCue = think(" Let's execute pytest now.");
+	expect(lateCue?.attempt).toBe(6);
+	plan.closeTurn("t-intent");
 });

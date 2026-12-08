@@ -113,6 +113,7 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 	"selfSpeculation.clearPath": "Clear request path",
 	"selfSpeculation.capabilitiesPath": "Capabilities path",
 	"selfSpeculation.forkActionMinConfidence": "Minimum tool-name confidence",
+	"selfSpeculation.forkObservationMinConfidence": "Minimum observation-tool confidence",
 	"selfSpeculation.maxCandidates": "Candidates sent per Actor decision",
 	"selfSpeculation.maxDraftTokens": "Draft-token limit per candidate",
 	"selfSpeculation.actorProfile": "Actor tool-call Profile ('auto' to derive)",
@@ -428,6 +429,7 @@ async function installController(
 			return settings().enabled ? configured : { ...configured, enabled: false };
 		},
 		fetch: dependencies.selfSpeculationFetch,
+		toolEffect: (tool) => PI_ACTION_SEMANTICS.effect(tool),
 		// Without reasoning, the Drafter must answer with the calls the Actor's own reasoning is heading for.
 		draftFork: async ({ model, context: actorContext, reasoning, content, signal, temperature }) => {
 			const message = await drafterBudget.run({

@@ -132,7 +132,7 @@ export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 	boundaryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkBoundaryStreamUpdates,
 });
 const THINKING_ACTION_INTENT_CUE =
-	/(?:\b(?:let me|let's|i'll|i will|i should|i need to|i can)\s+(?:check|read|inspect|look|run|edit|search|grep|test|open|view|examine|verify|find|list|diff|apply|update|fix|patch|write)\b|\b(?:now|next)[,:]?\s+(?:check|read|inspect|look|run|edit|search|grep|test|open|view|examine|verify)\b|(?:让我|我来|先(?:查看|检查|看看|运行|搜索|读取|修改|编辑|测试)|接下来(?:查看|检查|运行|修改|编辑)|现在(?:查看|检查|运行|修改|编辑)))/i;
+	/(?:\b(?:let me|let's|i'll|i will|i should|i need to|i can)\s+(?:check|read|inspect|look|run|execute|edit|modify|change|search|grep|test|build|compile|reproduce|open|view|examine|verify|find|list|diff|apply|update|fix|patch|write|create|remove|delete|revert|reset|checkout|commit|install)\b|\b(?:now|next)[,:]?\s+(?:check|read|inspect|look|run|execute|edit|modify|change|search|grep|test|build|compile|reproduce|open|view|examine|verify|apply|update|fix|patch|write)\b|(?:让我|我来|先(?:查看|检查|看看|运行|搜索|读取|修改|编辑|测试|编译|复现)|接下来(?:查看|检查|运行|修改|编辑|测试|编译)|现在(?:查看|检查|运行|修改|编辑|测试|编译)))/i;
 interface PendingFork {
 	readonly schedule: ActorProbeSchedule;
 	readonly reuseFeedback?: unknown;
@@ -292,8 +292,7 @@ export class ActorForkPlanSource {
 				/[.!?\n:。！？]/.test(event.delta)
 			) {
 				const intentSpacing =
-					pending.schedule.retryStreamUpdates *
-					(pending.attempts < 3 ? 1 : Math.min(4, 1 + Math.floor(pending.attempts / 2)));
+					pending.schedule.retryStreamUpdates * (pending.attempts < 4 ? 1 : 2);
 				if (
 					pending.outputChunks - pending.lastProbeOutputChunks >= Math.max(8, intentSpacing) &&
 					pending.outputChunks - pending.lastIntentProbeChunks >= Math.max(8, intentSpacing) &&
@@ -445,6 +444,7 @@ const { defaults: selfSpeculationDefaults, parse: parseSettings } = settingsPars
 		timeoutMs: positiveMilliseconds,
 		forkTemperature: nonNegativeNumber,
 		forkActionMinConfidence: probability,
+		forkObservationMinConfidence: probability,
 		endpoint: httpEndpoint,
 		candidatePath: httpPath,
 		forkPath: httpPath,
@@ -468,6 +468,7 @@ export interface SelfSpeculationCoordinatorOptions {
 	readonly fetch?: typeof globalThis.fetch;
 	readonly requestID?: () => string;
 	readonly actorForkPlanSource?: ActorForkPlanSource;
+	readonly toolEffect?: (tool: string, input: Readonly<Record<string, unknown>>) => string | undefined;
 	readonly draftFork?: (input: {
 		readonly model: Model<Api>;
 		readonly context: Context;
@@ -574,6 +575,7 @@ export class SelfSpeculationCoordinator {
 	private readonly fetch: typeof globalThis.fetch;
 	private readonly requestID: () => string;
 	readonly actorForkPlanSource: ActorForkPlanSource;
+	private readonly toolEffect: SelfSpeculationCoordinatorOptions["toolEffect"];
 	private readonly draftFork: SelfSpeculationCoordinatorOptions["draftFork"];
 	/** Per service configuration; absent declarations keep the legacy request behavior. */
 	private readonly capabilities = new Map<string, ControlPlaneCapabilities>();
@@ -618,6 +620,7 @@ export class SelfSpeculationCoordinator {
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,
 				};
 			});
+		this.toolEffect = options.toolEffect;
 		this.draftFork = options.draftFork;
 	}
 	startTurn(turnID: string, model: Model<Api>, context: Context, decisionSequence: number): void {
@@ -1172,11 +1175,16 @@ export class SelfSpeculationCoordinator {
 				this.totalForkLogprob += meanLogprob * logprobTokens;
 				this.counters.forkLogprobTokens += logprobTokens;
 			}
+			const minConfidence =
+				this.toolEffect &&
+				calls.length > 0 &&
+				calls.every((call) => this.toolEffect!(call.tool, call.input) === "observation")
+					? Math.min(state.settings.forkActionMinConfidence, state.settings.forkObservationMinConfidence)
+					: state.settings.forkActionMinConfidence;
 			if (
 				!rawCalls.length ||
 				calls.length !== rawCalls.length ||
-				(state.settings.forkActionMinConfidence > 0 &&
-					(confidence === undefined || confidence < state.settings.forkActionMinConfidence))
+				(minConfidence > 0 && (confidence === undefined || confidence < minConfidence))
 			)
 				continue;
 			const fingerprint = stableStringify(calls);
