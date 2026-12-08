@@ -18,6 +18,7 @@ import {
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -406,12 +407,19 @@ async function walkSearchInputs(
 			} else if (repositories.has(parent)) repositories.add(directory);
 		}
 		const names = grep ? [exclude, ".gitignore", ".ignore", ".rgignore"] : [".gitignore"];
+		const candidates = names
+			.map((name, rank) => ({ rank, name }))
+			.filter(({ rank, name }) => {
+				if (grep && rank === 0 && !hasGit) return false;
+				if (grep && rank < 2 && !repositories.has(directory)) return false;
+				if ((!grep || rank > 0) && !dirEntries?.has(name) && !mayContain(name)) return false;
+				return true;
+			});
+		const loaded = await Promise.all(
+			candidates.map(async ({ rank, name }) => ({ rank, content: await text(path.resolve(directory, name)) })),
+		);
 		const local: Rule[] = [];
-		for (const [rank, name] of names.entries()) {
-			if (grep && rank === 0 && !hasGit) continue;
-			if (grep && rank < 2 && !repositories.has(directory)) continue;
-			if ((!grep || rank > 0) && !dirEntries?.has(name) && !mayContain(name)) continue;
-			const content = await text(path.resolve(directory, name));
+		for (const { rank, content } of loaded) {
 			if (content !== undefined) {
 				const matcher = ignore({ ignorecase: false }).add(content);
 				if (grep && relativeFilesystemPath(directory, target) !== undefined)
@@ -840,7 +848,9 @@ async function runCapturedGrep(
 							? await item.inputs.readFile(item.source, sizes[index]! + 1)
 							: Buffer.alloc(0);
 						if (item.source) assert.equal(content.length, sizes[index]!, "search input size changed");
-						await fs.writeFile(path.join(root, String(index)), content);
+						const stagedPath = path.join(root, String(index));
+						if (process.platform === "linux" && content.length <= 65536) writeFileSync(stagedPath, content);
+						else await fs.writeFile(stagedPath, content);
 					}),
 				);
 				for (const settled of contents) if (settled.status === "rejected") throw settled.reason;

@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { on, once } from "node:events";
 import type { BigIntStats } from "node:fs";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -16,7 +16,6 @@ import {
 	readlink,
 	realpath,
 	rm,
-	stat,
 	writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -59,6 +58,7 @@ import {
 	FilesystemReadView,
 	hashExecutableFile,
 	mapFilesystem,
+	openFilesystemReadView,
 	withFilesystemReadView,
 	sameFilesystemIdentity,
 	sharedWalk,
@@ -879,6 +879,33 @@ export class LinuxProcessReuseBackend {
 		let proof: ReturnType<typeof executionDomainProof> | undefined;
 		let output: SpawnOutcome | undefined;
 		let started = false;
+		let actorViewPromise: Promise<FilesystemReadView> | undefined;
+		let actorViewRefs = 0;
+		let actorExecutionDone = false;
+		const releaseActorView = async () => {
+			if (!actorExecutionDone || actorViewRefs > 0 || !actorViewPromise) return;
+			const pending = actorViewPromise;
+			actorViewPromise = undefined;
+			await pending.then(
+				(view) => view.close(),
+				() => {},
+			);
+		};
+		const withActorReadView = async <T>(work: (view: FilesystemReadView) => Promise<T>): Promise<T> => {
+			actorViewRefs++;
+			try {
+				const view = await (actorViewPromise ??= openFilesystemReadView().catch((error) => {
+					actorViewPromise = undefined;
+					throw error;
+				}));
+				const result = await work(view);
+				await view.verify();
+				return result;
+			} finally {
+				actorViewRefs--;
+				await releaseActorView();
+			}
+		};
 		try {
 			assertInvocationMatches(invocation, request);
 			const ready = await this.resolveReady();
@@ -946,10 +973,20 @@ export class LinuxProcessReuseBackend {
 								});
 								if (observed.pids?.some((member) => replayed.has(member))) return;
 								if (channel) observed = await channel.observe(observed);
-								await this.publishActorProcess(
-									child, observed, { kind: "code", code: terminal.result >> 8 },
-									new TimelineInterval(clock.startedAt, clock.completedAt), proof!, request.signal, channel,
-								);
+								const childExit = { kind: "code" as const, code: terminal.result >> 8 };
+								const childInterval = new TimelineInterval(clock.startedAt, clock.completedAt);
+								if (canPublishActorObservation(observed)) {
+									await withActorReadView((view) =>
+										this.publishActorProcess(
+											child, observed, childExit, childInterval, proof!, request.signal, channel,
+											undefined, false, view,
+										),
+									);
+								} else {
+									await this.publishActorProcess(
+										child, observed, childExit, childInterval, proof!, request.signal, channel,
+									);
+								}
 							} catch (error) {
 								this.setError(undefined, `actor_child:${errorMessage(error)}`);
 							}
@@ -962,7 +999,12 @@ export class LinuxProcessReuseBackend {
 						decide: async (held) => {
 							rootPid ??= held.pid;
 							if (held.pid === rootPid && !rootShellContinued) {
-								const exe = await readlink(`/proc/${held.pid}/exe`).catch(() => undefined);
+								let exe: string | undefined;
+								try {
+									exe = readlinkSync(`/proc/${held.pid}/exe`);
+								} catch {
+									exe = undefined;
+								}
 								if (exe === dispatcherExecutable) return { kind: "continue" };
 								if (exe === shellExecutable) {
 									rootShellContinued = true;
@@ -1028,22 +1070,17 @@ export class LinuxProcessReuseBackend {
 				Boolean(prototype) &&
 				output.captureComplete !== false &&
 				!observation.pids?.some((pid) => replayed.has(pid));
-			const canPublishProcess =
-				willAttemptPublish &&
-				speculativeConfig().processReuse.persistCompletedCertificates &&
-				observation.complete &&
-				!observation.incompleteReasons.length &&
-				!observation.written?.length &&
-				!observation.external?.length &&
-				!observation.locks?.length &&
-				!observation.metadataChanges?.length &&
-				observation.taints.every((taint) => acceptedReplayTaints().includes(taint));
-			const needsReadView = Boolean(files) || willAttemptPublish;
-			if (needsReadView) {
-				await withFilesystemReadView(undefined, async (view) => {
-					const workspaceFiles =
-						files &&
-						(await this.captureActorFiles(observation, options.sourceRoot, files, proof!, canPublishProcess, view));
+			const canPublishProcess = willAttemptPublish && canPublishActorObservation(observation);
+			const hasWorkspaceInputs =
+				Boolean(files) &&
+				observation.paths.some(
+					(input) => input.role !== "metadata" && !input.lookupFailure && pathContains(options.sourceRoot, input.path),
+				);
+			if (hasWorkspaceInputs || canPublishProcess) {
+				await withActorReadView(async (view) => {
+					const workspaceFiles = hasWorkspaceInputs
+						? await this.captureActorFiles(observation, options.sourceRoot, files!, proof!, canPublishProcess, view)
+						: undefined;
 					if (willAttemptPublish)
 						await this.publishActorProcess(
 							prototype!,
@@ -1058,11 +1095,25 @@ export class LinuxProcessReuseBackend {
 							view,
 						);
 				});
+			} else if (willAttemptPublish) {
+				await this.publishActorProcess(
+					prototype!,
+					observation,
+					exitOutcome(output!),
+					new TimelineInterval(began, ended),
+					proof!,
+					request.signal,
+					channel,
+					undefined,
+					true,
+				);
 			}
 		} catch (error) {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
 			if (started && !output) throw error;
 		} finally {
+			actorExecutionDone = true;
+			await releaseActorView();
 			proof?.close();
 			recording?.close();
 		}
@@ -1081,13 +1132,7 @@ export class LinuxProcessReuseBackend {
 		readView?: FilesystemReadView,
 	) {
 		if (!speculativeConfig().processReuse.persistCompletedCertificates) return;
-		const reasons = [
-			...observation.incompleteReasons,
-			...observation.taints.filter((taint) => !acceptedReplayTaints().includes(taint)),
-			...(observation.written?.length || observation.external?.length ? ["unsealed_writes"] : []),
-			...(observation.locks?.length ? ["unsealed_locks"] : []),
-			...(observation.metadataChanges?.length ? ["metadata_changed"] : []),
-		];
+		const reasons = actorUnpublishedReasons(observation);
 		if (!observation.complete || reasons.length) {
 			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${reasons.join(",")}`, "tainted");
 			return;
@@ -1327,7 +1372,7 @@ export class LinuxProcessReuseBackend {
 					]);
 				const proof = executionDomainProof(ready.collector, session.sourceRoot);
 				try {
-					if (policy(await readFile("/proc/self/mountinfo", "utf8")) !== policy(session.sourceMounts))
+					if (policy(readFileSync("/proc/self/mountinfo", "utf8")) !== policy(session.sourceMounts))
 						return admissionFailure("stale", "source_mount_policy_changed");
 					const result = await validateTransferredProcessEvidence(
 						evidence,
@@ -1507,7 +1552,7 @@ export class LinuxProcessReuseBackend {
 		const readyAt = performance.now();
 		input.signal?.throwIfAborted();
 		const sourceRoot = path.resolve(input.sourceRoot);
-		const sourceMounts = await readFile("/proc/self/mountinfo", "utf8");
+		const sourceMounts = readFileSync("/proc/self/mountinfo", "utf8");
 		if (
 			input.workspace.metadataMounts !== undefined &&
 			filesystemMountTopology(input.workspace.metadataMounts, [sourceRoot], true) !==
@@ -2887,8 +2932,8 @@ export class LinuxProcessReuseBackend {
 			(await this.resolveReady()).collector.check();
 			const sourceRoot = path.resolve(process.sourceRoot);
 			const installed = `/proc/${process.pid}/exe`;
-			const name = await readlink(installed);
-			const installedStat = await stat(installed, { bigint: true });
+			const name = readlinkSync(installed);
+			const installedStat = statSync(installed, { bigint: true });
 			const executable = installedStat.nlink ? name : name.replace(/ \(deleted\)$/, "");
 			const projection = new ExecutionPathProjection({
 				sourceRoot,
@@ -4502,6 +4547,7 @@ async function topLevelProcessPrototype(
 	platformFingerprint: Sha256Digest,
 	scheduling: ProcessSchedulingContext,
 ) {
+	request.signal?.throwIfAborted();
 	return createExecPrototype({
 		executablePath: invocation.shell,
 		executableDigest: await hashExecutableFile(invocation.shell, request.signal),
@@ -4511,7 +4557,7 @@ async function topLevelProcessPrototype(
 		umask: process.umask(),
 		processContextDigest: digestObject({
 			subcomputations: controlledSubcomputeChannel(request.environment)?.identity,
-			limits: sha256Digest(await readFile("/proc/self/limits", { signal: request.signal })),
+			limits: sha256Digest(readFileSync("/proc/self/limits")),
 			credentials: {
 				uid: process.getuid?.(),
 				euid: process.geteuid?.(),
@@ -4546,6 +4592,22 @@ async function topLevelProcessPrototype(
 		],
 		platformFingerprint,
 	});
+}
+function actorUnpublishedReasons(observation: ExecutionObservation): string[] {
+	return [
+		...observation.incompleteReasons,
+		...observation.taints.filter((taint) => !acceptedReplayTaints().includes(taint)),
+		...(observation.written?.length || observation.external?.length ? ["unsealed_writes"] : []),
+		...(observation.locks?.length ? ["unsealed_locks"] : []),
+		...(observation.metadataChanges?.length ? ["metadata_changed"] : []),
+	];
+}
+function canPublishActorObservation(observation: ExecutionObservation): boolean {
+	return (
+		speculativeConfig().processReuse.persistCompletedCertificates &&
+		observation.complete &&
+		actorUnpublishedReasons(observation).length === 0
+	);
 }
 async function captureActorDependencies(
 	observation: ExecutionObservation,

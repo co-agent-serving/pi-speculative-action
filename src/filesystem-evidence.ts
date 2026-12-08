@@ -1129,12 +1129,11 @@ export async function captureStableFile(
 	const verifyPath = observed?.verifyPath !== false;
 	if (
 		view.isNativeFastStat &&
-		!observed?.retainObject &&
 		process.platform === "linux" &&
 		(process.arch === "x64" || process.arch === "arm64") &&
 		(!observed?.stat || (observed.stat.isFile() && observed.stat.size <= 65536n))
 	) {
-		const binding = await view.pin(target, !verifyPath);
+		let binding: FilesystemObjectHandle | undefined = await view.pin(target, !verifyPath);
 		let dataFd: number | undefined;
 		try {
 			const before = fstatSync(binding.fd, { bigint: true });
@@ -1173,8 +1172,8 @@ export async function captureStableFile(
 				const hash = observed?.digest !== false ? createHash("sha256").update(payload) : undefined;
 				if (observed?.onChunk && bytesRead > 0) await observed.onChunk(payload);
 				if (verifyPath) {
-					const afterPath = await view.realpath(target);
-					const pathStat = await view.stat(target);
+					const { stat: pathStat, resolvedPath } = await view.statWithPath(target, false);
+					const afterPath = resolvedPath ?? (await view.realpath(target));
 					if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
 						throw new FilesystemCaptureChangedError("file_changed_during_capture");
 				}
@@ -1187,6 +1186,11 @@ export async function captureStableFile(
 					computation: TimelineInterval.own(new TimelineInterval(startedAt, performance.now())),
 				};
 				if (hash) rememberCapture(result, takenAtMs);
+				if (observed?.retainObject && retainContent && binding) {
+					const object = new CapturedFilesystemObject(binding, result);
+					binding = undefined;
+					return { ...result, object };
+				}
 				return result;
 			}
 		} catch (error) {
@@ -1194,7 +1198,7 @@ export async function captureStableFile(
 			throw error;
 		} finally {
 			if (dataFd !== undefined) closeSync(dataFd);
-			await binding.close();
+			await binding?.close();
 		}
 	}
 	let { handle, binding, stat: before } = await openFilesystemFile(target, verifyPath, view);
@@ -1228,10 +1232,17 @@ export async function captureStableFile(
 		if (bytesRead !== Number(before.size) || !sameFilesystemIdentity(before, after))
 			throw new FilesystemCaptureChangedError("file_changed_during_capture");
 		if (verifyPath) {
-			const afterPath = await view.realpath(target);
-			const pathStat = await view.stat(target);
-			if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
-				throw new FilesystemCaptureChangedError("file_changed_during_capture");
+			if (view.isNativeFastStat) {
+				const { stat: pathStat, resolvedPath } = await view.statWithPath(target, false);
+				const afterPath = resolvedPath ?? (await view.realpath(target));
+				if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
+					throw new FilesystemCaptureChangedError("file_changed_during_capture");
+			} else {
+				const afterPath = await view.realpath(target);
+				const pathStat = await view.stat(target);
+				if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
+					throw new FilesystemCaptureChangedError("file_changed_during_capture");
+			}
 		}
 		const result = {
 			hash: hash?.digest("hex") ?? "",

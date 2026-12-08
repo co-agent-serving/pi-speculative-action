@@ -440,7 +440,7 @@ export async function evaluateResourceQuery<Output>(
 			async (fsView) => {
 				const queryLeases = new LeaseScope();
 				const ownedLeases = new LeaseScope();
-				const retainedSet = new Set<ResourceVersionToken>();
+				const tempProofLeases = new LeaseScope();
 				const recover = session?.reader(root, signal, (token) => {
 					queryLeases.adopt(token, releaseResourceVersion);
 				});
@@ -458,11 +458,34 @@ export async function evaluateResourceQuery<Output>(
 				// Keep the initiating view first: it owns the query's root resolution, even when another source answers first.
 				const proofs = new Map<ResourceVersionToken, Map<string, ResourceObservation>>([[version, new Map()]]);
 				// For output/speculative queries (which always perform full unmemoized validation before returning
-				// or adopting), deduplicate already-validated (manager, dependency, fingerprint) checks inside one query.
+				// or adopting), deduplicate already-validated and in-flight (manager, dependency, fingerprint) checks inside one query.
 				const validatedObservations =
 					validation !== "prepared"
 						? new Map<ResourceVersionToken["manager"], Map<string, string>>()
 						: undefined;
+				const inflightValidations =
+					validation !== "prepared"
+						? new Map<
+								ResourceVersionToken["manager"],
+								Map<string, { fingerprint: string; promise: Promise<void> }>
+							>()
+						: undefined;
+				const coveredBy = (owner: ResourceVersionToken | undefined, input: ResourceVersionToken): boolean => {
+					if (
+						!owner ||
+						input.manager !== owner.manager ||
+						input.root !== owner.root ||
+						input.physicalRoot !== owner.physicalRoot ||
+						input.epoch !== owner.epoch
+					)
+						return false;
+					for (const [key, obs] of input.observations) {
+						const existing = owner.observations.get(key);
+						if (!existing || existing.fingerprint !== obs.fingerprint || existing.stamp !== obs.stamp)
+							return false;
+					}
+					return true;
+				};
 				const observe = (
 					token: ResourceVersionToken,
 					dependencies: ReadonlySet<string> | undefined,
@@ -545,11 +568,16 @@ export async function evaluateResourceQuery<Output>(
 									},
 									(items) =>
 										items.map((input) => {
-											const proof = ownedLeases.adopt(
+											if (coveredBy(captured, input)) {
+												const query = proofs.get(captured!);
+												if (query) for (const [key, entry] of input.observations) query.set(key, entry);
+												else proofs.set(captured!, new Map(input.observations));
+												return { ...captured!, observations: new Map(input.observations), view: undefined };
+											}
+											const proof = tempProofLeases.adopt(
 												session ? session.retain(input) : input.manager.retain(input),
 												releaseResourceVersion,
 											);
-											retainedSet.add(proof);
 											observe(proof, undefined);
 											return proof;
 										}),
@@ -568,12 +596,20 @@ export async function evaluateResourceQuery<Output>(
 											return;
 										}
 										const unvalidated: ResourceVersionToken[] = [];
+										const waitFor = new Set<Promise<void>>();
 										const seenInBatch = new Map<ResourceVersionToken["manager"], Map<string, string>>();
 										let conflict = false;
 										for (const proof of items) {
 											let batchMap = seenInBatch.get(proof.manager);
 											if (!batchMap) seenInBatch.set(proof.manager, (batchMap = new Map()));
 											const cached = validatedObservations.get(proof.manager);
+											const inflight = inflightValidations!.get(proof.manager);
+											const isOwnCapture =
+												Boolean(captured) &&
+												proof.manager === captured!.manager &&
+												proof.root === captured!.root &&
+												proof.physicalRoot === captured!.physicalRoot &&
+												proof.epoch === captured!.epoch;
 											let filtered: Map<string, ResourceObservation> | undefined;
 											for (const [depKey, obs] of proof.observations) {
 												const prev = batchMap.get(depKey);
@@ -583,6 +619,13 @@ export async function evaluateResourceQuery<Output>(
 												}
 												batchMap.set(depKey, obs.fingerprint);
 												if (cached?.get(depKey) === obs.fingerprint) continue;
+												if (isOwnCapture && captured!.observations.get(depKey)?.fingerprint === obs.fingerprint)
+													continue;
+												const pending = inflight?.get(depKey);
+												if (pending && pending.fingerprint === obs.fingerprint) {
+													waitFor.add(pending.promise);
+													continue;
+												}
 												(filtered ??= new Map()).set(depKey, obs);
 											}
 											if (conflict) break;
@@ -592,13 +635,38 @@ export async function evaluateResourceQuery<Output>(
 											await validateResourceInputs(items, true, fsView);
 											return;
 										}
-										if (!unvalidated.length) return;
-										await validateResourceInputs(unvalidated, true, fsView);
-										for (const proof of unvalidated) {
-											let cached = validatedObservations.get(proof.manager);
-											if (!cached) validatedObservations.set(proof.manager, (cached = new Map()));
-											for (const [depKey, obs] of proof.observations) cached.set(depKey, obs.fingerprint);
+										if (unvalidated.length) {
+											const run = validateResourceInputs(unvalidated, true, fsView).then(() => {
+												for (const proof of unvalidated) {
+													let cached = validatedObservations.get(proof.manager);
+													if (!cached) validatedObservations.set(proof.manager, (cached = new Map()));
+													for (const [depKey, obs] of proof.observations)
+														cached.set(depKey, obs.fingerprint);
+												}
+											});
+											const registered: Array<{
+												map: Map<string, { fingerprint: string; promise: Promise<void> }>;
+												key: string;
+												entry: { fingerprint: string; promise: Promise<void> };
+											}> = [];
+											for (const proof of unvalidated) {
+												let inflight = inflightValidations!.get(proof.manager);
+												if (!inflight) inflightValidations!.set(proof.manager, (inflight = new Map()));
+												for (const [depKey, obs] of proof.observations) {
+													const entry = { fingerprint: obs.fingerprint, promise: run };
+													inflight.set(depKey, entry);
+													registered.push({ map: inflight, key: depKey, entry });
+												}
+											}
+											waitFor.add(
+												run.finally(() => {
+													for (const { map, key, entry } of registered) {
+														if (map.get(key) === entry) map.delete(key);
+													}
+												}),
+											);
 										}
+										if (waitFor.size) await Promise.all(waitFor);
 									},
 									session?.memory,
 								);
@@ -610,27 +678,86 @@ export async function evaluateResourceQuery<Output>(
 										let bytes = captured?.view?.bytes ?? 0;
 										captured?.view?.seal();
 										const owned = captured ? [captured] : [];
+										const coalescedProofs: Array<
+											ResourceVersionToken & { observations: Map<string, ResourceObservation> }
+										> = [];
 										for (const [token, observations] of proofs)
 											if (observations.size && token !== captured) {
 												const selected =
 													observations.size === token.observations.size
 														? token
 														: { ...token, observations };
+												if (!inputs && token === initial && coveredBy(captured, selected)) continue;
+												if (!selected.view?.retained) {
+													if (coveredBy(captured, selected)) continue;
+													let target:
+														| (ResourceVersionToken & {
+																observations: Map<string, ResourceObservation>;
+														  })
+														| undefined;
+													for (const candidate of coalescedProofs) {
+														if (
+															candidate.manager !== selected.manager ||
+															candidate.root !== selected.root ||
+															candidate.physicalRoot !== selected.physicalRoot ||
+															candidate.epoch !== selected.epoch
+														)
+															continue;
+														let conflicts = false;
+														for (const [key, obs] of selected.observations) {
+															const existing = candidate.observations.get(key);
+															if (
+																existing &&
+																(existing.fingerprint !== obs.fingerprint ||
+																	existing.stamp !== obs.stamp)
+															) {
+																conflicts = true;
+																break;
+															}
+														}
+														if (!conflicts) {
+															target = candidate;
+															break;
+														}
+													}
+													if (!target) {
+														target = { ...selected, observations: new Map(), view: undefined };
+														coalescedProofs.push(target);
+													}
+													for (const [key, obs] of selected.observations) target.observations.set(key, obs);
+													continue;
+												}
 												const metadataBytes = retainMetadata
 													? Math.min(maxBytes - bytes, session?.remainingBytes ?? maxBytes)
 													: undefined;
-												const proof = retainedSet.has(selected)
-													? selected
-													: ownedLeases.adopt(
-															session
-																? session.retain(selected, metadataBytes)
-																: selected.manager.retain(selected, metadataBytes),
-															releaseResourceVersion,
-														);
-												retainedSet.add(proof);
+												const proof = ownedLeases.adopt(
+													session
+														? session.retain(selected, metadataBytes)
+														: selected.manager.retain(selected, metadataBytes),
+													releaseResourceVersion,
+												);
 												owned.push(proof);
 												bytes += proof.view?.bytes ?? 0;
 											}
+										if (coalescedProofs.length) {
+											const pins = [...new Set(coalescedProofs.map((item) => item.manager))].map((manager) =>
+												manager.acquire(),
+											);
+											try {
+												await tempProofLeases.dispose();
+												for (const merged of coalescedProofs) {
+													const proof = ownedLeases.adopt(
+														session ? session.retain(merged) : merged.manager.retain(merged),
+														releaseResourceVersion,
+													);
+													owned.push(proof);
+												}
+											} finally {
+												await Promise.allSettled(pins.map((release) => release()));
+											}
+										} else {
+											await tempProofLeases.dispose();
+										}
 										if (completed && validation === "output") await validateResourceInputs(owned, true, fsView);
 										if (!transfer) signal.throwIfAborted();
 										if (
@@ -675,6 +802,7 @@ export async function evaluateResourceQuery<Output>(
 				} finally {
 					await TimelineInterval.outside(async () => {
 						if (inputSource && !sealed) resourceVersions.delete(inputSource);
+						await tempProofLeases.dispose();
 						await ownedLeases.dispose();
 						await queryLeases.dispose();
 					});

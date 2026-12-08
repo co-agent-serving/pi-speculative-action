@@ -158,6 +158,67 @@ test("captured grep prunes non-matching directories on positive multi-segment gl
 	});
 });
 
+test("multi-file prepared grep coalesces proofs to one token and still rejects mid-query writes", async () => {
+	const cwd = await directories.create();
+	for (let i = 0; i < 10; i++) await writeFile(path.join(cwd, `f${i}.txt`), `line_${i} needle\n`);
+	await using profile = disposable(await createClosedSearchProfile(cwd));
+	const grep = profile.invocations.get("grep")!;
+	const request = { callID: "coalesce", args: { pattern: "needle" }, signal: AbortSignal.timeout(10000) };
+	const evaluated = await evaluateResourceQuery(
+		undefined,
+		{ signal: request.signal, inputs: () => [], onInputSource: () => {} },
+		path.parse(cwd).root,
+		(view) => grep.filesystem!(view, request),
+		PI_ACTION_SEMANTICS,
+		8 * 1024 * 1024,
+		true,
+		"output",
+	);
+	expect(evaluated).toBeDefined();
+	try {
+		expect(evaluated!.versions.length).toBe(1);
+		expect(evaluated!.output.result.content[0]).toMatchObject({ type: "text" });
+	} finally {
+		await Promise.all((evaluated?.versions ?? []).map((token) => token.release()));
+	}
+	// Soundness: mutating a captured file mid-query must still fail unmemoized output validation.
+	let mutated = false;
+	await expect(
+		evaluateResourceQuery(
+			undefined,
+			{ signal: request.signal, inputs: () => [], onInputSource: () => {} },
+			path.parse(cwd).root,
+			(view) =>
+				grep.filesystem!(
+					{
+						...view,
+						prepare: (binding, key, build, consume, resource, sig) =>
+							view.prepare!(
+								binding,
+								key,
+								build,
+								async (value, computation) => {
+									if (!mutated && resource?.endsWith("f0.txt")) {
+										mutated = true;
+										await writeFile(path.join(cwd, "f0.txt"), "mutated_after_capture\n");
+									}
+									return consume(value, computation);
+								},
+								resource,
+								sig,
+							),
+					},
+					request,
+				),
+			PI_ACTION_SEMANTICS,
+			8 * 1024 * 1024,
+			true,
+			"output",
+		),
+	).rejects.toThrow(/resource_fingerprint_changed|resource_operation_stale|search input size changed/);
+	expect(mutated).toBe(true);
+});
+
 test("a retained directory limit is rechecked when the observed directory shrinks", async () => {
 	const cwd = await directories.create();
 	for (const name of ["a", "b"]) await writeFile(path.join(cwd, name), "needle\n");

@@ -1317,8 +1317,24 @@ export class ResourceReadView {
 					},
 				};
 				const retainProofs = (proofs: Iterable<ResourceVersionToken>) => {
-					for (const proof of proofs)
-						(pending.proofs ??= []).push(proof.manager.retain({ ...proof, view: undefined }, undefined, this.memory));
+					const existing = pending.proofs;
+					for (const proof of mergeProofTokens(proofs)) {
+						if (
+							existing?.some(
+								(held) =>
+									held.manager === proof.manager &&
+									held.root === proof.root &&
+									held.physicalRoot === proof.physicalRoot &&
+									held.epoch === proof.epoch &&
+									[...proof.observations].every(([depKey, obs]) => {
+										const cur = held.observations.get(depKey);
+										return cur !== undefined && cur.fingerprint === obs.fingerprint && cur.stamp === obs.stamp;
+									}),
+							)
+						)
+							continue;
+						(pending.proofs ??= []).push(proof.manager.retain(proof, undefined, this.memory));
+					}
 				};
 				const entries = this.bindingEntries(prepared, identity);
 				if (
@@ -3399,6 +3415,46 @@ export function invalidateResourceInputs(
 				dependencies.add(key);
 		}
 	return [...new Set(tokens.flatMap((token) => token.view?.invalidate(dependencies) ?? []))];
+}
+function mergeProofTokens(proofs: Iterable<ResourceVersionToken>): ResourceVersionToken[] {
+	const merged: Array<ResourceVersionToken & { observations: Map<string, ResourceObservation> }> = [];
+	const byOwner = new Map<
+		ResourceVersionManager,
+		Array<ResourceVersionToken & { observations: Map<string, ResourceObservation> }>
+	>();
+	for (const proof of proofs) {
+		if (!proof.observations.size) continue;
+		let buckets = byOwner.get(proof.manager);
+		if (!buckets) byOwner.set(proof.manager, (buckets = []));
+		let target: (ResourceVersionToken & { observations: Map<string, ResourceObservation> }) | undefined;
+		for (const candidate of buckets) {
+			if (
+				candidate.root !== proof.root ||
+				candidate.physicalRoot !== proof.physicalRoot ||
+				candidate.epoch !== proof.epoch
+			)
+				continue;
+			let conflicts = false;
+			for (const [key, obs] of proof.observations) {
+				const existing = candidate.observations.get(key);
+				if (existing && (existing.fingerprint !== obs.fingerprint || existing.stamp !== obs.stamp)) {
+					conflicts = true;
+					break;
+				}
+			}
+			if (!conflicts) {
+				target = candidate;
+				break;
+			}
+		}
+		if (!target) {
+			target = { ...proof, observations: new Map(), view: undefined };
+			buckets.push(target);
+			merged.push(target);
+		}
+		for (const [key, obs] of proof.observations) target.observations.set(key, obs);
+	}
+	return merged;
 }
 export function resourceProofBytes(versions: readonly Pick<ResourceVersionToken, "observations">[]): number {
 	let bytes = 0;
