@@ -705,19 +705,10 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 							(request.action.executionFingerprint === executionFingerprint ? version.root : undefined);
 						if (!owned || !execute || !root) return undefined;
 						if (
-							invocation.checkCaptureBudget &&
-							invocation.authoritative &&
-							!versions.some((token) => token.view?.hasPreparedInputs)
-						) {
-							const target = request.action.resources[0];
-							if (
-								target &&
-								(await fs
-									.stat(path.resolve(request.action.resourceRoot ?? root, target))
-									.then((stat) => stat.isDirectory(), () => false))
-							)
-								return undefined;
-						}
+							invocation.requiresCapturedContent &&
+							!versions.some((token) => token.view?.hasPreparedInputs || token.view?.hasCapturedFileContent)
+						)
+							return undefined;
 						await invocation.checkCaptureBudget?.(request);
 						const maxBytes = Math.max(0, version.view!.remainingBytes - inputBytes(versions.slice(1)));
 						const session =
@@ -843,7 +834,11 @@ export function bindResourceOperation(
 	native?: NonNullable<ToolInvocation["authoritative"]>,
 	completeObservation: boolean | "single_query" = false,
 	checkCaptureBudget?: ToolInvocation["checkCaptureBudget"],
-): Pick<ToolInvocation, "authoritative" | "captureInputs" | "filesystem" | "filesystemRoot" | "checkCaptureBudget"> {
+	requiresCapturedContent = false,
+): Pick<
+	ToolInvocation,
+	"authoritative" | "captureInputs" | "filesystem" | "filesystemRoot" | "checkCaptureBudget" | "requiresCapturedContent"
+> {
 	type Capture = {
 		maxBytes: number;
 		inputs: Map<string, ResourceInput>;
@@ -861,6 +856,7 @@ export function bindResourceOperation(
 		filesystem: execute,
 		filesystemRoot: root,
 		checkCaptureBudget,
+		...(requiresCapturedContent ? { requiresCapturedContent: true } : {}),
 		captureInputs: (action, maxBytes, callID, session) => {
 			if (active.has(callID) || !Number.isFinite(maxBytes) || maxBytes <= 0)
 				throw new Error("resource_snapshot_budget_invalid");

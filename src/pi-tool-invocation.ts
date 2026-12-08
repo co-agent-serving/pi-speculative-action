@@ -272,6 +272,7 @@ export async function createClosedSearchProfile(cwd: string) {
 				tool === "grep" ? (request) => engine!.search(cwd, request.args as GrepInput, request.signal) : undefined,
 				"single_query",
 				tool === "grep" ? (request) => engine!.checkCaptureBudget(cwd, request.args as GrepInput, request.signal) : undefined,
+				tool === "grep",
 			),
 		});
 	}

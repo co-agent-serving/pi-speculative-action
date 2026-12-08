@@ -1106,7 +1106,7 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 	}
 });
 
-test("aborts a stalled low-lead runtime_sandbox candidate when its join budget expires and falls back natively", async () => {
+test("aborts a stalled low-lead exclusive_branch candidate when its join budget expires and falls back natively", async () => {
 	const runtimeSandbox: SpeculativeExecutionRoute = {
 		backend: "linux_process_reuse",
 		fingerprint: "sandbox",
@@ -1118,7 +1118,7 @@ test("aborts a stalled low-lead runtime_sandbox candidate when its join budget e
 	const rejections: string[] = [];
 	let forkAborted = false;
 	const cfg = new SpeculativeConfiguration({
-		runtime: { processJoinWaitMinMs: 60, processJoinWaitHeadStartMultiplier: 2 },
+		runtime: { exclusiveJoinWaitBaseMs: 60, exclusiveJoinWaitHeadStartMultiplier: 2 },
 	});
 	await cfg.run(async () => {
 		const session = new LocalExecutionSession<string>({
@@ -1161,7 +1161,7 @@ test("aborts a stalled low-lead runtime_sandbox candidate when its join budget e
 	});
 });
 
-test("caps head-start-scaled runtime_sandbox join wait at processJoinWaitMaxMs", async () => {
+test("caps head-start-scaled exclusive_branch join wait at exclusiveJoinWaitMaxMs", async () => {
 	const runtimeSandbox: SpeculativeExecutionRoute = {
 		backend: "linux_process_reuse",
 		fingerprint: "sandbox",
@@ -1173,10 +1173,9 @@ test("caps head-start-scaled runtime_sandbox join wait at processJoinWaitMaxMs",
 	const rejections: string[] = [];
 	const cfg = new SpeculativeConfiguration({
 		runtime: {
-			processJoinWaitMinMs: 20,
-			processJoinWaitLowLeadThresholdMs: 0,
-			processJoinWaitHeadStartMultiplier: 20,
-			processJoinWaitMaxMs: 90,
+			exclusiveJoinWaitBaseMs: 20,
+			exclusiveJoinWaitHeadStartMultiplier: 20,
+			exclusiveJoinWaitMaxMs: 90,
 		},
 	});
 	await cfg.run(async () => {
@@ -1222,30 +1221,28 @@ test("caps head-start-scaled runtime_sandbox join wait at processJoinWaitMaxMs",
 	});
 });
 
-test("uses processJoinWaitLowLeadMs for near-zero head-start runtime_sandbox candidates", async () => {
-	const runtimeSandbox: SpeculativeExecutionRoute = {
-		backend: "linux_process_reuse",
-		fingerprint: "sandbox",
-		scope: "runtime",
-		isolation: "runtime_sandbox",
+test("applies smooth exclusiveJoinWaitBaseMs to any exclusive_branch world regardless of isolation backend", async () => {
+	const fsBranch: SpeculativeExecutionRoute = {
+		backend: "workspace_branch",
+		fingerprint: "fs-branch",
+		scope: "fallback",
+		isolation: "workspace_branch",
 		reuse: "exclusive_branch",
 	};
 	const stalled = gated();
 	const rejections: string[] = [];
 	const cfg = new SpeculativeConfiguration({
 		runtime: {
-			processJoinWaitMinMs: 2000,
-			processJoinWaitLowLeadThresholdMs: 200,
-			processJoinWaitLowLeadMs: 70,
-			processJoinWaitHeadStartMultiplier: 5,
-			processJoinWaitMaxMs: 3500,
+			exclusiveJoinWaitBaseMs: 70,
+			exclusiveJoinWaitHeadStartMultiplier: 5,
+			exclusiveJoinWaitMaxMs: 3500,
 		},
 	});
 	await cfg.run(async () => {
 		const session = new LocalExecutionSession<string>({
 			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
 			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd()),
-			route: async () => runtimeSandbox,
+			route: async () => fsBranch,
 			authorize: async () => ({ ok: true }),
 			capture: async () => undefined,
 			native: async () => "native-fast",

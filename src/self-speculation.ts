@@ -131,8 +131,7 @@ export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 	retryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkRetryStreamUpdates,
 	boundaryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkBoundaryStreamUpdates,
 });
-const THINKING_ACTION_INTENT_CUE =
-	/(?:\b(?:let me|let's|i'll|i will|i should|i need to|i can)\s+(?:check|read|inspect|look|run|execute|edit|modify|change|search|grep|test|build|compile|reproduce|open|view|examine|verify|find|list|diff|apply|update|fix|patch|write|create|remove|delete|revert|reset|checkout|commit|install)\b|\b(?:now|next)[,:]?\s+(?:check|read|inspect|look|run|execute|edit|modify|change|search|grep|test|build|compile|reproduce|open|view|examine|verify|apply|update|fix|patch|write)\b|(?:让我|我来|先(?:查看|检查|看看|运行|搜索|读取|修改|编辑|测试|编译|复现)|接下来(?:查看|检查|运行|修改|编辑|测试|编译)|现在(?:查看|检查|运行|修改|编辑|测试|编译)))/i;
+const REASONING_PARAGRAPH_BREAK = /\n[ \t]*\n/;
 interface PendingFork {
 	readonly schedule: ActorProbeSchedule;
 	readonly reuseFeedback?: unknown;
@@ -152,7 +151,7 @@ interface PendingFork {
 	phase: "unbound" | "ready" | "probing" | "settled";
 	attempts: number;
 	lastProbeOutputChunks: number;
-	lastIntentProbeChunks: number;
+	lastStructuralProbeChunks: number;
 	retryAt: number;
 	boundaryReady: boolean;
 	boundaryProbed: boolean;
@@ -247,7 +246,7 @@ export class ActorForkPlanSource {
 			phase: "unbound",
 			attempts: 0,
 			lastProbeOutputChunks: 0,
-			lastIntentProbeChunks: -Infinity,
+			lastStructuralProbeChunks: -Infinity,
 			retryAt: schedule.initialStreamUpdates ?? 1,
 			boundaryReady: false,
 			boundaryProbed: false,
@@ -289,16 +288,16 @@ export class ActorForkPlanSource {
 			if (
 				event.type === "thinking_delta" &&
 				!pending.boundaryProbed &&
-				/[.!?\n:。！？]/.test(event.delta)
+				event.delta.includes("\n") &&
+				REASONING_PARAGRAPH_BREAK.test(pending.reasoning.slice(-Math.max(4, event.delta.length + 2)))
 			) {
-				const intentSpacing =
-					pending.schedule.retryStreamUpdates * (pending.attempts < 4 ? 1 : 2);
+				const structuralSpacing =
+					pending.schedule.retryStreamUpdates * (pending.attempts < 3 ? 1 : pending.attempts < 5 ? 2 : 3);
 				if (
-					pending.outputChunks - pending.lastProbeOutputChunks >= Math.max(8, intentSpacing) &&
-					pending.outputChunks - pending.lastIntentProbeChunks >= Math.max(8, intentSpacing) &&
-					THINKING_ACTION_INTENT_CUE.test(pending.reasoning.slice(-180))
+					pending.outputChunks - pending.lastProbeOutputChunks >= Math.max(8, structuralSpacing) &&
+					pending.outputChunks - pending.lastStructuralProbeChunks >= Math.max(8, structuralSpacing)
 				) {
-					pending.lastIntentProbeChunks = pending.outputChunks;
+					pending.lastStructuralProbeChunks = pending.outputChunks;
 					pending.retryAt = Math.min(pending.retryAt, pending.outputChunks);
 				}
 			}

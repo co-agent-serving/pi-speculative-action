@@ -847,23 +847,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const runtimeCfg = speculativeConfig().runtime;
 				if (
 					actor &&
-					entry.route.isolation === "runtime_sandbox" &&
 					entry.route.reuse === "exclusive_branch" &&
 					entry.work.execution.status === "running" &&
-					runtimeCfg.processJoinWaitMinMs > 0
+					runtimeCfg.exclusiveJoinWaitBaseMs > 0
 				) {
 					const headStartMs = Math.max(0, performance.now() - entry.work.execution.startedAt);
 					const scaledBudgetMs =
-						runtimeCfg.processJoinWaitLowLeadThresholdMs > 0 &&
-						headStartMs < runtimeCfg.processJoinWaitLowLeadThresholdMs
-							? Math.min(runtimeCfg.processJoinWaitMinMs, runtimeCfg.processJoinWaitLowLeadMs)
-							: Math.max(
-									runtimeCfg.processJoinWaitMinMs,
-									Math.round(headStartMs * runtimeCfg.processJoinWaitHeadStartMultiplier),
-								);
+						runtimeCfg.exclusiveJoinWaitBaseMs +
+						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
 					const joinBudgetMs =
-						runtimeCfg.processJoinWaitMaxMs > 0
-							? Math.min(runtimeCfg.processJoinWaitMaxMs, scaledBudgetMs)
+						runtimeCfg.exclusiveJoinWaitMaxMs > 0
+							? Math.min(runtimeCfg.exclusiveJoinWaitMaxMs, scaledBudgetMs)
 							: scaledBudgetMs;
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), joinBudgetMs);

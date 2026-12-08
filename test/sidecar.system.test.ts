@@ -375,7 +375,7 @@ test("supersedes a stale in-flight early thinking probe when thinking_end arrive
 	}
 });
 
-test("mid-thinking agreement does not suppress later action-intent or thinking_end probes and weights whole-call confidence", async () => {
+test("mid-thinking agreement does not suppress later paragraph-boundary or thinking_end probes and weights whole-call confidence", async () => {
 	const forkSnapshots: Array<{ attempt: number; reasoning: string }> = [];
 	let calls = 0;
 	await using http = await sidecar((request, response) => {
@@ -435,9 +435,9 @@ test("mid-thinking agreement does not suppress later action-intent or thinking_e
 		for (let i = 0; i < 10; i++) think("word ");
 		await expect.poll(() => forkSnapshots.length).toBe(2);
 		// Next scheduled periodic probe would be at chunk 11 + 10*2 = 31.
-		// Emit 10 chunks with an action-intent sentence ending at chunk 21 -> triggers Attempt 3 early!
+		// Emit 10 chunks ending with a language-agnostic paragraph break at chunk 21 -> triggers Attempt 3 early!
 		for (let i = 0; i < 9; i++) think("still thinking ");
-		think("Let me inspect intent.txt.");
+		think("step complete.\n\n");
 		await expect.poll(() => forkSnapshots.length).toBe(3);
 		await host.ready(["intent.txt"], "self-speculation");
 		// Attempt 4 at chunk 21 + 40 = 61 hits transient HTTP 503 and must NOT kill thinking_end Attempt 5.
@@ -551,9 +551,9 @@ test("reuses prewarmed context on attempt 1 with max_calls=1, falls back on 422,
 		think("b");
 		const inFlight = await secondStarted.promise;
 		expect(forkBodies[1]!.context).toEqual({ provider_payload: payload });
-		// Emit an action-intent cue while Attempt 2 is still in-flight: must NOT abort Attempt 2.
+		// Emit a paragraph break while Attempt 2 is still in-flight: must NOT abort Attempt 2.
 		for (let i = 0; i < 8; i++) think("more ");
-		think("Let me read intent-after-complete.txt.");
+		think("next paragraph.\n\n");
 		expect(aborted).toBe(0);
 		// Completing Attempt 2 emits its result and immediately fires Attempt 3 with cached empty context.
 		inFlight.end(forkReply("in-flight.txt", 0.96));
@@ -729,20 +729,20 @@ test("uses lower forkObservationMinConfidence for read-only observation tools wh
 	}
 });
 
-test("caps late-attempt action-intent spacing at 2x retryStreamUpdates so late cues trigger before thinking_end", () => {
+test("triggers late-attempt probes on language-agnostic paragraph boundaries before periodic backoff", () => {
 	const plan = createActorForkPlanSource({
 		maxAttempts: 8,
 		initialStreamUpdates: 0,
 		retryStreamUpdates: 10,
 		boundaryStreamUpdates: 1,
 	});
-	plan.startTurn("t-intent");
-	plan.bindActorRequest("t-intent");
+	plan.startTurn("t-struct");
+	plan.bindActorRequest("t-struct");
 	// Claim attempt 1 at chunk 0 (pre-stream)
-	expect(plan.claimPendingProbe("t-intent")?.attempt).toBe(1);
-	plan.finishProbe("t-intent");
+	expect(plan.claimPendingProbe("t-struct")?.attempt).toBe(1);
+	plan.finishProbe("t-struct");
 	const think = (delta: string) =>
-		plan.observeActorDelta("t-intent", {
+		plan.observeActorDelta("t-struct", {
 			type: "thinking_delta",
 			contentIndex: 0,
 			delta,
@@ -754,13 +754,13 @@ test("caps late-attempt action-intent spacing at 2x retryStreamUpdates so late c
 		const snap = think("x");
 		if (snap) {
 			attempts = snap.attempt;
-			plan.finishProbe("t-intent");
+			plan.finishProbe("t-struct");
 		}
 	}
 	expect(attempts).toBe(5);
-	// At attempts=5, normal backoff is 8*10 = 80 chunks, whereas capped intentSpacing is 2*10 = 20 chunks (previously 3*10 = 30, and 4*10 = 40 at att>=6).
-	for (let i = 0; i < 19; i++) expect(think("y")).toBeUndefined();
-	const lateCue = think(" Let's execute pytest now.");
-	expect(lateCue?.attempt).toBe(6);
-	plan.closeTurn("t-intent");
+	// At attempts=5, periodic backoff is 8*10 = 80 chunks, whereas structural paragraph spacing is 3*10 = 30 chunks.
+	for (let i = 0; i < 29; i++) expect(think("y")).toBeUndefined();
+	const lateBreak = think("\n\n");
+	expect(lateBreak?.attempt).toBe(6);
+	plan.closeTurn("t-struct");
 });

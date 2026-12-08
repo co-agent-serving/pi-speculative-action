@@ -824,6 +824,12 @@ export class ResourceReadView {
 			[...entries.values()].some((entry) => entry.phase === "retained" && entry.destination.retained),
 		);
 	}
+	get hasCapturedFileContent(): boolean {
+		for (const entry of this.entries.values()) {
+			if (entry.type === "file" && entry.content !== undefined) return true;
+		}
+		return false;
+	}
 	get canRetainObject(): boolean {
 		return (
 			!this.verifyingInputs &&
