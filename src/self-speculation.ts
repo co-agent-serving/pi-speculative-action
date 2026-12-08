@@ -294,14 +294,6 @@ export class ActorForkPlanSource {
 				) {
 					pending.lastIntentProbeChunks = pending.outputChunks;
 					pending.retryAt = Math.min(pending.retryAt, pending.outputChunks);
-					if (
-						pending.phase === "probing" &&
-						pending.outputChunks - pending.lastProbeOutputChunks >= pending.schedule.retryStreamUpdates
-					) {
-						pending.probeController?.abort();
-						pending.probeController = undefined;
-						pending.phase = "ready";
-					}
 				}
 			}
 		}
@@ -492,6 +484,7 @@ interface TurnState {
 	forkTask?: Promise<void>;
 	providerPayload?: unknown;
 	forkContextCached?: boolean;
+	forkContextPrewarmFallback?: boolean;
 	lastCommittedBatchKey?: string;
 	readonly actorActionKeys: Set<string>;
 	readonly forkCandidateKeys: Set<string>;
@@ -501,7 +494,9 @@ interface TurnState {
 	readonly modelKey: string;
 }
 /** Unknown until declared; a declaration serves only the kinds it lists as true. */
-type ControlPlaneCapabilities = Partial<Record<"fork" | "candidates" | "logprobs" | "provider" | "cachedContext", boolean>>;
+type ControlPlaneCapabilities = Partial<
+	Record<"fork" | "candidates" | "logprobs" | "provider" | "cachedContext" | "prewarmedContext", boolean>
+>;
 class ControlPlaneHttpError extends Error {
 	readonly status: number;
 	constructor(status: number) {
@@ -779,7 +774,12 @@ export class SelfSpeculationCoordinator {
 		if (probe.attempt > 1) this.counters.forkRetries++;
 		this.counters.forkRequests++;
 		const signal = this.actorForkPlanSource.probeSignal(state.turnID);
-		const reuseCachedContext = probe.attempt > 1 && state.forkContextCached === true && served?.cachedContext === true;
+		const sameOrigin = originOf(state.model.baseUrl) === originOf(settings.endpoint);
+		const reusePrewarmed =
+			!state.forkContextPrewarmFallback && sameOrigin && served?.prewarmedContext === true;
+		const reuseCachedContext =
+			reusePrewarmed ||
+			(probe.attempt > 1 && state.forkContextCached === true && served?.cachedContext === true);
 		const forkContext = reuseCachedContext
 			? {}
 			: state.providerPayload !== undefined
@@ -838,7 +838,10 @@ export class SelfSpeculationCoordinator {
 						error instanceof ControlPlaneHttpError &&
 						(error.status === 422 || error.status === 408 || error.status === 429 || error.status === 503)
 					) {
-						if (error.status === 422) state.forkContextCached = true;
+						if (error.status === 422) {
+							if (reusePrewarmed && !state.forkContextCached) state.forkContextPrewarmFallback = true;
+							else state.forkContextCached = true;
+						}
 						const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
 						if (exhausted) this.actorForkPlanSource.publish(state.turnID, []);
 						return;
@@ -1180,6 +1183,7 @@ export class SelfSpeculationCoordinator {
 								]),
 							),
 							cachedContext: body?.cached_context === true,
+							prewarmedContext: body?.prewarmed_context === true,
 						},
 					);
 			})
@@ -1256,6 +1260,7 @@ function forkPayload(settings: SelfSpeculationSettings) {
 		...(settings.forkForcedPrefix === "auto" ? {} : { forced_prefix: settings.forkForcedPrefix }),
 		require_logprobs: requiresForkLogprobs(settings),
 		max_draft_tokens: settings.maxDraftTokens,
+		...(settings.forkMaxCalls > 0 ? { max_calls: settings.forkMaxCalls } : {}),
 		...(settings.draftBoundary === "auto" ? {} : { draft_boundary: settings.draftBoundary }),
 	};
 }

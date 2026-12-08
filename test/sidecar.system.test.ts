@@ -461,3 +461,109 @@ test("mid-thinking agreement does not suppress later action-intent or thinking_e
 		await roots.dispose();
 	}
 });
+
+test("reuses prewarmed context on attempt 1 with max_calls=1, falls back on 422, and avoids aborting in-flight intent probes", async () => {
+	const forkBodies: Record<string, unknown>[] = [];
+	const secondStarted = Promise.withResolvers<ServerResponse>();
+	let calls = 0;
+	let aborted = 0;
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(
+				JSON.stringify({
+					capabilities: { fork: true, logprobs: true, provider: true },
+					cached_context: true,
+					prewarmed_context: true,
+				}),
+			);
+			return;
+		}
+		if (request.path !== defaults.forkPath) {
+			response.end("{}");
+			return;
+		}
+		forkBodies.push(request.body);
+		calls++;
+		if (calls === 1) {
+			// Simulate missing prewarm on attempt 1 -> client must fall back to full provider_payload on attempt 2.
+			response.writeHead(422).end(JSON.stringify({ detail: "context not prewarmed" }));
+			return;
+		}
+		if (calls === 2) {
+			secondStarted.resolve(response);
+			return;
+		}
+		response.end(forkReply("intent-after-complete.txt", 0.96));
+	});
+	const roots = temporaryDirectories("pi-sidecar-prewarm-");
+	const cwd = await roots.create();
+	const settings = normalizeSelfSpeculationSettings({
+		enabled: true,
+		endpoint: http.endpoint,
+		forkTransport: "sidecar",
+		forkMaxAttempts: 5,
+		forkRetryStreamUpdates: 2,
+		forkBoundaryStreamUpdates: 1,
+	});
+	const coordinator = new SelfSpeculationCoordinator({
+		settings: () => settings,
+		requestID: () => "req-prewarm",
+		fetch(url, init) {
+			if (String(url).endsWith(settings.forkPath)) {
+				init?.signal?.addEventListener("abort", () => {
+					aborted++;
+				}, { once: true });
+			}
+			return fetch(url, init);
+		},
+	});
+	const host = systemHost(
+		cwd,
+		[createReadTool(cwd)],
+		{ actorForkPlanSource: coordinator.actorForkPlanSource },
+		{ selfSpeculation: settings },
+	);
+	try {
+		await writeFile(path.join(cwd, "in-flight.txt"), "in-flight");
+		await writeFile(path.join(cwd, "intent-after-complete.txt"), "after");
+		const sameOriginModel = { ...testModel("actor"), baseUrl: `${http.endpoint}/v1` };
+		coordinator.startTurn("t1", sameOriginModel, { messages: [] }, 1);
+		// Wait for capabilities negotiation to populate prewarmedContext=true.
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		await host.start("t1");
+		const payload = { model: "actor", messages: [{ role: "user", content: "read file" }] };
+		coordinator.decorateActorPayload(payload);
+		const think = (text: string) =>
+			coordinator.observeActorOutput({
+				type: "thinking_delta",
+				contentIndex: 0,
+				delta: text,
+				partial: undefined as never,
+			});
+		// Attempt 1 omits context thanks to prewarmed_context=true and requests max_calls=1.
+		think("hmm ");
+		await expect.poll(() => forkBodies.length).toBe(1);
+		expect(forkBodies[0]!.context).toEqual({});
+		expect((forkBodies[0]!.options as Record<string, unknown>).max_calls).toBe(1);
+		// Attempt 2 falls back to full provider_payload after attempt 1 returned 422.
+		think("a");
+		think("b");
+		const inFlight = await secondStarted.promise;
+		expect(forkBodies[1]!.context).toEqual({ provider_payload: payload });
+		// Emit an action-intent cue while Attempt 2 is still in-flight: must NOT abort Attempt 2.
+		for (let i = 0; i < 8; i++) think("more ");
+		think("Let me read intent-after-complete.txt.");
+		expect(aborted).toBe(0);
+		// Completing Attempt 2 emits its result and immediately fires Attempt 3 with cached empty context.
+		inFlight.end(forkReply("in-flight.txt", 0.96));
+		await expect.poll(() => forkBodies.length).toBe(3);
+		expect(forkBodies[2]!.context).toEqual({});
+		await host.ready(["in-flight.txt", "intent-after-complete.txt"], "self-speculation");
+		expect(aborted).toBe(0);
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await Promise.all([host.dispose(), coordinator.dispose()]);
+		await roots.dispose();
+	}
+});
