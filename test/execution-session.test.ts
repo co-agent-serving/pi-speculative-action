@@ -1280,3 +1280,42 @@ test("uses processJoinWaitLowLeadMs for near-zero head-start runtime_sandbox can
 		}
 	});
 });
+
+test("prewarms runtime execution worlds once per cwd during startTurn without blocking turn startup", async () => {
+	const cwd = await directories.create();
+	const prepareGate = gated();
+	let prepareCalls = 0;
+	const base = resourceWorld();
+	const runtimeWorld = registerExecutionWorld(
+		{
+			...base,
+			id: "test_runtime_prewarm",
+			scope: "runtime" as const,
+			isolation: "runtime_sandbox" as const,
+			speculation: {
+				...base.speculation!,
+				tools: ["read"],
+				prepare: async ({ signal }: { readonly cwd: string; readonly signal?: AbortSignal }) => {
+					prepareCalls++;
+					await Promise.race([prepareGate.wait(), aborted(signal!, prepareGate)]);
+					signal?.throwIfAborted();
+				},
+			},
+		},
+		{ operations: ["speculation"], verify: async () => ({ fingerprint: "test-prewarm-fp", externalEffects: "excluded" as const }) },
+	);
+	const host = systemHost(cwd, [createReadTool(cwd)], { executionWorlds: [runtimeWorld] });
+	try {
+		await host.start("turn-1");
+		await prepareGate.entered;
+		expect(prepareCalls).toBe(1);
+		prepareGate.release();
+		await host.finish();
+		await host.start("turn-2");
+		await host.finish();
+		expect(prepareCalls).toBe(1);
+	} finally {
+		prepareGate.release();
+		await host.dispose();
+	}
+});

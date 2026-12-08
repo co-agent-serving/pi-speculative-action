@@ -1247,6 +1247,15 @@ function assembleAgentExecutionHost(
 		};
 		turns.set(turnID, turn);
 		controllers.set(turn, controller);
+		if (settings.enabled && settings.reuseEnabled !== false && startInput.tools.length)
+			void pending
+				.track(
+					executionGateway.prewarm(
+						options.cwd,
+						startInput.tools.map((tool) => tool.name),
+					),
+				)
+				.catch(() => {});
 		await subscriptions.publish("turn_started", {
 			startInput,
 			data,

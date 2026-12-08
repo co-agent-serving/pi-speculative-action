@@ -1,6 +1,7 @@
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { TSchema } from "@earendil-works/pi-ai";
 import { AsyncLocalStorage } from "node:async_hooks";
+import path from "node:path";
 import type { ActionEffect, ActionKey, ActionSemanticsDefinition } from "./action-semantics.ts";
 import { cloneSharedData, errorMessage, immutableSnapshot, stableValueHash } from "./primitives.ts";
 import type { ResourceInputSession, ToolFilesystemOperations } from "./resource-version.ts";
@@ -1118,6 +1119,8 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 			readonly fingerprint: string;
 		}
 	>();
+	private readonly prewarmed = new Map<string, Promise<void>>();
+	private readonly prewarmController = new AbortController();
 	constructor(
 		worlds: readonly ExecutionWorld<Context, Output, ObservationContext>[],
 		speculationEnabled: (backend: string) => boolean = () => true,
@@ -1259,7 +1262,45 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 			}),
 		);
 	}
+	/** Background-prepare runtime speculation worlds (e.g. sandbox/overlay probes) during idle turn startup. */
+	prewarm(cwd: string, tools?: readonly string[]): Promise<void> {
+		if (this.lifecycle.sealed || !cwd) return Promise.resolve();
+		const resolvedCwd = path.resolve(cwd);
+		const tasks: Promise<void>[] = [];
+		for (const world of this.worldsByID.values()) {
+			if (
+				world.scope !== "runtime" ||
+				!world.speculation?.prepare ||
+				this.admission?.(world, "speculation") ||
+				!this.speculationEnabled(world.id)
+			)
+				continue;
+			if (tools && (!tools.length || !tools.some((tool) => supportsTool(world.speculation!, tool))))
+				continue;
+			const key = `${world.id}:${resolvedCwd}`;
+			let task = this.prewarmed.get(key);
+			if (!task) {
+				const preparation: ExecutionWorldPreparation = {
+					cwd: resolvedCwd,
+					signal: this.prewarmController.signal,
+				};
+				task = this.lifecycle
+					.admit(async () => {
+						await qualifyExecutionWorld(world, "speculation", preparation);
+						await world.speculation!.prepare!(preparation);
+						this.observeRoute(world.id, "speculation", resolvedCwd, "ready", "Route prepared successfully");
+					})
+					.catch(() => {
+						if (this.prewarmed.get(key) === task) this.prewarmed.delete(key);
+					});
+				this.prewarmed.set(key, task);
+			}
+			tasks.push(task);
+		}
+		return tasks.length ? Promise.all(tasks).then(() => undefined) : Promise.resolve();
+	}
 	dispose(): Promise<void> {
+		this.prewarmController.abort();
 		return this.lifecycle.dispose(async () => {
 			const closed = await Promise.allSettled(
 				[...this.worldsByID.values()].map(async (world) => world.dispose?.()),
