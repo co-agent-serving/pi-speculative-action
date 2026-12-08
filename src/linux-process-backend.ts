@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { on, once } from "node:events";
 import type { BigIntStats } from "node:fs";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -4175,6 +4175,93 @@ function verifyProcessOutput(
 		incompleteReasons: [...observation.incompleteReasons, "output_bytes_unproven"],
 	};
 }
+function readProcessGroup(pid: number): number | undefined {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const end = stat.lastIndexOf(")");
+		if (end < 0) return undefined;
+		const fields = stat.slice(end + 2).split(" ");
+		const pgid = Number(fields[2]);
+		return Number.isSafeInteger(pgid) && pgid > 1 ? pgid : undefined;
+	} catch {
+		return undefined;
+	}
+}
+function collectDescendantPids(rootPid: number): number[] {
+	const visited = new Set<number>([rootPid]);
+	const queue = [rootPid];
+	const descendants: number[] = [];
+	while (queue.length && visited.size < 4096) {
+		const pid = queue.shift()!;
+		let tasks: string[];
+		try {
+			tasks = readdirSync(`/proc/${pid}/task`);
+		} catch {
+			continue;
+		}
+		for (const tid of tasks) {
+			let raw: string;
+			try {
+				raw = readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8");
+			} catch {
+				continue;
+			}
+			for (const token of raw.trim().split(/\s+/)) {
+				const childPid = Number(token);
+				if (!Number.isSafeInteger(childPid) || childPid <= 1 || visited.has(childPid)) continue;
+				visited.add(childPid);
+				descendants.push(childPid);
+				queue.push(childPid);
+			}
+		}
+	}
+	return descendants;
+}
+function killProcessTree(rootPid: number): void {
+	const hostPgid = process.platform === "linux" ? readProcessGroup(process.pid) : undefined;
+	const killDescendants = () => {
+		if (process.platform !== "linux") return;
+		const descendants = collectDescendantPids(rootPid);
+		const pgids = new Set<number>();
+		if (hostPgid !== undefined) {
+			for (const pid of descendants) {
+				const pgid = readProcessGroup(pid);
+				if (pgid && pgid !== rootPid && pgid !== hostPgid && pgid !== process.pid) pgids.add(pgid);
+			}
+		}
+		// Kill distinct descendant process groups and individual descendants before root so
+		// confined child trees (e.g. sandlock -> setsid/new-pgid cargo/rustc) cannot survive SIGKILL.
+		for (const pgid of pgids) {
+			try {
+				process.kill(-pgid, "SIGKILL");
+			} catch {
+				/* Process group may already have exited. */
+			}
+		}
+		for (let i = descendants.length - 1; i >= 0; i--) {
+			try {
+				process.kill(descendants[i]!, "SIGKILL");
+			} catch {
+				/* Descendant may already have exited. */
+			}
+		}
+	};
+	killDescendants();
+	// Re-sweep while root is still alive to catch children spawned during the first pass.
+	killDescendants();
+	if (rootPid > 1 && rootPid !== hostPgid && rootPid !== process.pid) {
+		try {
+			process.kill(-rootPid, "SIGKILL");
+		} catch {
+			/* Process group may already have exited. */
+		}
+	}
+	try {
+		process.kill(rootPid, "SIGKILL");
+	} catch {
+		/* Root process may already have exited. */
+	}
+}
 async function runSpawn(
 	[executable, ...args]: readonly [string, ...string[]],
 	options: Pick<ProcessExecutionRequest, "cwd" | "environment" | "signal" | "timeout"> & {
@@ -4262,14 +4349,24 @@ async function runSpawn(
 	]);
 	void drained.catch(() => undefined);
 	if (options.stdin) child.stdin?.end(options.stdin);
-	const terminate = () => {
-		if (!child.pid) return;
-		try {
-			process.kill(-child.pid, "SIGKILL");
-		} catch {
-			child.kill("SIGKILL");
+	let terminated = false;
+	const destroyStreams = () => {
+		for (const stream of child.stdio) {
+			if (stream && typeof (stream as { destroy?: () => void }).destroy === "function")
+				(stream as { destroy: () => void }).destroy();
 		}
 	};
+	const terminate = () => {
+		if (terminated) return;
+		terminated = true;
+		const pid = child.pid;
+		if (!pid) return;
+		killProcessTree(pid);
+		if (child.exitCode !== null || child.signalCode !== null) destroyStreams();
+	};
+	child.once("exit", () => {
+		if (terminated) destroyStreams();
+	});
 	options.signal?.addEventListener("abort", terminate, { once: true });
 	let timedOut = false;
 	const timeout =
@@ -4300,6 +4397,10 @@ async function runSpawn(
 	} catch (error) {
 		terminate();
 		await completed.catch(() => undefined);
+		if (options.signal?.aborted) throw new Error("aborted");
+		if (timedOut) throw new Error(`timeout:${options.timeout}`);
+		if (!captureComplete && !options.streamBeyondCaptureLimit)
+			throw new Error("process_output_budget_exceeded");
 		throw error;
 	} finally {
 		clearTimeout(timeout);

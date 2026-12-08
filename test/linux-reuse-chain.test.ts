@@ -400,3 +400,73 @@ test
 		!stale,
 	]);
 });
+
+test.skipIf(process.platform !== "linux")(
+	"aborting a confined speculative process kills detached/new-pgid descendants without hanging pipes",
+	{ timeout: 30_000 },
+	async () => {
+		const fixture = await createLinuxProcessBenchmark(
+			"pi-abort-tree-",
+			"overlayfs",
+			{},
+			path.join(os.homedir(), ".cache", "pi-speculative-action", "abort-tree"),
+		);
+		let grandchildPid: number | undefined;
+		const controller = new AbortController();
+		await using _cleanup = onExit(async () => {
+			controller.abort();
+			if (grandchildPid) {
+				try {
+					process.kill(grandchildPid, "SIGKILL");
+				} catch {
+					/* Already exited. */
+				}
+			}
+			await fixture.dispose();
+		});
+		await fixture.write("seed.txt", "seed\n");
+		await fixture.commit("init");
+		await fixture.prepare();
+		const marker = `pi_spec_abort_tree_${process.pid}_${Date.now()}`;
+		const command = `python3 -c 'import subprocess, sys, time; subprocess.Popen([sys.executable, "-c", "import os, time; os.setsid(); time.sleep(30)", sys.argv[1]]); time.sleep(30)' ${marker}`;
+		const forked = fixture.fork(command, { signal: controller.signal });
+		void forked.catch(() => undefined);
+		await expect
+			.poll(
+				() => {
+					try {
+						const out = execSync(`pgrep -f "os\\.setsid\\(\\); time\\.sleep\\(30\\).*${marker}"`, {
+							encoding: "utf8",
+						}).trim();
+						const pid = Number(out.split(/\s+/)[0]);
+						if (Number.isSafeInteger(pid) && pid > 1) {
+							grandchildPid = pid;
+							return true;
+						}
+					} catch {
+						/* Not spawned yet. */
+					}
+					return false;
+				},
+				{ timeout: 10_000, interval: 50 },
+			)
+			.toBe(true);
+		const abortStarted = performance.now();
+		controller.abort();
+		await expect(forked).rejects.toThrow(/aborted/i);
+		expect(performance.now() - abortStarted).toBeLessThan(3000);
+		await expect
+			.poll(
+				() => {
+					try {
+						process.kill(grandchildPid!, 0);
+						return "alive";
+					} catch {
+						return "dead";
+					}
+				},
+				{ timeout: 2000, interval: 25 },
+			)
+			.toBe("dead");
+	},
+);

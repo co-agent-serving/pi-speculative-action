@@ -1160,3 +1160,123 @@ test("aborts a stalled low-lead runtime_sandbox candidate when its join budget e
 		}
 	});
 });
+
+test("caps head-start-scaled runtime_sandbox join wait at processJoinWaitMaxMs", async () => {
+	const runtimeSandbox: SpeculativeExecutionRoute = {
+		backend: "linux_process_reuse",
+		fingerprint: "sandbox",
+		scope: "runtime",
+		isolation: "runtime_sandbox",
+		reuse: "exclusive_branch",
+	};
+	const stalled = gated();
+	const rejections: string[] = [];
+	const cfg = new SpeculativeConfiguration({
+		runtime: {
+			processJoinWaitMinMs: 20,
+			processJoinWaitLowLeadThresholdMs: 0,
+			processJoinWaitHeadStartMultiplier: 20,
+			processJoinWaitMaxMs: 90,
+		},
+	});
+	await cfg.run(async () => {
+		const session = new LocalExecutionSession<string>({
+			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd()),
+			route: async () => runtimeSandbox,
+			authorize: async () => ({ ok: true }),
+			capture: async () => undefined,
+			native: async () => "native-fast",
+			fork: async (_call, _key, _route, _runID, signal) => {
+				await Promise.race([stalled.wait(), aborted(signal, stalled)]);
+				signal.throwIfAborted();
+				return {
+					...capturedText("speculative-slow", async () => "speculative-slow"),
+					resources: [],
+					commit: async () => "speculative-slow",
+					dispose: async () => {},
+				};
+			},
+			rejection: (_call, rejection) => {
+				rejections.push(rejection.cause.code);
+			},
+		});
+		try {
+			const call: ExecutionCall = { tool: "bash", input: { command: "echo capped-join" } };
+			const handle = session.speculate(call);
+			await stalled.entered;
+			// Accumulate ~120ms head start so un-capped 20x multiplier would wait ~2400ms,
+			// while processJoinWaitMaxMs=90 caps the wait well below 500ms.
+			await new Promise((resolve) => setTimeout(resolve, 120));
+			const started = performance.now();
+			const result = await session.execute(call);
+			const elapsedMs = performance.now() - started;
+			expect(result).toMatchObject({ output: "native-fast", served: false });
+			expect(rejections).toContain("join_budget_exceeded");
+			expect(elapsedMs).toBeLessThan(600);
+			await handle.completion;
+		} finally {
+			stalled.release();
+			await session.close();
+		}
+	});
+});
+
+test("uses processJoinWaitLowLeadMs for near-zero head-start runtime_sandbox candidates", async () => {
+	const runtimeSandbox: SpeculativeExecutionRoute = {
+		backend: "linux_process_reuse",
+		fingerprint: "sandbox",
+		scope: "runtime",
+		isolation: "runtime_sandbox",
+		reuse: "exclusive_branch",
+	};
+	const stalled = gated();
+	const rejections: string[] = [];
+	const cfg = new SpeculativeConfiguration({
+		runtime: {
+			processJoinWaitMinMs: 2000,
+			processJoinWaitLowLeadThresholdMs: 200,
+			processJoinWaitLowLeadMs: 70,
+			processJoinWaitHeadStartMultiplier: 5,
+			processJoinWaitMaxMs: 3500,
+		},
+	});
+	await cfg.run(async () => {
+		const session = new LocalExecutionSession<string>({
+			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd()),
+			route: async () => runtimeSandbox,
+			authorize: async () => ({ ok: true }),
+			capture: async () => undefined,
+			native: async () => "native-fast",
+			fork: async (_call, _key, _route, _runID, signal) => {
+				await Promise.race([stalled.wait(), aborted(signal, stalled)]);
+				signal.throwIfAborted();
+				return {
+					...capturedText("speculative-slow", async () => "speculative-slow"),
+					resources: [],
+					commit: async () => "speculative-slow",
+					dispose: async () => {},
+				};
+			},
+			rejection: (_call, rejection) => {
+				rejections.push(rejection.cause.code);
+			},
+		});
+		try {
+			const call: ExecutionCall = { tool: "bash", input: { command: "echo cold-turn-1" } };
+			const handle = session.speculate(call);
+			await stalled.entered;
+			const started = performance.now();
+			const result = await session.execute(call);
+			const elapsedMs = performance.now() - started;
+			expect(result).toMatchObject({ output: "native-fast", served: false });
+			expect(rejections).toContain("join_budget_exceeded");
+			expect(elapsedMs).toBeLessThan(500);
+			await handle.completion;
+		} finally {
+			stalled.release();
+			await session.close();
+		}
+	});
+});

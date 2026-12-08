@@ -853,10 +853,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					runtimeCfg.processJoinWaitMinMs > 0
 				) {
 					const headStartMs = Math.max(0, performance.now() - entry.work.execution.startedAt);
-					const joinBudgetMs = Math.max(
-						runtimeCfg.processJoinWaitMinMs,
-						Math.round(headStartMs * runtimeCfg.processJoinWaitHeadStartMultiplier),
-					);
+					const scaledBudgetMs =
+						runtimeCfg.processJoinWaitLowLeadThresholdMs > 0 &&
+						headStartMs < runtimeCfg.processJoinWaitLowLeadThresholdMs
+							? Math.min(runtimeCfg.processJoinWaitMinMs, runtimeCfg.processJoinWaitLowLeadMs)
+							: Math.max(
+									runtimeCfg.processJoinWaitMinMs,
+									Math.round(headStartMs * runtimeCfg.processJoinWaitHeadStartMultiplier),
+								);
+					const joinBudgetMs =
+						runtimeCfg.processJoinWaitMaxMs > 0
+							? Math.min(runtimeCfg.processJoinWaitMaxMs, scaledBudgetMs)
+							: scaledBudgetMs;
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), joinBudgetMs);
 					joinTimer.unref?.();
