@@ -107,6 +107,7 @@ const { values } = parseArgs({
 		"self-speculation-max-attempts": { type: "string" },
 		"self-speculation-retry-updates": { type: "string" },
 		"self-speculation-boundary-updates": { type: "string" },
+		"replay-accepted-taints": { type: "string" },
 		"drafter-pattern-hints": { type: "boolean", default: false },
 		"prepare-only": { type: "boolean", default: false },
 		"prepared-run": { type: "string" },
@@ -175,6 +176,14 @@ const options = {
 		: {}),
 	...(values["self-speculation-boundary-updates"]
 		? { selfSpeculationBoundaryUpdates: numberOption("self-speculation-boundary-updates") }
+		: {}),
+	...(values["replay-accepted-taints"]
+		? {
+				replayAcceptedTaints: values["replay-accepted-taints"]
+					.split(",")
+					.map((item) => item.trim())
+					.filter(Boolean),
+			}
 		: {}),
 	drafterPatternHints: values["drafter-pattern-hints"] ?? false,
 	prepareOnly: values["prepare-only"] ?? false,
@@ -313,6 +322,9 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 								: {}),
 						},
 					}
+				: {}),
+			...(input.replayAcceptedTaints?.length
+				? { config: { processReuse: { replayAcceptedTaints: input.replayAcceptedTaints } } }
 				: {}),
 			draftModel: `${input.drafter.provider}/${input.drafter.id}`,
 		}),

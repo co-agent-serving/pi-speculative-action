@@ -133,7 +133,12 @@ interface PendingFork {
 	readonly reuseFeedback?: unknown;
 	readonly promise: Promise<readonly ActorForkActionBatch[]>;
 	readonly resolve: (batches: readonly ActorForkActionBatch[]) => void;
+	readonly settled: Promise<void>;
+	readonly resolveSettled: () => void;
 	readonly controller: AbortController;
+	readonly emittedBatchIDs: Set<string>;
+	readonly queuedBatches: ActorForkActionBatch[];
+	onBatches?: (batches: readonly ActorForkActionBatch[]) => void;
 	generatedText: string;
 	content: string;
 	reasoning: string;
@@ -142,6 +147,9 @@ interface PendingFork {
 	attempts: number;
 	lastProbeOutputChunks: number;
 	retryAt: number;
+	boundaryReady: boolean;
+	boundaryProbed: boolean;
+	stopped: boolean;
 }
 /** One turn-scoped Actor probe source, including result delivery and cancellation. */
 export class ActorForkPlanSource {
@@ -165,22 +173,45 @@ export class ActorForkPlanSource {
 		start: async turn => {
 			if (!turn.settings.enabled || !turn.settings.sourceConfig?.actorForkActionEnabled) return;
 			const turnID = turn.startInput.turnID;
-			const feedback = this.pending.get(turnID)?.reuseFeedback;
+			const pending = this.pending.get(turnID);
+			if (!pending) return;
+			const feedback = pending.reuseFeedback;
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
-				const batches = await this.waitForBatches(turnID,signal);
 				let count = 0;
-				for (const batch of batches) {
-					const issued = await Promise.all(batch.calls.map(call => turn.issue({
-						...call, source:"self-speculation", group:"self-speculation:"+turnID+":"+batch.id, feedback,
-					},{signal})));
-					count += issued.filter(Boolean).length;
-					void Promise.all(issued.map(async p => {
-						const result = await p?.run.completion;
-						return p && result?.status === "completed" ? {...p,output:result.output} : undefined;
-					})).then(peers => {
-						if (peers.every((p): p is CompletedCall => !!p)) turn.peers("self-speculation",peers);
+				const deliveries: Promise<void>[] = [];
+				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
+					for (const batch of batches) {
+						deliveries.push((async () => {
+							const issued = await Promise.all(batch.calls.map(call => turn.issue({
+								...call, source:"self-speculation", group:"self-speculation:"+turnID+":"+batch.id, feedback,
+							},{signal})));
+							count += issued.filter(Boolean).length;
+							void Promise.all(issued.map(async p => {
+								const result = await p?.run.completion;
+								return p && result?.status === "completed" ? {...p,output:result.output} : undefined;
+							})).then(peers => {
+								if (peers.every((p): p is CompletedCall => !!p)) turn.peers("self-speculation",peers);
+							});
+						})());
+					}
+				};
+				if (pending.queuedBatches.length) issueBatches(pending.queuedBatches.splice(0));
+				if (pending.phase !== "settled" && !signal.aborted) {
+					pending.onBatches = issueBatches;
+					await new Promise<void>(resolve => {
+						const aborted = () => {
+							pending.controller.abort();
+							resolve();
+						};
+						signal.addEventListener("abort", aborted, { once: true });
+						void pending.settled.then(() => {
+							signal.removeEventListener("abort", aborted);
+							resolve();
+						});
 					});
+					if (pending.onBatches === issueBatches) pending.onBatches = undefined;
 				}
+				await Promise.allSettled(deliveries);
 				return count;
 			});
 		},
@@ -188,12 +219,17 @@ export class ActorForkPlanSource {
 	startTurn(turnID: string, reuseFeedback?: unknown): void {
 		this.closeTurn(turnID);
 		const { promise, resolve } = Promise.withResolvers<readonly ActorForkActionBatch[]>();
+		const { promise: settled, resolve: resolveSettled } = Promise.withResolvers<void>();
 		this.pending.set(turnID, {
 			schedule: this.schedule,
 			reuseFeedback,
 			promise,
 			resolve,
+			settled,
+			resolveSettled,
 			controller: new AbortController(),
+			emittedBatchIDs: new Set(),
+			queuedBatches: [],
 			generatedText: "",
 			content: "",
 			reasoning: "",
@@ -202,6 +238,9 @@ export class ActorForkPlanSource {
 			attempts: 0,
 			lastProbeOutputChunks: 0,
 			retryAt: 1,
+			boundaryReady: false,
+			boundaryProbed: false,
+			stopped: false,
 		});
 	}
 	bindActorRequest(turnID: string): void {
@@ -210,11 +249,15 @@ export class ActorForkPlanSource {
 	}
 	observeActorDelta(turnID: string, event: AssistantMessageEvent): ActorProbeSnapshot | undefined {
 		const pending = this.pending.get(turnID);
-		if (!pending || pending.phase === "settled" || pending.phase === "unbound") return undefined;
+		if (!pending || pending.phase === "settled" || pending.phase === "unbound" || pending.stopped) return undefined;
 		const retrySooner = (updates: number) => {
 			pending.retryAt = Math.min(pending.retryAt, pending.lastProbeOutputChunks + updates);
 		};
-		if (event.type === "thinking_end") retrySooner(pending.schedule.boundaryStreamUpdates);
+		if (event.type === "thinking_end") {
+			if (pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed)
+				pending.boundaryReady = true;
+			retrySooner(pending.schedule.boundaryStreamUpdates);
+		}
 		else if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
 			return undefined;
 		else {
@@ -229,22 +272,38 @@ export class ActorForkPlanSource {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return true;
 		if (pending.phase === "probing") pending.phase = "ready";
-		return pending.attempts >= pending.schedule.maxAttempts;
+		if (pending.stopped) return true;
+		return pending.attempts >= pending.schedule.maxAttempts && (!pending.reasoning || pending.boundaryProbed);
+	}
+	stopProbing(turnID: string): void {
+		const pending = this.pending.get(turnID);
+		if (!pending || pending.phase === "settled") return;
+		pending.stopped = true;
+		if (pending.phase !== "probing") this.publish(turnID, []);
 	}
 	claimPendingProbe(turnID: string): ActorProbeSnapshot | undefined {
 		const pending = this.pending.get(turnID);
 		return pending ? this.claimProbe(pending) : undefined;
 	}
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
+		if (pending.phase !== "ready" || pending.stopped) return undefined;
+		const boundaryProbe =
+			pending.boundaryReady &&
+			!pending.boundaryProbed &&
+			pending.outputChunks > pending.lastProbeOutputChunks;
 		if (
-			pending.phase !== "ready" ||
-			pending.attempts >= pending.schedule.maxAttempts ||
-			pending.outputChunks < pending.retryAt
+			!boundaryProbe &&
+			(pending.attempts >= pending.schedule.maxAttempts || pending.outputChunks < pending.retryAt)
 		)
 			return undefined;
 		pending.phase = "probing";
 		pending.lastProbeOutputChunks = pending.outputChunks;
-		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates;
+		if (boundaryProbe) {
+			pending.boundaryReady = false;
+			pending.boundaryProbed = true;
+		}
+		const backoff = Math.min(16, 2 ** pending.attempts);
+		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates * backoff;
 		pending.attempts++;
 		return {
 			attempt: pending.attempts,
@@ -263,18 +322,43 @@ export class ActorForkPlanSource {
 		pending.controller.abort();
 		this.publish(turnID, []);
 	}
+	emit(turnID: string, batches: readonly ActorForkActionBatch[]): boolean {
+		const pending = this.pending.get(turnID);
+		if (!pending || pending.phase === "settled") return false;
+		const fresh = structuredClone(batches).filter((batch) => {
+			if (pending.emittedBatchIDs.has(batch.id)) return false;
+			pending.emittedBatchIDs.add(batch.id);
+			return true;
+		});
+		if (!fresh.length) return false;
+		pending.resolve(fresh);
+		if (pending.onBatches) pending.onBatches(fresh);
+		else pending.queuedBatches.push(...fresh);
+		return true;
+	}
 	publish(turnID: string, batches: readonly ActorForkActionBatch[]): void {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return;
-		const snapshot = structuredClone(batches);
+		const fresh = structuredClone(batches).filter((batch) => {
+			if (pending.emittedBatchIDs.has(batch.id)) return false;
+			pending.emittedBatchIDs.add(batch.id);
+			return true;
+		});
 		pending.phase = "settled";
-		pending.resolve(snapshot);
+		if (fresh.length) {
+			if (pending.onBatches) pending.onBatches(fresh);
+			else pending.queuedBatches.push(...fresh);
+		}
+		pending.resolve(fresh);
+		pending.resolveSettled();
 	}
 	closeTurn(turnID: string): void {
 		const pending = this.pending.get(turnID);
 		if (!pending) return;
+		pending.phase = "settled";
 		pending.controller.abort();
 		pending.resolve([]);
+		pending.resolveSettled();
 		this.pending.delete(turnID);
 	}
 	reset(): void {
@@ -357,6 +441,8 @@ interface TurnState {
 	flushTask?: Promise<void>;
 	forkTask?: Promise<void>;
 	providerPayload?: unknown;
+	forkContextCached?: boolean;
+	lastCommittedBatchKey?: string;
 	readonly actorActionKeys: Set<string>;
 	readonly forkCandidateKeys: Set<string>;
 	readonly agreedForkKeys: Set<string>;
@@ -365,7 +451,14 @@ interface TurnState {
 	readonly modelKey: string;
 }
 /** Unknown until declared; a declaration serves only the kinds it lists as true. */
-type ControlPlaneCapabilities = Partial<Record<"fork" | "candidates" | "logprobs" | "provider", boolean>>;
+type ControlPlaneCapabilities = Partial<Record<"fork" | "candidates" | "logprobs" | "provider" | "cachedContext", boolean>>;
+class ControlPlaneHttpError extends Error {
+	readonly status: number;
+	constructor(status: number) {
+		super(`self-speculation control plane returned HTTP ${status}`);
+		this.status = status;
+	}
+}
 interface ReportedCandidate {
 	readonly sources: Set<string>;
 	readonly tools: Set<string>;
@@ -608,8 +701,8 @@ export class SelfSpeculationCoordinator {
 	observeActorOutput(event: AssistantMessageEvent): void {
 		const state = this.active;
 		if (!state || !state.settings.forkEnabled || state.settings.forkTransport === "provider") return;
-		if (event.type === "toolcall_start" || event.type === "done" || event.type === "error")
-			return this.finishActorOutput();
+		if (event.type === "toolcall_start") return this.actorForkPlanSource.stopProbing(state.turnID);
+		if (event.type === "done" || event.type === "error") return this.finishActorOutput();
 		const snapshot = this.actorForkPlanSource.observeActorDelta(state.turnID, event);
 		if (snapshot) this.scheduleActorProbe(state, snapshot);
 	}
@@ -636,6 +729,12 @@ export class SelfSpeculationCoordinator {
 		if (probe.attempt > 1) this.counters.forkRetries++;
 		this.counters.forkRequests++;
 		const signal = this.actorForkPlanSource.probeSignal(state.turnID);
+		const reuseCachedContext = probe.attempt > 1 && state.forkContextCached === true && served?.cachedContext === true;
+		const forkContext = reuseCachedContext
+			? {}
+			: state.providerPayload !== undefined
+				? { provider_payload: state.providerPayload }
+				: state.context;
 		const task = (
 			settings.forkTransport === "drafter"
 				? this.draftedFork(state, probe, signal)
@@ -644,10 +743,7 @@ export class SelfSpeculationCoordinator {
 						{
 							request_id: state.requestID,
 							model: modelPayload(state.model),
-							context: {
-								...state.context,
-								...(state.providerPayload !== undefined ? { provider_payload: state.providerPayload } : {}),
-							},
+							context: forkContext,
 							snapshot: {
 								attempt: probe.attempt,
 								generated_text: probe.generatedText,
@@ -660,20 +756,39 @@ export class SelfSpeculationCoordinator {
 						},
 						settings,
 						signal,
-					).then((receipt) => this.recordReceipt(receipt, state, true))
+					).then((receipt) => {
+						state.forkContextCached = true;
+						return this.recordReceipt(receipt, state, true);
+					})
 		)
 			.then((outcome) => {
 				if (this.active !== state) return;
 				const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
-				if (settings.forkActionEnabled && !outcome?.committed && !exhausted) return;
-				this.actorForkPlanSource.publish(
-					state.turnID,
-					state.settings.forkActionEnabled ? (outcome?.batches ?? []) : [],
-				);
-				this.reconcileForkMatches(state);
+				const batches = settings.forkActionEnabled ? (outcome?.batches ?? []) : [];
+				if (settings.forkActionEnabled && outcome?.committed && batches.length) {
+					const batchKey = batches.map((batch) => batch.id).join(",");
+					const stabilized = state.lastCommittedBatchKey === batchKey;
+					state.lastCommittedBatchKey = batchKey;
+					if (exhausted || stabilized) this.actorForkPlanSource.publish(state.turnID, batches);
+					else this.actorForkPlanSource.emit(state.turnID, batches);
+					this.reconcileForkMatches(state);
+					return;
+				}
+				if (exhausted || !settings.forkActionEnabled) {
+					this.actorForkPlanSource.publish(state.turnID, []);
+					this.reconcileForkMatches(state);
+				}
 			})
 			.catch((error: unknown) => {
-				if (this.active === state) this.actorForkPlanSource.publish(state.turnID, []);
+				if (this.active === state) {
+					if (error instanceof ControlPlaneHttpError && error.status === 422) {
+						state.forkContextCached = true;
+						const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
+						if (exhausted) this.actorForkPlanSource.publish(state.turnID, []);
+						return;
+					}
+					this.actorForkPlanSource.publish(state.turnID, []);
+				}
 				if (signal?.aborted) return;
 				throw error;
 			})
@@ -946,7 +1061,14 @@ export class SelfSpeculationCoordinator {
 			const logprobs = record(forkObservation?.logprobs);
 			const logprobTokens = nonNegativeCount(logprobs?.token_count);
 			const meanLogprob = finiteNumber(logprobs?.mean);
-			const confidence = probability(record(logprobs?.tool_name)?.minimum_probability, undefined);
+			const toolNameProb = probability(record(logprobs?.tool_name)?.minimum_probability, undefined);
+			const meanProb = meanLogprob !== undefined ? Math.exp(meanLogprob) : undefined;
+			const confidence =
+				toolNameProb === undefined
+					? undefined
+					: meanProb === undefined
+						? toolNameProb
+						: Math.sqrt(toolNameProb * meanProb);
 			if (logprobTokens > 0 && meanLogprob !== undefined) {
 				this.totalForkLogprob += meanLogprob * logprobTokens;
 				this.counters.forkLogprobTokens += logprobTokens;
@@ -987,16 +1109,20 @@ export class SelfSpeculationCoordinator {
 			...(apiKey ? { headers: { authorization: `Bearer ${apiKey}` } } : {}),
 		})
 			.then(async (response) => {
-				const declared = response.ok ? record(record(await response.json())?.capabilities) : undefined;
+				const body = response.ok ? record(await response.json()) : undefined;
+				const declared = record(body?.capabilities);
 				if (declared)
 					this.capabilities.set(
 						key,
-						Object.fromEntries(
-							(["fork", "candidates", "logprobs", "provider"] as const).map((name) => [
-								name,
-								declared[name] === true,
-							]),
-						),
+						{
+							...Object.fromEntries(
+								(["fork", "candidates", "logprobs", "provider"] as const).map((name) => [
+									name,
+									declared[name] === true,
+								]),
+							),
+							cachedContext: body?.cached_context === true,
+						},
 					);
 			})
 			.catch(() => undefined);
@@ -1022,7 +1148,7 @@ export class SelfSpeculationCoordinator {
 				body: JSON.stringify(payload),
 				signal,
 			});
-			if (!response.ok) throw new Error(`self-speculation control plane returned HTTP ${response.status}`);
+			if (!response.ok) throw new ControlPlaneHttpError(response.status);
 			return response.status === 204 ? undefined : await response.json().catch(() => undefined);
 		} catch (error) {
 			if (!externalSignal?.aborted) {

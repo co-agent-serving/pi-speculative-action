@@ -219,3 +219,87 @@ test.each(["resolve", "reject"])(
 		}
 	},
 );
+
+test("retries after HTTP 422 and low whole-call confidence, reuses cached context, and refines on thinking_end", async () => {
+	const forkBodies: Record<string, unknown>[] = [];
+	let calls = 0;
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(JSON.stringify({ capabilities: { fork: true, logprobs: true, provider: true }, cached_context: true }));
+			return;
+		}
+		if (request.path !== defaults.forkPath) {
+			response.end("{}");
+			return;
+		}
+		forkBodies.push(request.body);
+		calls++;
+		if (calls === 1) {
+			response.writeHead(422).end(JSON.stringify({ detail: "no complete tool call" }));
+			return;
+		}
+		if (calls === 2) {
+			// High tool_name prob (0.94) but poor whole-call mean (-0.16 -> exp 0.852) must be rejected.
+			response.end(JSON.stringify({
+				details: { bundle: { candidates: [{
+					sources: ["self-speculation"],
+					tool_calls: [{ name: "read", arguments: { path: "wrong.txt" } }],
+					fork: { logprobs: { token_count: 10, mean: -0.16, tool_name: { minimum_probability: 0.94 } } },
+				}] } },
+			}));
+			return;
+		}
+		response.end(forkReply(calls === 3 ? "first.txt" : "refined.txt", 0.96));
+	});
+	const roots = temporaryDirectories("pi-sidecar-refine-");
+	const cwd = await roots.create();
+	const settings = normalizeSelfSpeculationSettings({
+		enabled: true,
+		endpoint: http.endpoint,
+		forkTransport: "sidecar",
+		forkMaxAttempts: 5,
+		forkRetryStreamUpdates: 2,
+		forkBoundaryStreamUpdates: 1,
+	});
+	const coordinator = new SelfSpeculationCoordinator({ settings: () => settings, requestID: () => "req-refine" });
+	const host = systemHost(cwd, [createReadTool(cwd)], {
+		actorForkPlanSource: coordinator.actorForkPlanSource,
+	}, { selfSpeculation: settings });
+	try {
+		await writeFile(path.join(cwd, "first.txt"), "first");
+		await writeFile(path.join(cwd, "refined.txt"), "refined");
+		coordinator.startTurn("t1", testModel("actor"), { messages: [] }, 1);
+		await expect.poll(() => calls === 0).toBe(true);
+		await host.start("t1");
+		const payload = { model: "actor", messages: [{ role: "user", content: "read refined" }] };
+		coordinator.decorateActorPayload(payload);
+		const thinkDelta = { type: "thinking_delta" as const, contentIndex: 0, delta: "a", partial: undefined as never };
+		// Attempt 1 (chunk 1) -> 422 (non-fatal); next backoff = 2 * 2^0 = 2 (retryAt 3)
+		coordinator.observeActorOutput(thinkDelta);
+		await expect.poll(() => forkBodies.length).toBe(1);
+		// Attempt 2 (chunk 3) -> rejected by whole-call geometric confidence; next backoff = 2 * 2^1 = 4 (retryAt 7)
+		for (let i = 0; i < 2; i++) coordinator.observeActorOutput(thinkDelta);
+		await expect.poll(() => forkBodies.length).toBe(2);
+		// Attempt 3 (chunk 7) -> emits first.txt without settling
+		for (let i = 0; i < 4; i++) coordinator.observeActorOutput(thinkDelta);
+		await expect.poll(() => forkBodies.length).toBe(3);
+		await host.ready(["first.txt"], "self-speculation");
+		// Attempt 4 triggered immediately at thinking_end and survives immediate toolcall_start -> emits refined.txt
+		coordinator.observeActorOutput(thinkDelta);
+		coordinator.observeActorOutput({ type: "thinking_end", contentIndex: 0, content: "aaaaaaaa", partial: undefined as never });
+		coordinator.observeActorOutput({ type: "toolcall_start", contentIndex: 1, partial: undefined as never });
+		await expect.poll(() => forkBodies.length).toBe(4);
+		await host.ready(["refined.txt"], "self-speculation");
+		expect(forkBodies[0]!.context).toEqual({ provider_payload: payload });
+		expect(forkBodies[1]!.context).toEqual({});
+		expect(await host.execute("read", { path: "refined.txt" })).toMatchObject({
+			content: [{ type: "text", text: "refined" }],
+		});
+		expect(host.fallbacks).toEqual([]);
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await Promise.all([host.dispose(), coordinator.dispose()]);
+		await roots.dispose();
+	}
+});
