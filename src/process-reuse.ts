@@ -267,7 +267,17 @@ export async function captureMetadataDependency(
 	followSymlinks: boolean,
 	fields?: readonly FilesystemObservationField[],
 	view?: FilesystemReadView,
+	knownStat?: BigIntStats,
 ): Promise<DependencyOf<"metadata">> {
+	if (knownStat) {
+		return {
+			kind: "metadata",
+			path: logicalPath,
+			followSymlinks,
+			digest: filesystemObservationDigest(knownStat, fields),
+			...(fields ? { fields } : {}),
+		};
+	}
 	return withFilesystemReadView(view, async (view) => {
 		const observed = await view.stat(physicalPath, followSymlinks);
 		return {
@@ -340,7 +350,16 @@ export async function captureDirectoryDependency(
 	listed = true,
 	list?: (target: string) => ReturnType<typeof captureFilesystemEntry>,
 	view?: FilesystemReadView,
+	knownStat?: BigIntStats,
 ): Promise<DependencyOf<"directory">> {
+	if (!listed && knownStat) {
+		if (!knownStat.isDirectory()) throw new Error("not_directory");
+		return {
+			kind: "directory",
+			path: logicalPath,
+			metadataDigest: filesystemMetadataDigest(knownStat),
+		};
+	}
 	return withFilesystemReadView(view, async (view) => {
 		const { info, entries } = await (listed && list
 			? list(physicalPath)

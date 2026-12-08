@@ -334,6 +334,28 @@ export async function resolveFilesystemDestination(
 		}
 	}
 }
+/** Synchronous Linux pin without async/Promise overhead; caller owns the returned lease. */
+export function pinFilesystemObjectSync(target: string): {
+	readonly stat: BigIntStats;
+	close(): Promise<void>;
+} {
+	const fd = openSync(path.resolve(target), 0x200000 | constants.O_NOFOLLOW);
+	let closed = false;
+	try {
+		return {
+			stat: fstatSync(fd, { bigint: true }),
+			close: async () => {
+				if (!closed) {
+					closed = true;
+					closeSync(fd);
+				}
+			},
+		};
+	} catch (error) {
+		closeSync(fd);
+		throw error;
+	}
+}
 /** Retain identity without retaining a pathname or copying bytes. The caller owns the returned lease. */
 export async function pinFilesystemObject(target: string): Promise<{
 	readonly stat: BigIntStats;
@@ -356,24 +378,7 @@ export async function pinFilesystemObject(target: string): Promise<{
 			throw error;
 		}
 	}
-	if (process.platform === "linux") {
-		const fd = openSync(target, 0x200000 | constants.O_NOFOLLOW);
-		let closed = false;
-		try {
-			return {
-				stat: fstatSync(fd, { bigint: true }),
-				close: async () => {
-					if (!closed) {
-						closed = true;
-						closeSync(fd);
-					}
-				},
-			};
-		} catch (error) {
-			closeSync(fd);
-			throw error;
-		}
-	}
+	if (process.platform === "linux") return pinFilesystemObjectSync(target);
 	const handle = await fs.open(target, constants.O_RDONLY);
 	try {
 		return {

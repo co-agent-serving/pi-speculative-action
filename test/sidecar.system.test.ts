@@ -540,11 +540,11 @@ test("reuses prewarmed context on attempt 1 with max_calls=1, falls back on 422,
 				delta: text,
 				partial: undefined as never,
 			});
-		// Attempt 1 omits context thanks to prewarmed_context=true and requests max_calls=1.
+		// Attempt 1 omits context thanks to prewarmed_context=true and requests default max_calls.
 		think("hmm ");
 		await expect.poll(() => forkBodies.length).toBe(1);
 		expect(forkBodies[0]!.context).toEqual({});
-		expect((forkBodies[0]!.options as Record<string, unknown>).max_calls).toBe(1);
+		expect((forkBodies[0]!.options as Record<string, unknown>).max_calls).toBe(defaults.forkMaxCalls);
 		expect((forkBodies[0]!.options as Record<string, unknown>).async_feedback).toBe(true);
 		// Attempt 2 falls back to full provider_payload after attempt 1 returned 422.
 		think("a");

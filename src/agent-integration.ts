@@ -1093,7 +1093,7 @@ function assembleAgentExecutionHost(
 			if (closed || !unreleased.has(id)) return;
 			if (
 				p.state.kind !== "running" ||
-				(!served && actionSemantics.effect(p.key) === "unbounded")
+				(!served && p.identity.source !== "pattern_aware" && actionSemantics.effect(p.key) === "unbounded")
 			) {
 				if (ownerTurn) ownForTurn(ownerTurn, id);
 				else void releaseRun(id);
@@ -1469,6 +1469,7 @@ function assembleAgentExecutionHost(
 							p.lastDecision <= decision &&
 							!p.after &&
 							p.identity.source !== "actor_preview" &&
+							p.identity.source !== "pattern_aware" &&
 							p.state.kind === "running" &&
 							actionSemantics.effect(p.key) === "unbounded" &&
 							!actionKeyMatch(p.key, action)
@@ -1608,6 +1609,7 @@ function assembleAgentExecutionHost(
 					p.state.kind === "running" &&
 					p.lastDecision <= decision &&
 					!p.after &&
+					p.identity.source !== "pattern_aware" &&
 					actionSemantics.effect(p.key) === "unbounded"
 				)
 					candidates.push([id, p]);

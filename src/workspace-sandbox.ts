@@ -10,6 +10,7 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
+	readlinkSync,
 	utimesSync,
 	writeSync,
 } from "node:fs";
@@ -86,6 +87,7 @@ import {
 	openAnonymousFilesystemFile,
 	openFilesystemReadView,
 	pinFilesystemObject,
+	pinFilesystemObjectSync,
 	readFilesystemDirectory,
 	sameFilesystemIdentity,
 	settledFilesystemStat,
@@ -1597,6 +1599,17 @@ export class WorkspaceSandboxService {
 	}>;
 	private readonly contents = new Set<ContentChunkPool>();
 	private readonly watchers = new Map<string, ResourceVersionManager>();
+	private readonly sourceBaselines = new Map<
+		string,
+		{
+			readonly capturedAtMs: number;
+			readonly maxTreeBytes: number;
+			readonly excludesKey: string;
+			readonly captured: WorkspaceCapturedVersions;
+			readonly pools: readonly ContentChunkPool[];
+			readonly release: () => Promise<void>;
+		}
+	>();
 	private baseline?: {
 		readonly pool: ContentChunkPool;
 		readonly release: () => Promise<void>;
@@ -1696,6 +1709,9 @@ export class WorkspaceSandboxService {
 		return this.lifetime.dispose(async () => {
 			for (const watcher of this.watchers.values()) watcher.close();
 			this.watchers.clear();
+			const sourceBaselines = [...this.sourceBaselines.values()];
+			this.sourceBaselines.clear();
+			await Promise.allSettled(sourceBaselines.map((entry) => entry.release()));
 			const baseline = this.baseline;
 			this.baseline = undefined;
 			baseline?.files.clear();
@@ -2864,6 +2880,14 @@ export class WorkspaceSandboxService {
 			pins.push(handle);
 			return handle.stat;
 		};
+		const pinObjectSync =
+			process.platform === "linux"
+				? (target: string) => {
+						const handle = pinFilesystemObjectSync(target);
+						pins.push(handle);
+						return handle.stat;
+					}
+				: undefined;
 		const dispose = () =>
 			leases.dispose().catch((error) => {
 				throw effectCommitFailure(error, "poisoned");
@@ -2911,43 +2935,97 @@ export class WorkspaceSandboxService {
 			const lowerRoot = path.join(root, "tree");
 			const contents = await this.createContentPool();
 			leases.defer(contents?.retain());
-			const settledBaseline = await this.retainSettledBaseline(configured.maxTreeBytes);
-			leases.defer(settledBaseline?.release);
-			const reuseView = driver !== "overlayfs";
-			await using sharedView = reuseView ? await openFilesystemReadView() : undefined;
 			const nextDirectories = processDirectories && new Map(processDirectories);
-			const capture = () => new WorkspaceStructureCapture(sourceRoot, {
-				directories: nextDirectories,
-				signal: options.signal,
-				view: sharedView,
-				content: {
-					pool: contents,
-					settledCache: settledBaseline?.cache,
-					maxBytes: configured.maxTreeBytes,
-					maxFileBytes: configured.maxTreeBytes,
-					required: true,
-				},
-			}).captureVersions(undefined, options.inputs);
-			const captured = await capture().catch((error: unknown) => {
+			const watchKey = filesystemPathKey(sourceRoot);
+			const excludesKey = configured.excludes.join("\0");
+			let captured: WorkspaceCapturedVersions | undefined;
+			let sharedView: FilesystemReadView | undefined;
+			const cachedBaseline = !nextDirectories && reuseWatcher ? this.sourceBaselines.get(watchKey) : undefined;
+			if (
+				cachedBaseline &&
+				cachedBaseline.maxTreeBytes === configured.maxTreeBytes &&
+				cachedBaseline.excludesKey === excludesKey &&
+				cachedBaseline.pools.every((pool) => !pool.closed) &&
+				verifyUnchangedSourceBaseline(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal)
+			) {
+				for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
+				captured = cachedBaseline.captured;
+			}
+			if (!captured) {
+				if (cachedBaseline) {
+					this.sourceBaselines.delete(watchKey);
+					void cachedBaseline.release().catch(() => {});
+				}
+				const settledBaseline = await this.retainSettledBaseline(configured.maxTreeBytes);
+				leases.defer(settledBaseline?.release);
+				const reuseView = driver !== "overlayfs";
+				sharedView = reuseView ? await openFilesystemReadView() : undefined;
+				if (sharedView) leases.defer(() => sharedView!.close());
+				const capturedAtMs = Date.now();
+				const capture = () => new WorkspaceStructureCapture(sourceRoot, {
+					directories: nextDirectories,
+					signal: options.signal,
+					view: sharedView,
+					content: {
+						pool: contents,
+						settledCache: settledBaseline?.cache,
+						maxBytes: configured.maxTreeBytes,
+						maxFileBytes: configured.maxTreeBytes,
+						required: true,
+					},
+				}).captureVersions(undefined, options.inputs);
+				captured = await capture().catch((error: unknown) => {
+					options.signal?.throwIfAborted();
+					if (nextDirectories && (error instanceof WorkspaceSizeLimit || isMissing(error) ||
+						hasErrorCode(error, "EACCES") || hasErrorCode(error, "EPERM"))) {
+						// An enumerated subtree can exceed the private image budget. Its exact listings still fit independently.
+						const subtrees = [...nextDirectories].filter(([, depth]) => depth === "subtree");
+						if (subtrees.length) {
+							for (const [name] of subtrees) nextDirectories.set(name, "bounded");
+							return capture();
+						}
+					}
+					if (!nextDirectories && error instanceof WorkspaceSizeLimit && error.paths.length)
+						this.oversize = { root: sourceRoot, witness: error };
+					throw error;
+				});
+				await sharedView?.verify();
 				options.signal?.throwIfAborted();
-				if (nextDirectories && (error instanceof WorkspaceSizeLimit || isMissing(error) ||
-					hasErrorCode(error, "EACCES") || hasErrorCode(error, "EPERM"))) {
-					// An enumerated subtree can exceed the private image budget. Its exact listings still fit independently.
-					const subtrees = [...nextDirectories].filter(([, depth]) => depth === "subtree");
-					if (subtrees.length) {
-						for (const [name] of subtrees) nextDirectories.set(name, "bounded");
-						return capture();
+				if (!nextDirectories && this.oversize === prior) this.oversize = undefined;
+				if ((!nextDirectories && !captured.snapshot.complete) || [...captured.files.values()].some((file) => !file))
+					throw new Error("workspace snapshot exceeds configured limits");
+				if (!nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
+					const pools: ContentChunkPool[] = [];
+					const releases: Array<() => Promise<void>> = [];
+					if (contents && !contents.closed) {
+						pools.push(contents);
+						releases.push(contents.retain());
+					}
+					if (settledBaseline && !settledBaseline.cache.pool.closed && settledBaseline.cache.pool !== contents) {
+						pools.push(settledBaseline.cache.pool);
+						releases.push(settledBaseline.cache.pool.retain());
+					}
+					const priorCached = this.sourceBaselines.get(watchKey);
+					if (priorCached) void priorCached.release().catch(() => {});
+					this.sourceBaselines.set(watchKey, {
+						capturedAtMs,
+						maxTreeBytes: configured.maxTreeBytes,
+						excludesKey,
+						captured,
+						pools,
+						release: async () => {
+							await Promise.allSettled(releases.map((fn) => fn()));
+						},
+					});
+					if (this.sourceBaselines.size > 4) {
+						const oldestKey = this.sourceBaselines.keys().next().value!;
+						const evicted = this.sourceBaselines.get(oldestKey);
+						this.sourceBaselines.delete(oldestKey);
+						void evicted?.release().catch(() => {});
 					}
 				}
-				if (!nextDirectories && error instanceof WorkspaceSizeLimit && error.paths.length)
-					this.oversize = { root: sourceRoot, witness: error };
-				throw error;
-			});
-			await sharedView?.verify();
+			}
 			options.signal?.throwIfAborted();
-			if (!nextDirectories && this.oversize === prior) this.oversize = undefined;
-			if ((!nextDirectories && !captured.snapshot.complete) || [...captured.files.values()].some((file) => !file))
-				throw new Error("workspace snapshot exceeds configured limits");
 			const original = new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info]));
 			await mkdir(processRoot);
 			const live = driver === "overlayfs" && options.liveLower;
@@ -2977,6 +3055,8 @@ export class WorkspaceSandboxService {
 				pinObject,
 				live ? sandboxRoot : undefined,
 				options.signal,
+				pinObjectSync,
+				!live,
 			);
 			options.signal?.throwIfAborted();
 			const clock = overlay
@@ -2992,8 +3072,32 @@ export class WorkspaceSandboxService {
 					};
 			const storage = { sandboxRoot, clock };
 			const sourceChanges = () => versions.changesSince(cursor);
-			const initialStructure = await captureSandboxStructure(storage, true, options.signal, sharedView);
-			await sharedView?.verify();
+			let initialStructure: WorkspaceStructureSnapshot | undefined;
+			if (
+				!live &&
+				process.platform === "linux" &&
+				!!options.liveLower &&
+				captured.snapshot.complete &&
+				metadata.pinnedByResource
+			) {
+				initialStructure = synthesizeInitialSandboxStructure(
+					sandboxRoot,
+					captured.snapshot,
+					metadata.pinnedByResource,
+				);
+				if (initialStructure) {
+					const clockHandle = await openWorkspaceChangeClock(storage);
+					try {
+						await advanceWorkspaceChangeClock(clockHandle, initialStructure);
+					} finally {
+						await clockHandle.handle.close();
+					}
+				}
+			}
+			if (!initialStructure) {
+				initialStructure = await captureSandboxStructure(storage, true, options.signal, sharedView);
+				await sharedView?.verify();
+			}
 			const data: SandboxWorkspaceObservation = {
 				...storage,
 				id: randomUUID(),
@@ -3245,6 +3349,8 @@ async function preserveSnapshotMetadata(
 	pin?: (target: string) => Promise<BigIntStats>,
 	mergedRoot?: string,
 	signal?: AbortSignal,
+	pinSync?: (target: string) => BigIntStats,
+	directoriesPreCreated = false,
 ) {
 	signal?.throwIfAborted();
 	const original = captured ?? (await captureSnapshotMetadata(sourceRoot));
@@ -3292,32 +3398,34 @@ async function preserveSnapshotMetadata(
 			throw error;
 		}
 	};
-	for (const [, level] of [...directoryLevels].sort(([a], [b]) => a - b)) {
-		signal?.throwIfAborted();
-		if (linuxSync) {
-			for (let i = 0; i < level.length; i++) {
-				if ((i & 63) === 0) signal?.throwIfAborted();
-				const resource = level[i]!;
-				const target = path.join(sandboxRoot, resource);
-				const current = lstatIfPresentSync(target, true);
-				if (!current) mkdirSync(target);
-				else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
+	if (!(linuxSync && directoriesPreCreated)) {
+		for (const [, level] of [...directoryLevels].sort(([a], [b]) => a - b)) {
+			signal?.throwIfAborted();
+			if (linuxSync) {
+				for (let i = 0; i < level.length; i++) {
+					if ((i & 63) === 0) signal?.throwIfAborted();
+					const resource = level[i]!;
+					const target = path.join(sandboxRoot, resource);
+					const current = lstatIfPresentSync(target, true);
+					if (!current) mkdirSync(target);
+					else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
+				}
+				continue;
 			}
-			continue;
+			await mapFilesystem(
+				level,
+				async (resource) => {
+					const target = path.join(sandboxRoot, resource);
+					const current = await lstat(target).catch((error) => {
+						if (isMissing(error)) return undefined;
+						throw error;
+					});
+					if (!current) await mkdir(target);
+					else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
+				},
+				signal,
+			);
 		}
-		await mapFilesystem(
-			level,
-			async (resource) => {
-				const target = path.join(sandboxRoot, resource);
-				const current = await lstat(target).catch((error) => {
-					if (isMissing(error)) return undefined;
-					throw error;
-				});
-				if (!current) await mkdir(target);
-				else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
-			},
-			signal,
-		);
 	}
 	signal?.throwIfAborted();
 	const translated: [string, BigIntStats][] = [];
@@ -3392,28 +3500,55 @@ async function preserveSnapshotMetadata(
 	signal?.throwIfAborted();
 	await restoreModifiedTimes(translated.map(([target, source]) => [target, String(source.mtimeNs)]));
 	signal?.throwIfAborted();
-	const pinnedGroups = await mapFilesystem(
-		translated.filter(([, source]) => native || Boolean(pin && source.isFile())),
-		async ([target, source]): Promise<[BigIntStats, BigIntStats, number][]> => {
-			const physical = await pin!(target);
-			if (!native) return [];
+	let rows: [BigIntStats, BigIntStats, number][];
+	let pinnedByResource: Map<string, BigIntStats> | undefined;
+	if (linuxSync && pinSync && !mergedRoot) {
+		rows = [];
+		const pinnedByPhysicalObj = new Map<string, BigIntStats>();
+		for (let i = 0; i < translated.length; i++) {
+			if ((i & 63) === 0) signal?.throwIfAborted();
+			const [target, source] = translated[i]!;
+			if (!native && !source.isFile()) continue;
+			const physical = pinSync(target);
+			pinnedByPhysicalObj.set(`${physical.dev}:${physical.ino}`, physical);
+			if (!native) continue;
 			const relative = path.relative(sandboxRoot, target);
 			const policy = atimePolicy(path.join(sourceRoot, relative), source.isDirectory());
-			const entries: [BigIntStats, BigIntStats, number][] = [[physical, source, policy]];
-			if (mergedRoot) {
-				const merged = await pin!(path.join(mergedRoot, relative));
-				if (merged.dev !== physical.dev || merged.ino !== physical.ino)
-					entries.push([merged, source, policy]);
+			rows.push([physical, source, policy]);
+		}
+		if (native) {
+			pinnedByResource = new Map<string, BigIntStats>();
+			for (let i = 0; i < reversed.length; i++) {
+				const current = currentStats[i];
+				if (!current) continue;
+				const physical = pinnedByPhysicalObj.get(`${current.dev}:${current.ino}`);
+				if (physical) pinnedByResource.set(reversed[i]!, physical);
 			}
-			return entries;
-		},
-		signal,
-	);
-	const rows = pinnedGroups.flat();
+		}
+	} else {
+		const pinnedGroups = await mapFilesystem(
+			translated.filter(([, source]) => native || Boolean(pin && source.isFile())),
+			async ([target, source]): Promise<[BigIntStats, BigIntStats, number][]> => {
+				const physical = await pin!(target);
+				if (!native) return [];
+				const relative = path.relative(sandboxRoot, target);
+				const policy = atimePolicy(path.join(sourceRoot, relative), source.isDirectory());
+				const entries: [BigIntStats, BigIntStats, number][] = [[physical, source, policy]];
+				if (mergedRoot) {
+					const merged = await pin!(path.join(mergedRoot, relative));
+					if (merged.dev !== physical.dev || merged.ino !== physical.ino)
+						entries.push([merged, source, policy]);
+				}
+				return entries;
+			},
+			signal,
+		);
+		rows = pinnedGroups.flat();
+	}
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
 	if (image) {
 		rows.push([
-			await pin!(path.dirname(sandboxRoot)),
+			pinSync ? pinSync(path.dirname(sandboxRoot)) : await pin!(path.dirname(sandboxRoot)),
 			await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot))),
 			atimePolicy(path.dirname(sourceRoot), true),
 		]);
@@ -3434,6 +3569,7 @@ async function preserveSnapshotMetadata(
 		mounts,
 		objects,
 		mappings,
+		pinnedByResource,
 		modes: new Map(
 			[...original].map(([name, stat]) => [
 				slash(name),
@@ -3441,6 +3577,84 @@ async function preserveSnapshotMetadata(
 			]),
 		),
 	};
+}
+function verifyUnchangedSourceBaseline(
+	sourceRoot: string,
+	captured: WorkspaceCapturedVersions,
+	capturedAtMs: number,
+	signal?: AbortSignal,
+): boolean {
+	let i = 0;
+	for (const [relative, { captured: prior }] of captured.entries) {
+		if ((i++ & 63) === 0) signal?.throwIfAborted();
+		const fullPath = relative ? path.join(sourceRoot, relative) : sourceRoot;
+		let current: BigIntStats;
+		try {
+			current = lstatSync(fullPath, { bigint: true });
+		} catch {
+			return false;
+		}
+		if (!sameFilesystemIdentity(prior.info, current)) return false;
+		if (current.isSymbolicLink()) {
+			try {
+				if (readlinkSync(fullPath) !== prior.link) return false;
+			} catch {
+				return false;
+			}
+		} else if (!settledFilesystemStat(current, capturedAtMs, fullPath)) {
+			return false;
+		}
+	}
+	return true;
+}
+function synthesizeInitialSandboxStructure(
+	sandboxRoot: string,
+	baseline: WorkspaceStructureSnapshot,
+	pinnedStats: ReadonlyMap<string, BigIntStats>,
+): WorkspaceStructureSnapshot | undefined {
+	if (pinnedStats.size !== baseline.entries.size) return undefined;
+	const entries = new Map<string, WorkspaceStructureEntry>();
+	for (const [relative, baseEntry] of baseline.entries) {
+		const stat = pinnedStats.get(relative);
+		if (!stat) return undefined;
+		const change = {
+			changeDigest: statChangeDigest(stat),
+			changeTimeMs: statMilliseconds(stat, "ctime"),
+		};
+		if (baseEntry.kind === "symlink") {
+			if (!stat.isSymbolicLink()) return undefined;
+			entries.set(relative, { ...baseEntry, ...change });
+		} else if (baseEntry.kind === "directory") {
+			if (!stat.isDirectory()) return undefined;
+			entries.set(relative, {
+				...baseEntry,
+				observed: Object.fromEntries(
+					FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
+				) as FilesystemObservationEvidence,
+				metadataDigest: filesystemMetadataDigest(stat),
+				...change,
+				mode: Number(stat.mode & 511n),
+				uid: Number(stat.uid),
+				gid: Number(stat.gid),
+			});
+		} else if (baseEntry.kind === "file") {
+			if (!stat.isFile()) return undefined;
+			entries.set(relative, {
+				kind: "file",
+				metadataDigest: filesystemMetadataDigest(stat),
+				...change,
+				mode: process.platform === "win32" ? 0 : Number(stat.mode & 511n),
+				size: Number(stat.size),
+				links: Number(stat.nlink),
+				object: `${stat.dev}:${stat.ino}`,
+				modified: String(stat.mtimeNs),
+				ownership: `${stat.uid}:${stat.gid}:${stat.mode & 3584n}`,
+			});
+		} else {
+			return undefined;
+		}
+	}
+	return workspaceStructureSnapshot(sandboxRoot, entries, baseline.complete);
 }
 async function createWorkspaceTransactionDriver(
 	workspace: ReturnType<typeof createWorkspaceObservation>,
@@ -4278,6 +4492,7 @@ export async function createParentDirectories(
 }
 /** Give files back the modification times their producers left, which later readers may have observed. Node sets only
  * microseconds, so Linux uses the shared native binding or coreutils; elsewhere a file keeps its commit's time. */
+const nativeRestoreTimeBuffer = Buffer.allocUnsafe(8192);
 export async function restoreModifiedTimes(
 	files: readonly (readonly [target: string, modified: string | undefined])[],
 ): Promise<void> {
@@ -4288,9 +4503,15 @@ export async function restoreModifiedTimes(
 	);
 	const pairs = times.flatMap(([seconds, nanoseconds, target]) => {
 		if (!nativeFilesystem) return [`@${seconds}.${nanoseconds}`, target!];
-		const record = Buffer.concat([Buffer.alloc(16), Buffer.from(`${target}\0`)]);
+		const pathBytes = Buffer.byteLength(target!);
+		const record =
+			16 + pathBytes + 1 <= nativeRestoreTimeBuffer.length
+				? nativeRestoreTimeBuffer.subarray(0, 16 + pathBytes + 1)
+				: Buffer.allocUnsafe(16 + pathBytes + 1);
 		record.writeBigInt64LE(BigInt(seconds!), 0);
 		record.writeBigInt64LE(BigInt(nanoseconds!), 8);
+		record.write(target!, 16, pathBytes, "utf8");
+		record[16 + pathBytes] = 0;
 		if (nativeFilesystem(-3, record) !== 0) throw new Error(`could not restore modification time: ${target}`);
 		return [];
 	});

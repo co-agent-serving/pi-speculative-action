@@ -502,7 +502,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									if (!preparation.directories.has(name)) newDirs++;
 								}
 								// A single run discovering many unseeded directories is a broad tree walk: jump directly to full capture.
-								if (newDirs >= 4) {
+								if (newDirs >= 48 || next.size >= 192) {
 									preparation = { kind: "full" };
 								} else {
 									// Promote shallow parents of newly discovered directories to subtrees immediately to avoid multi-hop retries.

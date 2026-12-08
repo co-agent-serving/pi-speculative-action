@@ -4717,6 +4717,7 @@ async function captureActorDependencies(
 					input.followSymlinks,
 					input.fields,
 					view,
+					info,
 				);
 				if (item.digest !== input.digest) throw new Error(`actor_metadata_changed:${input.path}`);
 				items.push(item);

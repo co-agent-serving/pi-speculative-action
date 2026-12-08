@@ -389,7 +389,7 @@ export async function captureHostObjectDependency(
 ): Promise<DynamicDependency | undefined> {
 	if (!info) return captureAbsenceDependency(physical, logical, false, [], undefined, view);
 	if (info.isDirectory())
-		return captureDirectoryDependency(physical, logical, options !== undefined || !listed, [], listed, undefined, view);
+		return captureDirectoryDependency(physical, logical, options !== undefined || !listed, [], listed, undefined, view, info);
 	if (!info.isFile()) return undefined;
 	return (await captureFileDependency(physical, logical, role, { ...options, view, includeMetadata: true, knownStat: info })).dependency;
 }

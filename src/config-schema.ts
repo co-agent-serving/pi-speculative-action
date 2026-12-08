@@ -64,7 +64,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
 		forkTemperature: 0,
 		forkMaxAttempts: 8,
-		forkMaxCalls: 1,
+		forkMaxCalls: 2,
 		forkInitialStreamUpdates: 0,
 		forkRetryStreamUpdates: 12,
 		forkBoundaryStreamUpdates: 1,
@@ -274,10 +274,10 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		hotFraction: 0.8,
 		preparedOperations: 128,
 		preparedCommands: 4,
-		exclusiveJoinWaitMinHeadStartMs: 120,
-		exclusiveJoinWaitBaseMs: 80,
-		exclusiveJoinWaitHeadStartMultiplier: 1.5,
-		exclusiveJoinWaitMaxMs: 12000,
+		exclusiveJoinWaitMinHeadStartMs: 25,
+		exclusiveJoinWaitBaseMs: 3000,
+		exclusiveJoinWaitHeadStartMultiplier: 5,
+		exclusiveJoinWaitMaxMs: 15000,
 		logCharacters: 120,
 		sourceFailureCharacters: 200,
 	},
@@ -341,6 +341,7 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 			if (
 				Number.isInteger(expected) &&
 				field !== "selfSpeculation.forkTemperature" &&
+				field !== "runtime.exclusiveJoinWaitHeadStartMultiplier" &&
 				!Number.isSafeInteger(value)
 			)
 				return fail(field);
