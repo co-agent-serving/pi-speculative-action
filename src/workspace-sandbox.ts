@@ -45,7 +45,7 @@ import {
 	resourceSnapshotBranch,
 } from "./agent-execution-world.ts";
 import { currentSpeculativeConfiguration, speculativeConfig } from "./config-schema.ts";
-import type { ContentVersion, FileContentVersion } from "./content-chunks.ts";
+import type { ContentChunkLimits, ContentVersion, FileContentVersion } from "./content-chunks.ts";
 import {
 	captureContent,
 	captureFileContent,
@@ -88,6 +88,7 @@ import {
 	pinFilesystemObject,
 	readFilesystemDirectory,
 	sameFilesystemIdentity,
+	settledFilesystemStat,
 	settleFilesystem,
 	sharedWalk,
 	FILESYSTEM_METADATA_FIELDS as SNAPSHOT_METADATA_FIELDS,
@@ -375,6 +376,17 @@ export class ExecutionPathProjection {
 }
 type DirectoryDepth = "entries" | "subtree" | "bounded";
 export type WorkspaceDirectoryReads = ReadonlyMap<string, DirectoryDepth>;
+export interface WorkspaceSettledFileCache {
+	readonly pool: ContentChunkPool;
+	readonly maxFileBytes: number;
+	get(
+		target: string,
+		stat: BigIntStats,
+		resolvedPath: string | undefined,
+		maxBytes: number,
+	): FileContentVersion | undefined;
+	set(target: string, file: FileContentVersion, takenAtMs: number): void;
+}
 export interface WorkspaceStructureCaptureOptions {
 	readonly maxFiles?: number;
 	readonly exclude?: readonly string[];
@@ -388,6 +400,7 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly internalLinks?: () => Promise<ReadonlyMap<string, number>> | ReadonlyMap<string, number>;
 	readonly content?: {
 		readonly pool?: ContentChunkPool;
+		readonly settledCache?: WorkspaceSettledFileCache;
 		readonly maxFileBytes: number;
 		readonly maxBytes: number;
 		readonly required?: true;
@@ -710,17 +723,23 @@ export class WorkspaceStructureCapture {
 						const capturedEntry = capturedEntries.get(relative)!.captured;
 						const stat = capturedEntry.info;
 						const pool = options.content!.pool;
-						const retained = pool && await inputs?.borrow(target, stat, pool, view);
-						return (
-							retained ??
-							captureFileContent(
-								target,
-								entry.size,
-								pool,
-								{ stat, view, ...(capturedEntry.resolvedPath ? { realPath: capturedEntry.resolvedPath } : {}) },
-								options.signal,
-							)
+						const retained = pool && (await inputs?.borrow(target, stat, pool, view));
+						if (retained) return retained;
+						const settled = options.content!.settledCache;
+						const cached = settled?.get(target, stat, capturedEntry.resolvedPath, entry.size);
+						if (cached) return cached;
+						const capturePool =
+							settled && entry.size <= settled.maxFileBytes ? settled.pool : pool;
+						const takenAtMs = Date.now();
+						const capturedFile = await captureFileContent(
+							target,
+							entry.size,
+							capturePool,
+							{ stat, view, ...(capturedEntry.resolvedPath ? { realPath: capturedEntry.resolvedPath } : {}) },
+							options.signal,
 						);
+						if (settled && capturePool === settled.pool) settled.set(target, capturedFile, takenAtMs);
+						return capturedFile;
 					},
 					{ ...options.content, signal: options.signal },
 				)
@@ -1431,6 +1450,7 @@ async function captureSandboxStructure(
 	data: Pick<SandboxWorkspaceObservation, "sandboxRoot" | "overlay" | "clock">,
 	fence = false,
 	signal?: AbortSignal,
+	view?: FilesystemReadView,
 ): Promise<WorkspaceStructureSnapshot> {
 	signal?.throwIfAborted();
 	const snapshot = await (data.overlay
@@ -1439,6 +1459,7 @@ async function captureSandboxStructure(
 				maxFiles: speculativeConfig().filesystem.maxTreeEntries,
 				exclude: speculativeConfig().filesystem.excludes,
 				signal,
+				view,
 			}));
 	signal?.throwIfAborted();
 	if (fence) {
@@ -1576,6 +1597,19 @@ export class WorkspaceSandboxService {
 	}>;
 	private readonly contents = new Set<ContentChunkPool>();
 	private readonly watchers = new Map<string, ResourceVersionManager>();
+	private baseline?: {
+		readonly pool: ContentChunkPool;
+		readonly release: () => Promise<void>;
+		readonly files: Map<
+			string,
+			{
+				readonly takenAtMs: number;
+				readonly file: FileContentVersion;
+				readonly target: string;
+			}
+		>;
+		bytes: number;
+	};
 	private oversize?: { root: string; witness: WorkspaceSizeLimit };
 	/** Checkpoints belong to this service, including its sibling execution worlds. */
 	private readonly checkpoints = new WeakMap<WorldCheckpoint, WorkspaceCheckpoint>();
@@ -1662,6 +1696,10 @@ export class WorkspaceSandboxService {
 		return this.lifetime.dispose(async () => {
 			for (const watcher of this.watchers.values()) watcher.close();
 			this.watchers.clear();
+			const baseline = this.baseline;
+			this.baseline = undefined;
+			baseline?.files.clear();
+			await baseline?.release().catch(() => {});
 			this.overlayfsCapabilities.dispose();
 			await Promise.allSettled([...this.contents].map((pool) => pool.dispose()));
 			this.contents.clear();
@@ -1688,7 +1726,7 @@ export class WorkspaceSandboxService {
 			throw new Error("Execution world checkpoint belongs to another workspace.");
 		return owned;
 	}
-	private async createContentPool(): Promise<ContentChunkPool | undefined> {
+	private async createContentPool(limits?: Partial<ContentChunkLimits>): Promise<ContentChunkPool | undefined> {
 		this.assertOpen();
 		for (const pool of this.contents) if (pool.closed) this.contents.delete(pool);
 		const { store } = await (this.storage ??= this.store
@@ -1697,9 +1735,72 @@ export class WorkspaceSandboxService {
 					store: new ProvenanceCertificateStore(ownedRoot),
 					ownedRoot,
 				})));
-		const pool = new ContentChunkPool(store);
+		const pool = new ContentChunkPool(store, limits);
 		this.contents.add(pool);
 		return pool;
+	}
+	private async retainSettledBaseline(maxBytes: number): Promise<
+		| {
+				readonly cache: WorkspaceSettledFileCache;
+				readonly release: () => Promise<void>;
+		  }
+		| undefined
+	> {
+		const maxBaselineBytes = Math.min(maxBytes, 128 * 1024 * 1024);
+		const maxFileBytes = Math.min(maxBaselineBytes, 16 * 1024 * 1024);
+		const maxEntries = 16384;
+		if (
+			!this.baseline ||
+			this.baseline.pool.closed ||
+			this.baseline.bytes > maxBaselineBytes ||
+			this.baseline.files.size > maxEntries
+		) {
+			const prior = this.baseline;
+			this.baseline = undefined;
+			prior?.files.clear();
+			void prior?.release().catch(() => {});
+			const pool = await this.createContentPool({ maxOpenChunks: 0 });
+			if (!pool) return undefined;
+			this.baseline = { pool, release: pool.retain(), files: new Map(), bytes: 0 };
+		}
+		const active = this.baseline;
+		const release = active.pool.retain();
+		const cache: WorkspaceSettledFileCache = {
+			pool: active.pool,
+			maxFileBytes,
+			get(target, stat, resolvedPath, limit) {
+				if (active.pool.closed || !stat.isFile() || Number(stat.size) > limit) return undefined;
+				const key = `${fileIdentity(stat)}\0${filesystemPathKey(target)}`;
+				const cached = active.files.get(key);
+				if (!cached) return undefined;
+				if (
+					cached.target !== target ||
+					cached.file.bytesRead !== Number(stat.size) ||
+					cached.file.content.byteLength !== Number(stat.size) ||
+					!sameFilesystemIdentity(stat, cached.file.stat) ||
+					(resolvedPath !== undefined && cached.file.realPath !== resolvedPath) ||
+					!settledFilesystemStat(stat, cached.takenAtMs, cached.file.realPath)
+				)
+					return undefined;
+				return { ...cached.file, stat };
+			},
+			set(target, file, takenAtMs) {
+				if (
+					active.pool.closed ||
+					!file.stat.isFile() ||
+					file.bytesRead > maxFileBytes ||
+					active.bytes + file.bytesRead > maxBaselineBytes ||
+					active.files.size >= maxEntries ||
+					!settledFilesystemStat(file.stat, takenAtMs, file.realPath)
+				)
+					return;
+				const key = `${fileIdentity(file.stat)}\0${filesystemPathKey(target)}`;
+				if (active.files.has(key)) return;
+				active.files.set(key, { takenAtMs, file, target });
+				active.bytes += file.bytesRead;
+			},
+		};
+		return { cache, release };
 	}
 	private async resolveDriver(options: WorkspaceSandboxOptions): Promise<QualifiedWorkspaceSandboxDriver> {
 		if (options.driver !== "overlayfs")
@@ -2810,11 +2911,22 @@ export class WorkspaceSandboxService {
 			const lowerRoot = path.join(root, "tree");
 			const contents = await this.createContentPool();
 			leases.defer(contents?.retain());
+			const settledBaseline = await this.retainSettledBaseline(configured.maxTreeBytes);
+			leases.defer(settledBaseline?.release);
+			const reuseView = driver !== "overlayfs";
+			await using sharedView = reuseView ? await openFilesystemReadView() : undefined;
 			const nextDirectories = processDirectories && new Map(processDirectories);
 			const capture = () => new WorkspaceStructureCapture(sourceRoot, {
 				directories: nextDirectories,
 				signal: options.signal,
-				content: { pool: contents, maxBytes: configured.maxTreeBytes, maxFileBytes: configured.maxTreeBytes, required: true },
+				view: sharedView,
+				content: {
+					pool: contents,
+					settledCache: settledBaseline?.cache,
+					maxBytes: configured.maxTreeBytes,
+					maxFileBytes: configured.maxTreeBytes,
+					required: true,
+				},
 			}).captureVersions(undefined, options.inputs);
 			const captured = await capture().catch((error: unknown) => {
 				options.signal?.throwIfAborted();
@@ -2831,6 +2943,7 @@ export class WorkspaceSandboxService {
 					this.oversize = { root: sourceRoot, witness: error };
 				throw error;
 			});
+			await sharedView?.verify();
 			options.signal?.throwIfAborted();
 			if (!nextDirectories && this.oversize === prior) this.oversize = undefined;
 			if ((!nextDirectories && !captured.snapshot.complete) || [...captured.files.values()].some((file) => !file))
@@ -2879,7 +2992,8 @@ export class WorkspaceSandboxService {
 					};
 			const storage = { sandboxRoot, clock };
 			const sourceChanges = () => versions.changesSince(cursor);
-			const initialStructure = await captureSandboxStructure(storage, true, options.signal);
+			const initialStructure = await captureSandboxStructure(storage, true, options.signal, sharedView);
+			await sharedView?.verify();
 			const data: SandboxWorkspaceObservation = {
 				...storage,
 				id: randomUUID(),
@@ -4280,35 +4394,78 @@ async function materializeWorkspaceTree(
 	}
 	for (const [, level] of [...directories].sort(([a], [b]) => a - b)) {
 		signal?.throwIfAborted();
-		await mapFilesystem(level, (target) => mkdir(target, { recursive: true }), signal);
+		if (process.platform === "linux") {
+			for (let i = 0; i < level.length; i++) {
+				if ((i & 63) === 0) signal?.throwIfAborted();
+				mkdirSync(level[i]!, { recursive: true });
+			}
+		} else {
+			await mapFilesystem(level, (target) => mkdir(target, { recursive: true }), signal);
+		}
 	}
 	signal?.throwIfAborted();
-	await mapFilesystem(
-		primaryFiles,
-		async ({ target, mode, content }) => {
-			signal?.throwIfAborted();
-			if (process.platform === "linux" && content.byteLength <= 65536) {
-				const block = content.byteLength > 0 ? await readContent(content, 0, content.byteLength) : undefined;
-				signal?.throwIfAborted();
-				const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
-				try {
-					if (block) {
-						for (let written = 0; written < block.length;) {
-							const count = writeSync(fd, block, written, block.length - written);
-							if (!count) throw new Error("content write made no progress");
-							written += count;
+	const asyncPrimaryFiles: typeof primaryFiles = [];
+	if (process.platform === "linux") {
+		for (let i = 0; i < primaryFiles.length; i++) {
+			if ((i & 63) === 0) signal?.throwIfAborted();
+			const item = primaryFiles[i]!;
+			const { target, mode, content } = item;
+			if (content.byteLength <= 65536) {
+				const direct =
+					content.byteLength === 0
+						? undefined
+						: content instanceof Uint8Array
+							? content
+							: content.pool.readDirect(content.manifest);
+				if (content.byteLength === 0 || direct) {
+					const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
+					try {
+						if (direct) {
+							for (let written = 0; written < direct.length;) {
+								const count = writeSync(fd, direct, written, direct.length - written);
+								if (!count) throw new Error("content write made no progress");
+								written += count;
+							}
 						}
+					} finally {
+						closeSync(fd);
 					}
-				} finally {
-					closeSync(fd);
+					continue;
 				}
-				return;
 			}
-			await using handle = await open(target, "wx", mode);
-			await writeContent(handle, content);
-		},
-		signal,
-	);
+			asyncPrimaryFiles.push(item);
+		}
+	} else {
+		asyncPrimaryFiles.push(...primaryFiles);
+	}
+	if (asyncPrimaryFiles.length) {
+		await mapFilesystem(
+			asyncPrimaryFiles,
+			async ({ target, mode, content }) => {
+				signal?.throwIfAborted();
+				if (process.platform === "linux" && content.byteLength <= 65536) {
+					const block = content.byteLength > 0 ? await readContent(content, 0, content.byteLength) : undefined;
+					signal?.throwIfAborted();
+					const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
+					try {
+						if (block) {
+							for (let written = 0; written < block.length;) {
+								const count = writeSync(fd, block, written, block.length - written);
+								if (!count) throw new Error("content write made no progress");
+								written += count;
+							}
+						}
+					} finally {
+						closeSync(fd);
+					}
+					return;
+				}
+				await using handle = await open(target, "wx", mode);
+				await writeContent(handle, content);
+			},
+			signal,
+		);
+	}
 	signal?.throwIfAborted();
 	await mapFilesystem(linkedFiles, ({ source, target }) => link(source, target), signal);
 	signal?.throwIfAborted();

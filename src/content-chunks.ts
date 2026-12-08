@@ -161,6 +161,13 @@ export class ContentChunkPool {
 			),
 		);
 	}
+	readDirect(manifest: ChunkedContentManifest): Buffer | undefined {
+		if (this.lifetime.sealed || manifest.chunks.length !== 1) return undefined;
+		const chunk = manifest.chunks[0];
+		if (!chunk) return undefined;
+		const direct = this.artifacts.readDirect(chunk);
+		return direct && direct.length === manifest.size ? direct : undefined;
+	}
 	read(manifest: ChunkedContentManifest, maxBytes?: number, offset = 0): Promise<Buffer> {
 		return this.lifetime.admit(async () => {
 			if (!isSafeCount(offset) || (maxBytes !== undefined && !isSafeCount(maxBytes)))
@@ -348,6 +355,12 @@ export function publishContent(
 			).manifest,
 	);
 }
+function isAllZeroBytes(view: Uint8Array): boolean {
+	for (let i = 0; i < view.length; i++) {
+		if (view[i] !== 0) return false;
+	}
+	return true;
+}
 /** Capture and persistence share one bounded chunker, including zero blocks and partial final blocks. */
 async function captureContentBlocks<
 	T extends {
@@ -361,14 +374,14 @@ async function captureContentBlocks<
 ) {
 	const chunks: (ArtifactReference | null)[] = [];
 	const chunkBytes = speculativeConfig().filesystem.chunkBytes;
-	const buffer = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(0, maxBytes)));
+	let buffer: Buffer | undefined;
+	let pendingSingle: Buffer | undefined;
 	let fullDigest: ReturnType<typeof createHash> | undefined;
 	let offset = 0;
 	let size = 0;
-	const flush = async (final: boolean) => {
-		const view = buffer.subarray(0, offset);
+	const flushView = async (view: Buffer, final: boolean, owned = false) => {
 		const isSingleNonZero = final && chunks.length === 0;
-		const allZero = view.every((value) => value === 0);
+		const allZero = isAllZeroBytes(view);
 		if (!isSingleNonZero || allZero) {
 			fullDigest ??= createHash("sha256");
 			fullDigest.update(view);
@@ -376,7 +389,7 @@ async function captureContentBlocks<
 		if (allZero) {
 			chunks.push(null);
 		} else {
-			const copy = Buffer.from(view);
+			const copy = owned ? view : Buffer.from(view);
 			const chunkDigest = await sha256DigestAsync(copy);
 			chunks.push(await put(copy, chunkDigest));
 		}
@@ -386,15 +399,35 @@ async function captureContentBlocks<
 		signal?.throwIfAborted();
 		if (size + chunk.length > maxBytes) throw new Error("content logical budget exceeded");
 		size += chunk.length;
+		if (!chunk.length) return;
+		if (!buffer && !pendingSingle && offset === 0 && chunk.length < chunkBytes) {
+			// Copy exact chunk bytes immediately so callers that reuse read buffers cannot mutate it.
+			pendingSingle = Buffer.from(chunk);
+			offset = chunk.length;
+			return;
+		}
+		if (!buffer) {
+			buffer = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(0, maxBytes)));
+			if (pendingSingle) {
+				pendingSingle.copy(buffer, 0, 0, pendingSingle.length);
+				pendingSingle = undefined;
+			}
+		}
 		for (let cursor = 0; cursor < chunk.length;) {
 			const count = Math.min(chunk.length - cursor, buffer.length - offset);
 			chunk.copy(buffer, offset, cursor, cursor + count);
 			cursor += count;
 			offset += count;
-			if (offset === chunkBytes) await flush(false);
+			if (offset === chunkBytes) await flushView(buffer.subarray(0, offset), false);
 		}
 	});
-	if (offset) await flush(true);
+	if (pendingSingle) {
+		const single = pendingSingle;
+		pendingSingle = undefined;
+		await flushView(single, true, true);
+	} else if (offset && buffer) {
+		await flushView(buffer.subarray(0, offset), true);
+	}
 	signal?.throwIfAborted();
 	if (size !== capture.bytesRead) throw new Error("content capture size mismatch");
 	const hash = fullDigest

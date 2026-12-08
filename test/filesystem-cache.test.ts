@@ -1,5 +1,5 @@
 import { statfsSync } from "node:fs";
-import { lstat, mkdir, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, utimes, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -111,4 +111,49 @@ test.for(["mtime", "ctime"] as const)("subcompute enumerates a directory until i
 	clock.mockReturnValue(boundary);
 	expect(await list()).toBeGreaterThan(0);
 	expect(await list()).toBe(0);
+});
+
+test("WorkspaceSandboxService reuses settled baseline files and re-reads unsettled or modified files", async () => {
+	vi.resetModules();
+	vi.mocked(statfsSync).mockReturnValue({ type: 0xef53n } as ReturnType<typeof statfsSync>);
+	const evidence = await import("../src/filesystem-evidence.ts");
+	const { WorkspaceSandboxService } = await import("../src/workspace-sandbox.ts");
+	const root = await directories.create();
+	const file = path.join(root, "alpha.txt");
+	await writeFile(file, "v1-data");
+	const stat = await lstat(file, { bigint: true });
+	const latest = Math.max(Number((stat.mtimeNs + 999999n) / 1000000n), Number((stat.ctimeNs + 999999n) / 1000000n));
+	const boundary = latest + 100;
+	const clock = vi.spyOn(Date, "now").mockReturnValue(boundary - 1);
+	const reads = vi.spyOn(evidence, "captureStableFile");
+	const countFileReads = () => reads.mock.calls.filter(([target]) => path.resolve(target) === path.resolve(file)).length;
+
+	await using service = disposable(new WorkspaceSandboxService());
+	// Before the quiet window, capture must not populate or trust the settled baseline cache.
+	await service.withWorkspace(root, async (ws) => {
+		expect(await readFile(path.join(ws.sandboxRoot, "alpha.txt"), "utf8")).toBe("v1-data");
+	});
+	expect(countFileReads()).toBe(1);
+	await service.withWorkspace(root, async (ws) => {
+		expect(await readFile(path.join(ws.sandboxRoot, "alpha.txt"), "utf8")).toBe("v1-data");
+	});
+	expect(countFileReads()).toBe(2);
+
+	// Once settled, one capture populates the cache and subsequent workspaces skip disk reads.
+	clock.mockReturnValue(boundary);
+	await service.withWorkspace(root, async (ws) => {
+		expect(await readFile(path.join(ws.sandboxRoot, "alpha.txt"), "utf8")).toBe("v1-data");
+	});
+	expect(countFileReads()).toBe(3);
+	await service.withWorkspace(root, async (ws) => {
+		expect(await readFile(path.join(ws.sandboxRoot, "alpha.txt"), "utf8")).toBe("v1-data");
+	});
+	expect(countFileReads()).toBe(3);
+
+	// Modifying the file invalidates the cached identity immediately.
+	await writeFile(file, "v2-data");
+	await service.withWorkspace(root, async (ws) => {
+		expect(await readFile(path.join(ws.sandboxRoot, "alpha.txt"), "utf8")).toBe("v2-data");
+	});
+	expect(countFileReads()).toBe(4);
 });

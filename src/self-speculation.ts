@@ -268,8 +268,7 @@ export class ActorForkPlanSource {
 				pending.boundaryReady = true;
 				if (
 					pending.phase === "probing" &&
-					pending.outputChunks - pending.lastProbeOutputChunks >=
-						Math.min(8, pending.schedule.retryStreamUpdates)
+					pending.outputChunks - pending.lastProbeOutputChunks >= pending.schedule.retryStreamUpdates
 				) {
 					pending.probeController?.abort();
 					pending.probeController = undefined;
