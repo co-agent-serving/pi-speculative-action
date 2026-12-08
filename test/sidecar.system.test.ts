@@ -764,3 +764,79 @@ test("triggers late-attempt probes on language-agnostic paragraph boundaries bef
 	expect(lateBreak?.attempt).toBe(6);
 	plan.closeTurn("t-struct");
 });
+
+test("stops cleanly on HTTP 409 superseded without counting failure and preserves prewarmed context on 422 no-tool-call", async () => {
+	const forkBodies: Record<string, unknown>[] = [];
+	let calls = 0;
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(
+				JSON.stringify({
+					capabilities: { fork: true, logprobs: true, provider: true },
+					cached_context: true,
+					prewarmed_context: true,
+				}),
+			);
+			return;
+		}
+		if (request.path !== defaults.forkPath) {
+			response.end("{}");
+			return;
+		}
+		forkBodies.push(request.body);
+		calls++;
+		if (calls === 1) {
+			response.writeHead(422, { "content-type": "application/json" });
+			response.end(JSON.stringify({ detail: "self-speculation fork produced no complete tool call" }));
+			return;
+		}
+		response.writeHead(409, { "content-type": "application/json" });
+		response.end(JSON.stringify({ detail: "self-speculation fork superseded by actor tool call" }));
+	});
+	const settings = normalizeSelfSpeculationSettings({
+		enabled: true,
+		endpoint: http.endpoint,
+		forkTransport: "sidecar",
+		forkMaxAttempts: 5,
+		forkRetryStreamUpdates: 2,
+		forkBoundaryStreamUpdates: 1,
+	});
+	const coordinator = new SelfSpeculationCoordinator({
+		settings: () => settings,
+		requestID: () => "req-409",
+	});
+	try {
+		const sameOriginModel = { ...testModel("actor"), baseUrl: `${http.endpoint}/v1` };
+		coordinator.startTurn("t409", sameOriginModel, { messages: [] }, 1);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		coordinator.decorateActorPayload({ model: "actor", messages: [{ role: "user", content: "big context" }] });
+		const think = (text: string) =>
+			coordinator.observeActorOutput({
+				type: "thinking_delta",
+				contentIndex: 0,
+				delta: text,
+				partial: undefined as never,
+			});
+		// Attempt 1 -> 422 "no complete tool call": must keep prewarmed context cached ({}) on attempt 2!
+		think("a");
+		await expect.poll(() => forkBodies.length).toBe(1);
+		expect(forkBodies[0]!.context).toEqual({});
+		// Attempt 2 -> 409 superseded: must stop probing cleanly with failures still 1 (only the 422, not 409).
+		think("b");
+		think("c");
+		await expect.poll(() => forkBodies.length).toBe(2);
+		expect(forkBodies[1]!.context).toEqual({});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		const failuresAfter409 = coordinator.snapshot().failures;
+		expect(failuresAfter409).toBe(1);
+		// Subsequent deltas / thinking_end must not issue further forks after HTTP 409 settled probing.
+		for (let i = 0; i < 10; i++) think("more ");
+		coordinator.observeActorOutput({ type: "thinking_end", contentIndex: 0, content: "", partial: undefined as never });
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(forkBodies.length).toBe(2);
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await coordinator.dispose();
+	}
+});

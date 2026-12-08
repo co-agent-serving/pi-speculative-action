@@ -506,9 +506,11 @@ type ControlPlaneCapabilities = Partial<
 >;
 class ControlPlaneHttpError extends Error {
 	readonly status: number;
-	constructor(status: number) {
-		super(`self-speculation control plane returned HTTP ${status}`);
+	readonly detail?: string;
+	constructor(status: number, detail?: string) {
+		super(`self-speculation control plane returned HTTP ${status}${detail ? `: ${detail}` : ""}`);
 		this.status = status;
+		this.detail = detail;
 	}
 }
 interface ReportedCandidate {
@@ -870,12 +872,19 @@ export class SelfSpeculationCoordinator {
 			.catch((error: unknown) => {
 				if (state.forkTask !== task) return;
 				if (this.active === state) {
+					if (error instanceof ControlPlaneHttpError && error.status === 409) {
+						// Turn request already closed or superseded by Actor tool call: terminate probing cleanly.
+						this.actorForkPlanSource.publish(state.turnID, []);
+						return;
+					}
 					if (
 						error instanceof ControlPlaneHttpError &&
 						(error.status === 422 || error.status === 408 || error.status === 429 || error.status === 503)
 					) {
 						if (error.status === 422) {
-							if (reusePrewarmed && !state.forkContextCached) state.forkContextPrewarmFallback = true;
+							const noToolCall = /no complete tool call/i.test(error.detail ?? "");
+							if (reusePrewarmed && !state.forkContextCached && !noToolCall)
+								state.forkContextPrewarmFallback = true;
 							else state.forkContextCached = true;
 						}
 						const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
@@ -1256,10 +1265,14 @@ export class SelfSpeculationCoordinator {
 				body: JSON.stringify(payload),
 				signal,
 			});
-			if (!response.ok) throw new ControlPlaneHttpError(response.status);
+			if (!response.ok) {
+				const errBody = record(await response.json().catch(() => undefined));
+				const detail = nonEmptyString(errBody?.detail) ?? nonEmptyString(errBody?.error);
+				throw new ControlPlaneHttpError(response.status, detail);
+			}
 			return response.status === 204 ? undefined : await response.json().catch(() => undefined);
 		} catch (error) {
-			if (!externalSignal?.aborted) {
+			if (!externalSignal?.aborted && !(error instanceof ControlPlaneHttpError && error.status === 409)) {
 				this.counters.failures++;
 				this.lastFailure = errorMessage(error);
 			}

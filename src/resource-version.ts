@@ -1548,52 +1548,64 @@ export class ResourceReadView {
 					}
 				}
 			aggregate.seal();
-			const entries: PersistentResourceEntry[] = [];
-			for (const [target, entry] of aggregate.entries) {
-				const { type, realPath, dependency } = entry;
-				const metadata = entry.metadata && {
-					dependency: entry.metadata.dependency,
-					size: entry.metadata.size,
-				};
-				let content: ChunkedContentManifest | undefined;
-				if (type === "file" && entry.content) {
-					const bytes = entry.content;
-					const version =
-						bytes instanceof ChunkedContent
-							? bytes
-							: (
-									await this.contents.capture(async (sink) => {
-										await sink(bytes);
-										return {
-											bytesRead: bytes.length,
-											hash: hash("sha256", bytes),
-										};
-									})
-								).content;
-					if (version.pool.storeRoot !== store.root)
-						throw new Error("persistent input content store changed");
-					await version.publish();
-					content = version.manifest;
-				}
-				entries.push([
-					target,
-					{
-						type,
-						realPath,
-						dependency,
-						metadata,
-						...(content ? { content } : {}),
-						...(content && entry.computation && speculativeConfig().subcomputation.persistTimelineIntervals
-							? { computation: TimelineInterval.serialize(entry.computation) } : {}),
-						...(type === "directory"
-							? { entries: entry.entries }
-							: type === "alias"
-								? { target: entry.target, link: entry.link }
+			const persistTimelines = speculativeConfig().subcomputation.persistTimelineIntervals;
+			const entries: PersistentResourceEntry[] = await mapFilesystem(
+				[...aggregate.entries],
+				async ([target, entry]): Promise<PersistentResourceEntry> => {
+					const { type, realPath, dependency } = entry;
+					const metadata = entry.metadata && {
+						dependency: entry.metadata.dependency,
+						size: entry.metadata.size,
+					};
+					let content: ChunkedContentManifest | undefined;
+					if (type === "file" && entry.content) {
+						const bytes = entry.content;
+						const version =
+							bytes instanceof ChunkedContent
+								? bytes
+								: (
+										await this.contents!.capture(async (sink) => {
+											await sink(bytes);
+											return {
+												bytesRead: bytes.length,
+												hash: hash("sha256", bytes),
+											};
+										})
+									).content;
+						if (version.pool.storeRoot !== store.root)
+							throw new Error("persistent input content store changed");
+						await version.publish();
+						content = version.manifest;
+					}
+					return [
+						target,
+						{
+							type,
+							realPath,
+							dependency,
+							metadata,
+							...(content ? { content } : {}),
+							...(content && entry.computation && persistTimelines
+								? { computation: TimelineInterval.serialize(entry.computation) }
 								: {}),
-					},
-				]);
-			}
-			const preparations: PersistentPreparation[] = [];
+							...(type === "directory"
+								? { entries: entry.entries }
+								: type === "alias"
+									? { target: entry.target, link: entry.link }
+									: {}),
+						},
+					];
+				},
+			);
+			const maxStepNodes = speculativeConfig().subcomputation.maxStepObjectNodes;
+			const eligiblePreparations: {
+				readonly binding: PersistentPreparation["binding"];
+				readonly key: string;
+				readonly resource?: string;
+				readonly dependencies: readonly string[];
+				readonly data: Uint8Array;
+				readonly computation?: TimelineInterval;
+			}[] = [];
 			for (const [binding, values] of this.prepared?.bindings ?? [])
 				for (const [key, prepared] of values) {
 					if (
@@ -1604,7 +1616,7 @@ export class ResourceReadView {
 						prepared.destination !== this ||
 						!(prepared.sharing.kind === "settled" && prepared.sharing.shareable) ||
 						!prepared.dependencies ||
-						key.length > speculativeConfig().subcomputation.maxStepObjectNodes ||
+						key.length > maxStepNodes ||
 						(prepared.resource && !containsFilesystemPath(this.boundary.root, prepared.resource)) ||
 						prepared.boundary?.root !== this.boundary?.root ||
 						prepared.boundary?.physicalRoot !== this.boundary?.physicalRoot ||
@@ -1628,19 +1640,28 @@ export class ResourceReadView {
 						continue;
 					for (const proof of prepared.proofs ?? [])
 						for (const key of proof.observations.keys()) dependencies.add(key);
-					preparations.push({
+					eligiblePreparations.push({
 						binding,
 						key,
 						resource: prepared.resource,
 						dependencies: [...dependencies],
-						value: await store.artifacts.put(prepared.data),
-						...(speculativeConfig().subcomputation.persistTimelineIntervals && prepared.computation
-							? {
-									computation: TimelineInterval.serialize(prepared.computation),
-								}
-							: {}),
+						data: prepared.data,
+						computation: prepared.computation,
 					});
 				}
+			const preparations: PersistentPreparation[] = await mapFilesystem(
+				eligiblePreparations,
+				async (item): Promise<PersistentPreparation> => ({
+					binding: item.binding,
+					key: item.key,
+					resource: item.resource,
+					dependencies: item.dependencies,
+					value: await store.artifacts.put(item.data),
+					...(persistTimelines && item.computation
+						? { computation: TimelineInterval.serialize(item.computation) }
+						: {}),
+				}),
+			);
 			for (const source of sources) source.assertComplete(true);
 			return { entries, preparations };
 		} finally {

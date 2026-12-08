@@ -157,19 +157,23 @@ export class ArtifactCAS {
 		references: readonly ArtifactReference[],
 		source = this.capture.getStore(),
 	): Promise<void> {
-		for (const reference of new Map(references.map((reference) => [reference.digest, reference])).values())
-			if (source?.has(reference)) {
-				const blocks: Buffer[] = [];
-				for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES)
-					blocks.push(
-						await source.readRange(
-							reference,
-							offset,
-							Math.min(ARTIFACT_BLOCK_BYTES, reference.size - offset),
-						),
-					);
-				await this.publish(this.artifactPath(reference.digest), Buffer.concat(blocks, reference.size));
-			}
+		if (!source) return;
+		const pending = [...new Map(references.map((reference) => [reference.digest, reference])).values()].filter(
+			(reference) => source.has(reference),
+		);
+		if (!pending.length) return;
+		await mapFilesystem(pending, async (reference) => {
+			const blocks: Buffer[] = [];
+			for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES)
+				blocks.push(
+					await source.readRange(
+						reference,
+						offset,
+						Math.min(ARTIFACT_BLOCK_BYTES, reference.size - offset),
+					),
+				);
+			await this.publish(this.artifactPath(reference.digest), Buffer.concat(blocks, reference.size));
+		});
 	}
 	async share(references: readonly ArtifactReference[], source: ArtifactReadView): Promise<void> {
 		const captured = this.capture.getStore();
@@ -1493,6 +1497,26 @@ async function sqliteReady<T>(run: () => T, signal: AbortSignal): Promise<T> {
 		}
 	}
 }
+const ensuredImmutableDirs = new Set<string>();
+async function ensureImmutableDir(directory: string, reservedRoot?: string): Promise<void> {
+	const cacheKey = `${reservedRoot ?? ""}\0${directory}`;
+	if (ensuredImmutableDirs.has(cacheKey)) return;
+	if (!reservedRoot) await mkdir(directory, { recursive: true });
+	else {
+		const relative = path.relative(reservedRoot, directory);
+		if (!relative || relative.startsWith("..") || path.isAbsolute(relative))
+			throw new Error("artifact publication escapes reserved cache");
+		let current = reservedRoot;
+		for (const segment of relative.split(path.sep)) {
+			current = path.join(current, segment);
+			await mkdir(current).catch((error) => {
+				if (error.code !== "EEXIST") throw error;
+			});
+		}
+	}
+	if (ensuredImmutableDirs.size >= 1024) ensuredImmutableDirs.clear();
+	ensuredImmutableDirs.add(cacheKey);
+}
 /** Preserve verified objects; a new complete publication atomically replaces a corrupt copy. */
 async function publishImmutable(target: string, bytes: Uint8Array, reservedRoot?: string): Promise<boolean> {
 	if ((await readOptional(target, bytes.byteLength))?.equals(bytes)) {
@@ -1504,25 +1528,24 @@ async function publishImmutable(target: string, bytes: Uint8Array, reservedRoot?
 			if (!missing(error)) throw error;
 		}
 	}
-	if (!reservedRoot) await mkdir(path.dirname(target), { recursive: true });
-	else {
-		const relative = path.relative(reservedRoot, path.dirname(target));
-		if (!relative || relative.startsWith("..") || path.isAbsolute(relative))
-			throw new Error("artifact publication escapes reserved cache");
-		let directory = reservedRoot;
-		for (const segment of relative.split(path.sep)) {
-			directory = path.join(directory, segment);
-			await mkdir(directory).catch((error) => {
-				if (error.code !== "EEXIST") throw error;
-			});
-		}
-	}
+	const dir = path.dirname(target);
+	const cacheKey = `${reservedRoot ?? ""}\0${dir}`;
+	await ensureImmutableDir(dir, reservedRoot);
 	const temporary = path.join(
-		path.dirname(target),
+		dir,
 		`.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
 	);
 	// Exclusive creation grants cleanup ownership; an existing temporary belongs to another publisher.
-	const file = await open(temporary, "wx");
+	let file: FileHandle;
+	try {
+		file = await open(temporary, "wx");
+	} catch (error) {
+		if (!missing(error)) throw error;
+		ensuredImmutableDirs.delete(cacheKey);
+		await ensureImmutableDir(dir, reservedRoot);
+		file = await open(temporary, "wx");
+	}
+	let renamed = false;
 	try {
 		try {
 			await writeFile(file, bytes);
@@ -1530,9 +1553,10 @@ async function publishImmutable(target: string, bytes: Uint8Array, reservedRoot?
 			await file.close();
 		}
 		await rename(temporary, target);
+		renamed = true;
 		return true;
 	} finally {
-		await rm(temporary, { force: true });
+		if (!renamed) await rm(temporary, { force: true });
 	}
 }
 function decodeCertificate(value: unknown): ProcessProvenanceCertificate | undefined {
