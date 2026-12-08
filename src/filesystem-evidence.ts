@@ -951,10 +951,11 @@ export async function captureFileDigest(
 	signal?: AbortSignal,
 	verifyPath = true,
 	view?: FilesystemReadView,
+	knownStat?: BigIntStats,
 ): Promise<StableFilesystemCapture> {
 	view ??= FilesystemReadView.ambient();
 	signal?.throwIfAborted();
-	const stat = await view.stat(target, !verifyPath);
+	const stat = knownStat ?? (await view.stat(target, !verifyPath));
 	const cached = Number(stat.size) <= maxBytes ? cachedCapture(stat, target) : undefined;
 	signal?.throwIfAborted();
 	if (cached) return cached;

@@ -391,7 +391,7 @@ export async function captureHostObjectDependency(
 	if (info.isDirectory())
 		return captureDirectoryDependency(physical, logical, options !== undefined || !listed, [], listed, undefined, view);
 	if (!info.isFile()) return undefined;
-	return (await captureFileDependency(physical, logical, role, { ...options, view, includeMetadata: true })).dependency;
+	return (await captureFileDependency(physical, logical, role, { ...options, view, includeMetadata: true, knownStat: info })).dependency;
 }
 
 export async function captureContentAddressedDependency(

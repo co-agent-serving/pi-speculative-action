@@ -373,6 +373,7 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly visitEntry?: (relative: string, entry: FilesystemTypeEvidence) => boolean | Promise<boolean>;
 	readonly directories?: ReadonlyMap<string, DirectoryDepth>;
 	readonly view?: FilesystemReadView;
+	readonly signal?: AbortSignal;
 	readonly layered?: true;
 	/** Proven internal hard-link counts per `dev:ino` object held by the sandbox substrate outside `root`. */
 	readonly internalLinks?: () => Promise<ReadonlyMap<string, number>> | ReadonlyMap<string, number>;
@@ -414,8 +415,10 @@ export async function captureWorkspaceContent(
 		readonly baseline?: WorkspaceStructureSnapshot;
 		readonly baselineMemory?: (relative: string) => number;
 		readonly maxFileBytes?: number;
+		readonly signal?: AbortSignal;
 	},
 ): Promise<WorkspaceContentSnapshot> {
+	options.signal?.throwIfAborted();
 	if (
 		previous?.snapshot.entries === snapshot.entries &&
 		(!options.required || [...previous.files.values()].every(Boolean))
@@ -423,37 +426,42 @@ export async function captureWorkspaceContent(
 		return previous;
 	const files = new Map<string, FileContentVersion | undefined>();
 	let remaining = options.maxBytes;
-	await mapFilesystem([...snapshot.entries], async ([relative, entry]) => {
-		if (entry.kind !== "file") return;
-		if (
-			!previous?.files.has(relative) &&
-			options.baseline &&
-			sameStructureEntry(entry, options.baseline.entries.get(relative), "change")
-		) {
-			remaining -= options.baselineMemory?.(relative) ?? 0;
-			if (remaining < 0) throw new Error("workspace transaction after-state exceeds capture limit");
-			return;
-		}
-		const reused = previous?.files.get(relative);
-		const prior =
-			reused && sameStructureEntry(entry, previous!.snapshot.entries.get(relative), "change")
-				? reused
-				: undefined;
-		if (entry.size > (options.maxFileBytes ?? Infinity) || (!options.memory && entry.size > remaining)) {
-			if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-			files.set(relative, undefined);
-			return;
-		}
-		if (!options.memory) remaining -= entry.size;
-		const content = prior ?? (await read(relative, entry));
-		if (content && statChangeDigest(content.stat) !== entry.changeDigest)
-			throw new Error(`workspace file version changed: ${relative}`);
-		if (options.memory && content) {
-			remaining -= contentMemory(content.content);
-			if (remaining < 0) throw new Error("workspace transaction after-state exceeds capture limit");
-		}
-		files.set(relative, content);
-	});
+	await mapFilesystem(
+		[...snapshot.entries],
+		async ([relative, entry]) => {
+			options.signal?.throwIfAborted();
+			if (entry.kind !== "file") return;
+			if (
+				!previous?.files.has(relative) &&
+				options.baseline &&
+				sameStructureEntry(entry, options.baseline.entries.get(relative), "change")
+			) {
+				remaining -= options.baselineMemory?.(relative) ?? 0;
+				if (remaining < 0) throw new Error("workspace transaction after-state exceeds capture limit");
+				return;
+			}
+			const reused = previous?.files.get(relative);
+			const prior =
+				reused && sameStructureEntry(entry, previous!.snapshot.entries.get(relative), "change")
+					? reused
+					: undefined;
+			if (entry.size > (options.maxFileBytes ?? Infinity) || (!options.memory && entry.size > remaining)) {
+				if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
+				files.set(relative, undefined);
+				return;
+			}
+			if (!options.memory) remaining -= entry.size;
+			const content = prior ?? (await read(relative, entry));
+			if (content && statChangeDigest(content.stat) !== entry.changeDigest)
+				throw new Error(`workspace file version changed: ${relative}`);
+			if (options.memory && content) {
+				remaining -= contentMemory(content.content);
+				if (remaining < 0) throw new Error("workspace transaction after-state exceeds capture limit");
+			}
+			files.set(relative, content);
+		},
+		options.signal,
+	);
 	return { snapshot, files };
 }
 export interface FilesystemVersionSource {
@@ -612,45 +620,51 @@ export class WorkspaceStructureCapture {
 		let files = 0;
 		let complete = !this.versions || changes !== undefined;
 		for (let cursor = 0; cursor < pending.length;) {
+			options.signal?.throwIfAborted();
 			const batch = pending.slice(cursor, cursor + speculativeConfig().filesystem.concurrency);
 			cursor += batch.length;
-			const captured = await mapFilesystem(batch, async ({ relative, replaced, subtree }) => {
-				subtree ||= options.directories?.get(relative) === "subtree";
-				const prior = previous?.get(relative);
-				const reused =
-					prior && !replaced && !objects!.has(`${prior.captured.info.dev}:${prior.captured.info.ino}`);
-				const captured = reused
-					? prior.captured
-					: await captureFilesystemEntry(path.join(absoluteRoot, relative),
-						!options.directories || subtree || options.directories.has(relative) ? "directory" : "identity", options.view);
-				if (!reused)
-					admission.push({
-						dev: captured.info.dev,
-						ino: captured.info.ino,
-						path: path.join(absoluteRoot, relative),
-					});
-				if (!relative && !captured.info.isDirectory())
-					throw Object.assign(new Error("workspace root is not a directory"), { code: "ENOTDIR" });
-				await (observeStat ?? (!reused ? options.observeStat : undefined))?.(
-					relative,
-					captured.info,
-					previous ? !!reused : undefined,
-				);
-				const children = captured.entries ?? [];
-				const entry = reused ? prior.entry : captureWorkspaceStructureEntry(
-					options.directories && captured.info.isDirectory() && !captured.entries ? { ...captured, entries: [] } : captured,
-					[...excludes],
-				);
-				capturedEntries.set(relative, reused ? prior : { captured, entry });
-				const moved =
-					replaced ||
-					(!!prior &&
-						(captured.info.dev !== prior.captured.info.dev ||
-							captured.info.ino !== prior.captured.info.ino)) ||
-					(captured.info.isDirectory() &&
-						!!changes?.unstable?.has(`${captured.info.dev}:${captured.info.ino}`));
-				return { relative, entry, children, replaced: moved, subtree };
-			});
+			const captured = await mapFilesystem(
+				batch,
+				async ({ relative, replaced, subtree }) => {
+					options.signal?.throwIfAborted();
+					subtree ||= options.directories?.get(relative) === "subtree";
+					const prior = previous?.get(relative);
+					const reused =
+						prior && !replaced && !objects!.has(`${prior.captured.info.dev}:${prior.captured.info.ino}`);
+					const captured = reused
+						? prior.captured
+						: await captureFilesystemEntry(path.join(absoluteRoot, relative),
+							!options.directories || subtree || options.directories.has(relative) ? "directory" : "identity", options.view);
+					if (!reused)
+						admission.push({
+							dev: captured.info.dev,
+							ino: captured.info.ino,
+							path: path.join(absoluteRoot, relative),
+						});
+					if (!relative && !captured.info.isDirectory())
+						throw Object.assign(new Error("workspace root is not a directory"), { code: "ENOTDIR" });
+					await (observeStat ?? (!reused ? options.observeStat : undefined))?.(
+						relative,
+						captured.info,
+						previous ? !!reused : undefined,
+					);
+					const children = captured.entries ?? [];
+					const entry = reused ? prior.entry : captureWorkspaceStructureEntry(
+						options.directories && captured.info.isDirectory() && !captured.entries ? { ...captured, entries: [] } : captured,
+						[...excludes],
+					);
+					capturedEntries.set(relative, reused ? prior : { captured, entry });
+					const moved =
+						replaced ||
+						(!!prior &&
+							(captured.info.dev !== prior.captured.info.dev ||
+								captured.info.ino !== prior.captured.info.ino)) ||
+						(captured.info.isDirectory() &&
+							!!changes?.unstable?.has(`${captured.info.dev}:${captured.info.ino}`));
+					return { relative, entry, children, replaced: moved, subtree };
+				},
+				options.signal,
+			);
 			for (const { relative, entry, children, replaced, subtree } of captured) {
 				if (required && entry.kind === "file" &&
 					(entry.size > required.maxFileBytes || (remainingBytes -= entry.size) < 0))
@@ -681,13 +695,14 @@ export class WorkspaceStructureCapture {
 					snapshot,
 					retained,
 					async (relative, entry) => {
+						options.signal?.throwIfAborted();
 						const target = path.join(absoluteRoot, relative);
 						const stat = capturedEntries.get(relative)!.captured.info;
 						const pool = options.content!.pool;
 						const retained = pool && await inputs?.borrow(target, stat, pool);
-						return retained ?? captureFileContent(target, entry.size, pool, { stat });
+						return retained ?? captureFileContent(target, entry.size, pool, { stat }, options.signal);
 					},
-					options.content,
+					{ ...options.content, signal: options.signal },
 				)
 			: { snapshot, files: new Map<string, FileContentVersion | undefined>() };
 		// Keep the starting epoch: writes during this walk are visited again on the next capture.
@@ -1212,6 +1227,8 @@ export interface WorkspaceSandboxOptions extends LinuxOverlayfsOptions {
 	readonly inPlaceMutations?: boolean;
 	/** OverlayFS layers over the workspace itself rather than a snapshot, so its files keep their own times and inodes. */
 	readonly liveLower?: boolean;
+	/** Optional cancellation signal propagated through snapshot capture, materialization, and metadata setup. */
+	readonly signal?: AbortSignal;
 }
 export interface SandboxWorkspaceContext {
 	readonly contents?: ContentChunkPool;
@@ -1392,13 +1409,17 @@ function createWorkspaceObservation(
 async function captureSandboxStructure(
 	data: Pick<SandboxWorkspaceObservation, "sandboxRoot" | "overlay" | "clock">,
 	fence = false,
+	signal?: AbortSignal,
 ): Promise<WorkspaceStructureSnapshot> {
+	signal?.throwIfAborted();
 	const snapshot = await (data.overlay
 		? createOverlayStructureCapture(data.sandboxRoot, data.overlay)()
 		: captureWorkspaceStructure(data.sandboxRoot, {
 				maxFiles: speculativeConfig().filesystem.maxTreeEntries,
 				exclude: speculativeConfig().filesystem.excludes,
+				signal,
 			}));
+	signal?.throwIfAborted();
 	if (fence) {
 		const clock = await openWorkspaceChangeClock(data);
 		try {
@@ -2240,8 +2261,13 @@ export class WorkspaceSandboxService {
 				resolvedDriver.driver,
 				options,
 				async (workspace) => {
-					const before = parent ? await captureSandboxStructure(workspace, true) : workspace.initialStructure;
+					options.signal?.throwIfAborted();
+					const before = parent
+						? await captureSandboxStructure(workspace, true, options.signal)
+						: workspace.initialStructure;
+					options.signal?.throwIfAborted();
 					const result = await options.execute(workspace);
+					options.signal?.throwIfAborted();
 					const captured =
 						"output" in result
 							? result
@@ -2704,6 +2730,7 @@ export class WorkspaceSandboxService {
 		processDirectories?: WorkspaceDirectoryReads,
 	) {
 		const sourceRoot = path.resolve(cwd);
+		options.signal?.throwIfAborted();
 		const configured = speculativeConfig().filesystem;
 		const prior = this.oversize;
 		if (!processDirectories && prior?.root === sourceRoot &&
@@ -2765,9 +2792,11 @@ export class WorkspaceSandboxService {
 			const nextDirectories = processDirectories && new Map(processDirectories);
 			const capture = () => new WorkspaceStructureCapture(sourceRoot, {
 				directories: nextDirectories,
+				signal: options.signal,
 				content: { pool: contents, maxBytes: configured.maxTreeBytes, maxFileBytes: configured.maxTreeBytes, required: true },
 			}).captureVersions(undefined, options.inputs);
 			const captured = await capture().catch((error: unknown) => {
+				options.signal?.throwIfAborted();
 				if (nextDirectories && (error instanceof WorkspaceSizeLimit || isMissing(error) ||
 					hasErrorCode(error, "EACCES") || hasErrorCode(error, "EPERM"))) {
 					// An enumerated subtree can exceed the private image budget. Its exact listings still fit independently.
@@ -2781,13 +2810,15 @@ export class WorkspaceSandboxService {
 					this.oversize = { root: sourceRoot, witness: error };
 				throw error;
 			});
+			options.signal?.throwIfAborted();
 			if (!nextDirectories && this.oversize === prior) this.oversize = undefined;
 			if ((!nextDirectories && !captured.snapshot.complete) || [...captured.files.values()].some((file) => !file))
 				throw new Error("workspace snapshot exceeds configured limits");
 			const original = new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info]));
 			await mkdir(processRoot);
 			const live = driver === "overlayfs" && options.liveLower;
-			if (!live) await materializeWorkspaceTree(captured, lowerRoot);
+			if (!live) await materializeWorkspaceTree(captured, lowerRoot, options.signal);
+			options.signal?.throwIfAborted();
 			let sandboxRoot = lowerRoot;
 			const overlay =
 				driver === "overlayfs"
@@ -2811,7 +2842,9 @@ export class WorkspaceSandboxService {
 				original,
 				pinObject,
 				live ? sandboxRoot : undefined,
+				options.signal,
 			);
+			options.signal?.throwIfAborted();
 			const clock = overlay
 				? {
 						path: overlay.upperRoot,
@@ -2825,7 +2858,7 @@ export class WorkspaceSandboxService {
 					};
 			const storage = { sandboxRoot, clock };
 			const sourceChanges = () => versions.changesSince(cursor);
-			const initialStructure = await captureSandboxStructure(storage, true);
+			const initialStructure = await captureSandboxStructure(storage, true, options.signal);
 			const data: SandboxWorkspaceObservation = {
 				...storage,
 				id: randomUUID(),
@@ -3076,7 +3109,9 @@ async function preserveSnapshotMetadata(
 	captured?: ReadonlyMap<string, BigIntStats>,
 	pin?: (target: string) => Promise<BigIntStats>,
 	mergedRoot?: string,
+	signal?: AbortSignal,
 ) {
+	signal?.throwIfAborted();
 	const original = captured ?? (await captureSnapshotMetadata(sourceRoot));
 	const names = [...original.keys()].sort((a, b) => a.length - b.length);
 	const mounts = native ? await readFile("/proc/self/mountinfo", "utf8") : undefined;
@@ -3113,24 +3148,34 @@ async function preserveSnapshotMetadata(
 			if (group) group.push(resource);
 			else directoryLevels.set(depth, [resource]);
 		}
-	for (const [, level] of [...directoryLevels].sort(([a], [b]) => a - b))
-		await mapFilesystem(level, async (resource) => {
-			const target = path.join(sandboxRoot, resource);
-			const current = await lstat(target).catch((error) => {
-				if (isMissing(error)) return undefined;
-				throw error;
-			});
-			if (!current) await mkdir(target);
-			else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
-		});
+	for (const [, level] of [...directoryLevels].sort(([a], [b]) => a - b)) {
+		signal?.throwIfAborted();
+		await mapFilesystem(
+			level,
+			async (resource) => {
+				const target = path.join(sandboxRoot, resource);
+				const current = await lstat(target).catch((error) => {
+					if (isMissing(error)) return undefined;
+					throw error;
+				});
+				if (!current) await mkdir(target);
+				else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
+			},
+			signal,
+		);
+	}
+	signal?.throwIfAborted();
 	const translated: [string, BigIntStats][] = [];
 	const objects = new Map<string, string>();
 	const reversed = [...names].reverse();
-	const currentStats = await mapFilesystem(reversed, (resource) =>
-		lstat(path.join(sandboxRoot, resource), { bigint: true }).catch((error) => {
-			if (isMissing(error)) return undefined;
-			throw error;
-		}),
+	const currentStats = await mapFilesystem(
+		reversed,
+		(resource) =>
+			lstat(path.join(sandboxRoot, resource), { bigint: true }).catch((error) => {
+				if (isMissing(error)) return undefined;
+				throw error;
+			}),
+		signal,
 	);
 	const nonDirectories: [string, BigIntStats][] = [];
 	const directoryModes = new Map<number, [string, BigIntStats][]>();
@@ -3158,11 +3203,15 @@ async function preserveSnapshotMetadata(
 		if (process.platform === "linux" || !source.isSymbolicLink())
 			await (source.isSymbolicLink() ? lutimes : utimes)(target, source.atime, source.mtime);
 	};
-	await mapFilesystem(nonDirectories, applyMetadata);
+	await mapFilesystem(nonDirectories, applyMetadata, signal);
 	// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
-	for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a))
-		await mapFilesystem(level, applyMetadata);
+	for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
+		signal?.throwIfAborted();
+		await mapFilesystem(level, applyMetadata, signal);
+	}
+	signal?.throwIfAborted();
 	await restoreModifiedTimes(translated.map(([target, source]) => [target, String(source.mtimeNs)]));
+	signal?.throwIfAborted();
 	const pinnedGroups = await mapFilesystem(
 		translated.filter(([, source]) => native || Boolean(pin && source.isFile())),
 		async ([target, source]): Promise<[BigIntStats, BigIntStats, number][]> => {
@@ -3178,6 +3227,7 @@ async function preserveSnapshotMetadata(
 			}
 			return entries;
 		},
+		signal,
 	);
 	const rows = pinnedGroups.flat();
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
@@ -4123,7 +4173,12 @@ async function withCommitLocks<T>(
 	}
 }
 /** Materialize the same immutable content records used by reads and transaction deltas. */
-async function materializeWorkspaceTree(tree: WorkspaceContentSnapshot, root: string): Promise<void> {
+async function materializeWorkspaceTree(
+	tree: WorkspaceContentSnapshot,
+	root: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	signal?.throwIfAborted();
 	await mkdir(root);
 	const directories = new Map<number, string[]>();
 	const objects = new Map<string, string>();
@@ -4157,21 +4212,35 @@ async function materializeWorkspaceTree(tree: WorkspaceContentSnapshot, root: st
 			symlinks.push({ relative, linkTarget: entry.target, target });
 		} else throw new Error(`unsupported snapshot entry: ${relative}`);
 	}
-	for (const [, level] of [...directories].sort(([a], [b]) => a - b))
-		await mapFilesystem(level, (target) => mkdir(target, { recursive: true }));
-	await mapFilesystem(primaryFiles, async ({ target, mode, content }) => {
-		await using handle = await open(target, "wx", mode);
-		await writeContent(handle, content);
-	});
-	await mapFilesystem(linkedFiles, ({ source, target }) => link(source, target));
-	await mapFilesystem(symlinks, async ({ relative, linkTarget, target }) => {
-		const resolved = path.resolve(path.dirname(path.join(tree.snapshot.root, relative)), linkTarget);
-		const destination = await realpath(path.join(tree.snapshot.root, relative)).catch((error) => {
-			if (isMissing(error)) return resolved;
-			throw error;
-		});
-		if (!containsFilesystemPath(tree.snapshot.root, destination))
-			throw new Error("snapshot symlink escapes workspace");
-		await symlink(linkTarget, target);
-	});
+	for (const [, level] of [...directories].sort(([a], [b]) => a - b)) {
+		signal?.throwIfAborted();
+		await mapFilesystem(level, (target) => mkdir(target, { recursive: true }), signal);
+	}
+	signal?.throwIfAborted();
+	await mapFilesystem(
+		primaryFiles,
+		async ({ target, mode, content }) => {
+			signal?.throwIfAborted();
+			await using handle = await open(target, "wx", mode);
+			await writeContent(handle, content);
+		},
+		signal,
+	);
+	signal?.throwIfAborted();
+	await mapFilesystem(linkedFiles, ({ source, target }) => link(source, target), signal);
+	signal?.throwIfAborted();
+	await mapFilesystem(
+		symlinks,
+		async ({ relative, linkTarget, target }) => {
+			const resolved = path.resolve(path.dirname(path.join(tree.snapshot.root, relative)), linkTarget);
+			const destination = await realpath(path.join(tree.snapshot.root, relative)).catch((error) => {
+				if (isMissing(error)) return resolved;
+				throw error;
+			});
+			if (!containsFilesystemPath(tree.snapshot.root, destination))
+				throw new Error("snapshot symlink escapes workspace");
+			await symlink(linkTarget, target);
+		},
+		signal,
+	);
 }

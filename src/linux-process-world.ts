@@ -399,6 +399,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										inputs,
 										cwd: sourceRoot,
 										driver: selected.driver,
+										signal: context.signal,
 										executionMetrics: () => ({ reuse: session?.metrics() }),
 										validate: () => session!.validate(),
 										afterCapture: (workspace) => session!.seal([], Boolean(workspace.processCoverage)),

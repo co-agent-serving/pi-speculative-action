@@ -737,8 +737,9 @@ export class LinuxProcessReuseBackend {
 	}
 	/** Eagerly warm sandbox probes and held-exec boundary in parallel with early LLM work. */
 	prewarm(): void {
-		if (this.disposal || this.nativeRetirement || process.platform !== "linux" || this.heldExec) return;
-		void this.heldBoundary().catch(() => undefined);
+		if (this.disposal || this.nativeRetirement || process.platform !== "linux") return;
+		if (!this.ready) void this.resolveReady().catch(() => undefined);
+		if (!this.heldExec) void this.heldBoundary().catch(() => undefined);
 	}
 	private nativeObservation(sourceRoot: string, scope?: ExecutionScope, signal?: AbortSignal) {
 		return {
@@ -1029,11 +1030,27 @@ export class LinuxProcessReuseBackend {
 				!observation.locks?.length &&
 				!observation.metadataChanges?.length &&
 				observation.taints.every((taint) => acceptedReplayTaints().includes(taint));
-			const workspaceFiles =
-				files && await this.captureActorFiles(observation, options.sourceRoot, files, proof!, canPublishProcess);
-			if (willAttemptPublish)
-				await this.publishActorProcess(prototype!, observation, exitOutcome(output),
-					new TimelineInterval(began, ended), proof, request.signal, channel, workspaceFiles, true);
+			const needsReadView = Boolean(files) || willAttemptPublish;
+			if (needsReadView) {
+				await withFilesystemReadView(undefined, async (view) => {
+					const workspaceFiles =
+						files &&
+						(await this.captureActorFiles(observation, options.sourceRoot, files, proof!, canPublishProcess, view));
+					if (willAttemptPublish)
+						await this.publishActorProcess(
+							prototype!,
+							observation,
+							exitOutcome(output!),
+							new TimelineInterval(began, ended),
+							proof!,
+							request.signal,
+							channel,
+							workspaceFiles,
+							true,
+							view,
+						);
+				});
+			}
 		} catch (error) {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
 			if (started && !output) throw error;
@@ -1053,6 +1070,7 @@ export class LinuxProcessReuseBackend {
 		channel: ReturnType<typeof controlledSubcomputeChannel>,
 		files?: ReadonlyMap<string, FileContentVersion>,
 		whole = false,
+		readView?: FilesystemReadView,
 	) {
 		if (!speculativeConfig().processReuse.persistCompletedCertificates) return;
 		const reasons = [
@@ -1071,6 +1089,7 @@ export class LinuxProcessReuseBackend {
 			sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
 			signal,
 			files,
+			readView,
 		);
 		const lateTaints = taints.filter((taint) => !acceptedReplayTaints().includes(taint));
 		if (lateTaints.length) {
@@ -1112,17 +1131,18 @@ export class LinuxProcessReuseBackend {
 		files: ResourceObjectInputs,
 		proof: ReturnType<typeof executionDomainProof>,
 		sealDependencies = true,
+		readView?: FilesystemReadView,
 	) {
 		const captured = new Map<string, FileContentVersion>();
 		const denied = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
 		const inputs = observation.paths.filter((input) => input.role !== "metadata" && !input.lookupFailure && pathContains(root, input.path));
 		if (!inputs.length) return captured;
-		return withFilesystemReadView(undefined, async (view) => {
+		return withFilesystemReadView(readView, async (view) => {
 			const named = await mapFilesystem(inputs, async (input) => {
 				try {
-					const target = await view.realpath(input.path);
+					const { stat, resolvedPath } = await view.statWithPath(input.path, true);
+					const target = resolvedPath ?? (await view.realpath(input.path));
 					if (!pathContains(root, target) || denied.some((dir) => pathContains(dir, target))) return;
-					const stat = await view.stat(target, false);
 					if (stat.isFile() && stat.size <= BigInt(speculativeConfig().filesystem.maxReadBytes))
 						return { target, stat, role: input.role as DependencyRole };
 				} catch { this.store.signal.throwIfAborted(); }
@@ -4508,100 +4528,109 @@ async function captureActorDependencies(
 	deniedPaths: readonly string[],
 	signal?: AbortSignal,
 	files?: ReadonlyMap<string, FileContentVersion>,
+	readView?: FilesystemReadView,
 ): Promise<{ dependencies: DynamicDependency[]; taints: ProvenanceTaint[] }> {
 	const dependencies = new Map<string, DynamicDependency>();
 	const taints = new Set<ProvenanceTaint>(observation.taints);
 	const settings = speculativeConfig().processReuse;
-	await using view = await FilesystemReadView.open();
-	const add = (dependency: DynamicDependency) => {
-		const key = dynamicDependencyIdentity(dependency);
-		const merged = mergeDynamicDependency(dependencies.get(key), dependency);
-		if (merged === "conflict") throw new Error(`actor_dependency_conflict:${key}`);
-		dependencies.set(key, merged);
-	};
-	const collectSymlinkPrefixes = createSymlinkPrefixCollector(view, deniedPaths);
-	const relevant: ExecutionObservation["paths"][number][] = [];
-	for (const input of observation.paths) {
-		signal?.throwIfAborted();
-		const observedPath = path.resolve(input.path);
-		if (deniedPaths.some((denied) => pathContains(denied, observedPath)))
-			throw new Error(`actor_denied_input:${observedPath}`);
-		// These links are resolved in the tracee's filesystem context, which ends at exit.
-		if (/^\/proc\/(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root|fd|map_files)\//.test(input.path) ||
-			/^\/dev\/fd\/\d+\//.test(input.path))
-			throw new Error(`actor_unresolved_process_path:${input.path}`);
-		const special = classifyObservedSpecialPath(observedPath, settings);
-		if (special) {
-			if (special !== "ignored") taints.add(special);
-			continue;
-		}
-		relevant.push(input);
-	}
-	const captured = await mapFilesystem(
-		relevant,
-		async (input) => {
+	return withFilesystemReadView(readView, async (view) => {
+		const add = (dependency: DynamicDependency) => {
+			const key = dynamicDependencyIdentity(dependency);
+			const merged = mergeDynamicDependency(dependencies.get(key), dependency);
+			if (merged === "conflict") throw new Error(`actor_dependency_conflict:${key}`);
+			dependencies.set(key, merged);
+		};
+		const collectSymlinkPrefixes = createSymlinkPrefixCollector(view, deniedPaths);
+		const relevant: ExecutionObservation["paths"][number][] = [];
+		const seenInputs = new Set<string>();
+		for (const input of observation.paths) {
 			signal?.throwIfAborted();
 			const observedPath = path.resolve(input.path);
-			const items = await collectSymlinkPrefixes(input.path);
-			let sharedComputation: TimelineInterval | undefined;
-			const contentAddressed = await captureContentAddressedDependency(observedPath, input.role, view, settings);
-			if (contentAddressed) {
-				items.push(contentAddressed);
-				return { items, sharedComputation };
+			if (deniedPaths.some((denied) => pathContains(denied, observedPath)))
+				throw new Error(`actor_denied_input:${observedPath}`);
+			// These links are resolved in the tracee's filesystem context, which ends at exit.
+			if (/^\/proc\/(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root|fd|map_files)\//.test(input.path) ||
+				/^\/dev\/fd\/\d+\//.test(input.path))
+				throw new Error(`actor_unresolved_process_path:${input.path}`);
+			const special = classifyObservedSpecialPath(observedPath, settings);
+			if (special) {
+				if (special !== "ignored") taints.add(special);
+				continue;
 			}
-			const info = await view
-				.stat(input.path, input.role === "metadata" ? input.followSymlinks : true)
-				.catch(ignoreMissing);
-			if (!info) {
-				const absence = await captureHostObjectDependency(input.path, input.path, "input", false, undefined, view);
-				if (!absence) throw new Error(`actor_absence_changed:${input.path}`);
-				items.push(absence);
-			} else if (input.role === "metadata") {
-				const item = await captureMetadataDependency(
-					input.path,
-					input.path,
-					input.followSymlinks,
-					input.fields,
-					view,
-				);
-				if (item.digest !== input.digest) throw new Error(`actor_metadata_changed:${input.path}`);
-				items.push(item);
-			} else if (info.isDirectory())
-				items.push(
-					(await captureHostObjectDependency(input.path, input.path, input.role, !!input.listed, info, view, {}))!,
-				);
-			else if (info.isFile()) {
-				const target = await view.realpath(input.path);
-				if (deniedPaths.some((denied) => pathContains(denied, target)))
-					throw new Error(`actor_denied_input:${target}`);
-				const file = files?.get(target);
-				if (file && sameFilesystemIdentity(info, file.stat)) {
-					items.push({
-						kind: "file",
-						path: target,
-						role: input.role,
-						contentDigest: contentDigest(file.content),
-						metadataDigest: filesystemMetadataDigest(info),
-					});
-					if (file.shared) sharedComputation = file.computation;
-				} else {
-					items.push(
-						(await captureHostObjectDependency(target, target, input.role, false, info, view, {
-							signal,
-							maxFileBytes: settings.maxCaptureBytes,
-						}))!,
-					);
+			const dedupKey =
+				input.role === "metadata"
+					? `m\0${input.path}\0${input.followSymlinks}\0${input.fields?.join(",") ?? ""}\0${input.digest}`
+					: `p\0${input.path}\0${input.role}\0${Boolean(input.listed)}`;
+			if (seenInputs.has(dedupKey)) continue;
+			seenInputs.add(dedupKey);
+			relevant.push(input);
+		}
+		const captured = await mapFilesystem(
+			relevant,
+			async (input) => {
+				signal?.throwIfAborted();
+				const observedPath = path.resolve(input.path);
+				const items = await collectSymlinkPrefixes(input.path);
+				let sharedComputation: TimelineInterval | undefined;
+				const contentAddressed = await captureContentAddressedDependency(observedPath, input.role, view, settings);
+				if (contentAddressed) {
+					items.push(contentAddressed);
+					return { items, sharedComputation };
 				}
-			} else throw new Error(`actor_special_input:${input.path}`);
-			return { items, sharedComputation };
-		},
-		signal,
-	);
-	for (const { items, sharedComputation } of captured) {
-		for (const item of items) add(item);
-		if (sharedComputation) TimelineInterval.use(sharedComputation);
-	}
-	return { dependencies: [...dependencies.values()], taints: [...taints].sort() };
+				const follow = input.role === "metadata" ? input.followSymlinks : true;
+				const statResult = await view.statWithPath(input.path, follow).catch(ignoreMissing);
+				const info = statResult?.stat;
+				if (!info) {
+					const absence = await captureHostObjectDependency(input.path, input.path, "input", false, undefined, view);
+					if (!absence) throw new Error(`actor_absence_changed:${input.path}`);
+					items.push(absence);
+				} else if (input.role === "metadata") {
+					const item = await captureMetadataDependency(
+						input.path,
+						input.path,
+						input.followSymlinks,
+						input.fields,
+						view,
+					);
+					if (item.digest !== input.digest) throw new Error(`actor_metadata_changed:${input.path}`);
+					items.push(item);
+				} else if (info.isDirectory())
+					items.push(
+						(await captureHostObjectDependency(input.path, input.path, input.role, !!input.listed, info, view, {}))!,
+					);
+				else if (info.isFile()) {
+					const target = statResult?.resolvedPath ?? (await view.realpath(input.path));
+					if (deniedPaths.some((denied) => pathContains(denied, target)))
+						throw new Error(`actor_denied_input:${target}`);
+					const file = files?.get(target);
+					if (file && sameFilesystemIdentity(info, file.stat)) {
+						items.push({
+							kind: "file",
+							path: target,
+							role: input.role,
+							contentDigest: contentDigest(file.content),
+							metadataDigest: filesystemMetadataDigest(info),
+						});
+						if (file.shared) sharedComputation = file.computation;
+					} else {
+						items.push(
+							(await captureHostObjectDependency(target, target, input.role, false, info, view, {
+								signal,
+								maxFileBytes: settings.maxCaptureBytes,
+							}))!,
+						);
+					}
+				} else throw new Error(`actor_special_input:${input.path}`);
+				return { items, sharedComputation };
+			},
+			signal,
+		);
+		for (const { items, sharedComputation } of captured) {
+			for (const item of items) add(item);
+			if (sharedComputation) TimelineInterval.use(sharedComputation);
+		}
+		return { dependencies: [...dependencies.values()], taints: [...taints].sort() };
+	});
 }
 function actorReplayProducer(producer: ProcessProducerProof, deniedPaths: readonly string[]) {
 	if (

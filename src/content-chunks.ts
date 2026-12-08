@@ -78,6 +78,7 @@ export class ContentChunkPool {
 	>(
 		read: (sink: (chunk: Buffer) => Promise<void>) => Promise<T>,
 		maxBytes = this.limits.maxLogicalBytes,
+		signal?: AbortSignal,
 	): Promise<{
 		capture: T & {
 			readonly hash: string;
@@ -85,23 +86,25 @@ export class ContentChunkPool {
 		content: ChunkedContent;
 	}> {
 		const limit = Math.min(maxBytes, this.limits.maxLogicalBytes);
-		return this.store.read((signal) =>
-			this.lifetime.admit(async () => {
-				const { capture, manifest } = await captureContentBlocks(
-					read,
-					async (bytes, precomputedDigest) => {
-						const reference = {
-							digest: precomputedDigest ?? (await sha256DigestAsync(bytes)),
-							size: bytes.length,
-						};
-						await this.artifacts.addOwned(reference, bytes, signal);
-						return reference;
-					},
-					limit,
-					signal,
-				);
-				return { capture, content: new ChunkedContent(this, manifest) };
-			}),
+		return this.store.read(
+			(readSignal) =>
+				this.lifetime.admit(async () => {
+					const { capture, manifest } = await captureContentBlocks(
+						read,
+						async (bytes, precomputedDigest) => {
+							const reference = {
+								digest: precomputedDigest ?? (await sha256DigestAsync(bytes)),
+								size: bytes.length,
+							};
+							await this.artifacts.addOwned(reference, bytes, readSignal);
+							return reference;
+						},
+						limit,
+						readSignal,
+					);
+					return { capture, content: new ChunkedContent(this, manifest) };
+				}),
+			signal,
 		);
 	}
 	/** Reopen and verify every block and the complete digest before granting a cold input lease. */
@@ -227,23 +230,32 @@ export async function captureFileContent(
 	maxBytes: number,
 	pool?: ContentChunkPool,
 	observed?: Omit<NonNullable<Parameters<typeof captureStableFile>[3]>, "onChunk">,
+	signal?: AbortSignal,
 ): Promise<FileContentVersion> {
+	signal?.throwIfAborted();
 	if (pool) {
 		const takenAt = Date.now();
 		const limit = Math.min(maxBytes, pool.limits.maxLogicalBytes);
 		const { capture, content } = await pool.capture(
 			(onChunk) =>
-				captureStableFile(target, limit, false, {
-					...observed,
-					digest: false,
-					onChunk,
-				}),
+				captureStableFile(
+					target,
+					limit,
+					false,
+					{
+						...observed,
+						digest: false,
+						onChunk,
+					},
+					signal,
+				),
 			limit,
+			signal,
 		);
 		rememberCapture(capture, takenAt);
 		return { ...capture, content };
 	}
-	const captured = await captureStableFile(target, maxBytes, true, observed);
+	const captured = await captureStableFile(target, maxBytes, true, observed, signal);
 	return { ...captured, content: captured.content! };
 }
 export const contentDigest = (value: ContentVersion): Sha256Digest =>

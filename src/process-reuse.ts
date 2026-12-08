@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
@@ -289,6 +290,7 @@ export async function captureFileDependency(
 		readonly signal?: AbortSignal;
 		readonly resolvePath?: ProvenanceValidationContext["resolvePath"];
 		readonly view?: FilesystemReadView;
+		readonly knownStat?: BigIntStats;
 	} = {},
 ): Promise<{
 	readonly dependency: DependencyOf<"file">;
@@ -298,7 +300,7 @@ export async function captureFileDependency(
 	return withFilesystemReadView(options.view, async (view) => {
 		const limit = options.maxFileBytes ?? Infinity;
 		const maxBytes = Number.isFinite(limit) ? Math.max(0, limit) : Infinity;
-		const content = await captureFileDigest(physicalPath, maxBytes, options.signal, true, view);
+		const content = await captureFileDigest(physicalPath, maxBytes, options.signal, true, view, options.knownStat);
 		let aliases = options.aliases;
 		if (aliases) {
 			const states = await mapFilesystem(

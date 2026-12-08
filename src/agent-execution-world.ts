@@ -234,7 +234,10 @@ export class ResourceObjectInputs {
 		this.signal = signal;
 		this.lookup = lookup;
 		this.root = path.parse(workspace).root;
-		this.session = new ResourceInputSession({ store, internalCache: true }, speculativeConfig().runtime.resourceCacheMaxBytes);
+		this.session = new ResourceInputSession(
+			{ store, internalCache: true, limits: { maxOpenChunks: 0 } },
+			speculativeConfig().runtime.resourceCacheMaxBytes,
+		);
 		this.reader = this.session.fileContentReader(this.root, signal);
 	}
 	private async *versions(target: string) {
