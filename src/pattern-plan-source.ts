@@ -20,9 +20,9 @@ import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
 import { speculativeConfig } from "./config-schema.ts";
 export function coversDrafterRoot(
-	hint: Pick<PatternAwareCandidate, "horizon" | "confidence" | "background" | "immediateConfidence">,
+	hint: Pick<PatternAwareCandidate, "horizon" | "confidence" | "background" | "immediateConfidence" | "inputCoverage">,
 ) {
-	return !hint.background && hint.horizon === 0 && (hint.immediateConfidence ?? hint.confidence) >= 0.8;
+	return !hint.background && !hint.inputCoverage && hint.horizon === 0 && (hint.immediateConfidence ?? hint.confidence) >= 0.8;
 }
 export interface PatternPlanSourceController {
 	readonly source: CallGenerator;
@@ -34,7 +34,7 @@ export interface PatternPlanSourceController {
 		readonly schemaHashes: Readonly<Record<string, string>>;
 		readonly patternIdentities?: Readonly<Record<string, string>>;
 		readonly settings: SpeculativeActionSettings;
-	}) => Promise<readonly Pick<PatternAwareCandidate, "tool" | "input" | "horizon" | "confidence">[]>;
+	}) => Promise<readonly Pick<PatternAwareCandidate, "tool" | "input" | "horizon" | "confidence" | "inputCoverage">[]>;
 	readonly dispose: () => Promise<void>;
 }
 export function createPatternPlanSource({
@@ -421,11 +421,12 @@ export function createPatternPlanSource({
 							(!startInput || Object.hasOwn(schemaHashes, tool)) &&
 							(!settings.tools || settings.tools.includes(tool)),
 					)
-					.map(({ tool, input, horizon, confidence, immediateConfidence }) => ({
+					.map(({ tool, input, horizon, confidence, immediateConfidence, inputCoverage }) => ({
 						tool,
 						input,
 						horizon,
 						confidence: horizon === 0 ? (immediateConfidence ?? confidence) : confidence,
+						...(inputCoverage ? { inputCoverage } : {}),
 					}))
 					.sort((a, b) => a.horizon - b.horizon || b.confidence - a.confidence)
 					.slice(0, speculativeConfig().prediction.maxHints);

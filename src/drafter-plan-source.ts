@@ -123,10 +123,10 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<(DrafterBatch & { skipRoot: boolean }) | undefined>>();
-	const turnState = new WeakMap<GeneratorTurn, { continuations: number; continued: Set<string> }>();
+	const turnState = new WeakMap<GeneratorTurn, { continuations: number; peerContinuations: number; continued: Set<string> }>();
 	const stateFor = (turn: GeneratorTurn) => {
 		let state = turnState.get(turn);
-		if (!state) turnState.set(turn, (state = { continuations: 0, continued: new Set() }));
+		if (!state) turnState.set(turn, (state = { continuations: 0, peerContinuations: 0, continued: new Set() }));
 		return state;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
@@ -258,6 +258,7 @@ export function createDrafterPlanSource(
 		after?: string,
 		admitted?: () => void,
 		pathProbability = 1,
+		allowCascade = true,
 	): Promise<void> => {
 		await turn.request("drafter", depth ? "continuation" : "proposal", signal, async (signal, report) => {
 			const message = await completeRequest(
@@ -327,7 +328,7 @@ export function createDrafterPlanSource(
 			const effectiveMaxDepth = extremeCtx ? 0 : highCtx ? Math.min(1, batch.budgetPolicy.drafterMaxDepth) : batch.budgetPolicy.drafterMaxDepth;
 			const maxContinuations = highCtx ? 2 : Math.max(4, batch.budgetPolicy.drafterMaxDepth * 2);
 			const tState = stateFor(turn);
-			if (depth < effectiveMaxDepth && tState.continuations < maxContinuations) {
+			if (allowCascade && depth < effectiveMaxDepth && tState.continuations < maxContinuations) {
 				let scopes = [calls.map((call) => call.id)];
 				if (
 					depth === 0 &&
@@ -346,7 +347,7 @@ export function createDrafterPlanSource(
 					const visible = members.filter((m) => ids.includes(m.call.id));
 					if (!visible.length || visible.some((m) => !m.issued)) continue;
 					const nextPathProb = pathProbability * Math.max(...visible.map((m) => m.stepProb));
-					if (nextPathProb < 0.08) continue;
+					if (nextPathProb < 0.18) continue;
 					const reconcile = async () => {
 						const actual = Promise.all(visible.map((m) => results[members.indexOf(m)]!));
 						const forecasts = new Map<string, DrafterObservation>();
@@ -545,25 +546,27 @@ export function createDrafterPlanSource(
 		async peers(turn, source, peers) {
 			if (source === "drafter" || !enabled(turn) || !peers.length) return;
 			const batch = await prepare(turn);
-			if (!batch || turn.signal.aborted || batch.budgetPolicy.drafterMaxDepth < 1 || batch.estimatedContextTokens > 48_000) return;
-			const maxContinuations = batch.estimatedContextTokens > 24_000 ? 2 : Math.max(4, batch.budgetPolicy.drafterMaxDepth * 2);
+			if (!batch || turn.signal.aborted || batch.budgetPolicy.drafterMaxDepth < 1 || batch.estimatedContextTokens > 24_000) return;
+			const maxContinuations = Math.max(4, batch.budgetPolicy.drafterMaxDepth * 2);
 			const tState = stateFor(turn);
+			if (tState.peerContinuations >= 1 || tState.continuations >= maxContinuations) return;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
 			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
 			const contKey = stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key]));
-			if (tState.continued.has(contKey) || tState.continuations >= maxContinuations) return;
+			if (tState.continued.has(contKey)) return;
 			const writers = peers.filter((p) => p.effect !== "observation");
 			if (writers.length > 1) return;
 			tState.continued.add(contKey);
 			tState.continuations++;
+			tState.peerContinuations++;
 			const context = continuationContext(
 				batch.context,
 				{ ...fauxAssistantMessage(calls, { stopReason: "toolUse" }), api: batch.model.api, provider: batch.model.provider, model: batch.model.id },
 				obs.map((o) => o.message),
 			);
-			await draft(turn, { ...batch, context }, turn.signal, "drafter:peer:" + peers.map((p) => p.run.runID).join(","), 1, writers[0]?.run.runID, undefined, 0.5);
+			await draft(turn, { ...batch, context }, turn.signal, "drafter:peer:" + peers.map((p) => p.run.runID).join(","), 1, writers[0]?.run.runID, undefined, 0.5, false);
 		},
 	};
 	return {

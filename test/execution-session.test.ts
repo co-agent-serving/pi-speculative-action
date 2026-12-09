@@ -13,7 +13,8 @@ import { registerExecutionWorld, ToolExecutionGateway, WORKSPACE_PATH_MUTATION_E
 import { RuntimeLifecycleLane } from "../src/runtime-lifecycle.ts";
 import type { SpeculativeExecutionRoute, WorldBranch, ToolSettlement } from "../src/execution-world.ts";
 import { createActorForkPlanSource } from "../src/self-speculation.ts";
-import { PATTERN_AWARE_DEFAULTS, PatternAwareStore } from "../src/pattern-aware.ts";
+import { PATTERN_AWARE_DEFAULTS, patternAwareActionSemantics, PatternAwareStore } from "../src/pattern-aware.ts";
+import { coversDrafterRoot } from "../src/pattern-plan-source.ts";
 import { cause, zeroValidationMetrics } from "../src/settlement.ts";
 import { TimelineInterval } from "../src/task-timing.ts";
 import { resourceWorld, systemHost } from "./agent-system-fixture.ts";
@@ -1061,4 +1062,25 @@ test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, a
 			await session.close();
 		}
 	});
+});
+test("pattern_aware learns observation resource coverage across varying slice args without suppressing drafter", () => {
+	const cwd = process.cwd();
+	const store = new PatternAwareStore(PATTERN_AWARE_DEFAULTS, undefined, patternAwareActionSemantics(PI_ACTION_SEMANTICS, cwd));
+	for (const [turn, file, offset, limit] of [
+		["t1", "a.ts", 40, 80],
+		["t2", "b.ts", 120, 60],
+		["t3", "c.ts", 10, 50],
+	] as const) {
+		store.observe({ sessionID: "s1", turnID: turn + "a", tool: "bash", input: { command: "grep " + file }, outcome: "success", cardinality: "few", outputPaths: [file], durationMs: 5 });
+		store.observe({ sessionID: "s1", turnID: turn + "b", tool: "read", input: { path: file, offset, limit }, outcome: "success", durationMs: 2 });
+	}
+	store.observe({ sessionID: "s1", turnID: "t4a", tool: "bash", input: { command: "grep d.ts" }, outcome: "success", cardinality: "few", outputPaths: ["d.ts"], durationMs: 5 });
+	const [cand] = store.predict("s1");
+	expect(cand).toMatchObject({ tool: "read", input: { path: "d.ts" }, inputCoverage: true });
+	expect(coversDrafterRoot({ ...cand!, confidence: 0.95, immediateConfidence: 0.95 })).toBe(false);
+	for (let i = 0; i < 3; i++)
+		store.settled(cand!.patternID, { prediction: { id: "p" + i, source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: i + 1, turnID: "t" }, match: { matched: false } }, true);
+	for (let i = 0; i < 2; i++)
+		store.settled(cand!.patternID, { prediction: { id: "m" + i, source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: i + 4, turnID: "t" }, match: { matched: false } }, false);
+	expect(store.predict("s1")[0]?.background).toBeUndefined();
 });

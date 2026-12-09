@@ -479,19 +479,10 @@ linux("rejects incomplete, corrupt, over-budget and stale persistent preparation
 	await writeFile(file, "one\ntwo\nthree\n");
 	const captured = await searchFixture(f, "produce");
 	const record = (await f.store.getInputVersion(captured.id))!;
-	type Payload = {
-		preparations: {
-			binding: Sha256Digest;
-			key: string;
-			resource?: string;
-			dependencies: string[];
-			value: ArtifactReference;
-		}[];
-	};
+	type Payload = { preparations: { binding: Sha256Digest; key: string; resource?: string; dependencies: string[]; value: ArtifactReference }[] };
 	const preparation = (record.payload as Payload).preparations[0]!;
-	const getAgain = vi.spyOn(f.store, "getInputVersion");
-	const enumerate = vi.spyOn(f.store, "candidatesInputVersions");
-	const recovered = [];
+	const [getAgain, enumerate] = [vi.spyOn(f.store, "getInputVersion"), vi.spyOn(f.store, "candidatesInputVersions")];
+	const recovered: string[] = [];
 	for await (const { id, token } of f.manager.recover(8 * 1024 * 1024, { preparation })) {
 		recovered.push(id);
 		await token.release();
@@ -510,53 +501,27 @@ linux("rejects incomplete, corrupt, over-budget and stale persistent preparation
 		else if (field === "duplicate") payload.preparations.push(value);
 		else if (field === "resource") value.resource = path.dirname(f.root);
 		else {
-			artifacts = artifacts.filter((reference) => reference.digest !== value.value.digest);
-			if (field === "codec") {
-				value.value = await f.store.artifacts.put('{"x":1,"x":2}');
-				artifacts.push(value.value);
-			}
+			artifacts = artifacts.filter((ref) => ref.digest !== value.value.digest);
+			if (field === "codec") artifacts.push((value.value = await f.store.artifacts.put('{"x":1,"x":2}')));
 		}
-		const proposed = await f.store.putInputVersion(payload, artifacts);
-		await expect(f.manager.restore(proposed, 8 * 1024 * 1024), field).rejects.toThrow(
-			/closure|data_invalid/,
-		);
+		await expect(f.manager.restore(await f.store.putInputVersion(payload, artifacts), 8 * 1024 * 1024), field).rejects.toThrow(/closure|data_invalid/);
 	}
 	await expect(f.manager.restore(record, 1024)).rejects.toThrow(/budget/);
 	const restored = (await f.manager.restore(record, 8 * 1024 * 1024))!;
 	f.tokens.push(restored);
 	expect(restored.view!.hasPreparedInputs).toBe(true);
-	await expect(
-		restored.view!.restorePreparations((record.payload as Payload).preparations, f.store),
-	).rejects.toThrow(/not_capturing/);
+	await expect(restored.view!.restorePreparations((record.payload as Payload).preparations, f.store)).rejects.toThrow(/not_capturing/);
 	const artifact = f.store.artifacts.artifactPath(preparation.value.digest);
 	const original = (await f.store.artifacts.get(preparation.value))!;
 	await writeFile(artifact, Buffer.alloc(original.length, 32));
 	await expect(f.manager.restore(record, 8 * 1024 * 1024)).rejects.toThrow(/integrity/);
 	const oversized = await open(artifact, "r+");
-	try {
-		await oversized.truncate(64 * CONTENT_CHUNK_BYTES);
-	} finally {
-		await oversized.close();
-	}
+	try { await oversized.truncate(64 * CONTENT_CHUNK_BYTES); } finally { await oversized.close(); }
 	const starting = process.memoryUsage().rss;
 	let peak = starting;
-	const sample = setInterval(() => {
-		peak = Math.max(peak, process.memoryUsage().rss);
-	}, 1);
-	try {
-		await expect(f.manager.restore(record, 8 * 1024 * 1024)).rejects.toThrow(/integrity/);
-	} finally {
-		clearInterval(sample);
-	}
-	const growth = Math.max(peak, process.memoryUsage().rss) - starting;
-	console.info(
-		JSON.stringify({
-			oversizedPreparationBytes: 64 * CONTENT_CHUNK_BYTES,
-			expectedBytes: original.length,
-			peakRSSGrowth: growth,
-		}),
-	);
-	expect(growth).toBeLessThan(32 * CONTENT_CHUNK_BYTES);
+	const sample = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 1);
+	try { await expect(f.manager.restore(record, 8 * 1024 * 1024)).rejects.toThrow(/integrity/); } finally { clearInterval(sample); }
+	expect(Math.max(peak, process.memoryUsage().rss) - starting).toBeLessThan(32 * CONTENT_CHUNK_BYTES);
 	await rm(artifact);
 	await expect(f.manager.restore(record, 8 * 1024 * 1024)).rejects.toThrow(/missing/);
 	await f.store.artifacts.put(original);
@@ -610,135 +575,62 @@ linux("borrows persisted file versions on cold start without redundant SQLite wr
 	await using f = disposable(await fixture());
 	const root = path.parse(f.root).root;
 	await using tool = disposable(new ResourceVersionManager(root, { watch: false, persistentInputs: { store: f.store, internalCache: true } }));
-	const first = path.join(f.root, "first");
-	const second = path.join(f.root, "second");
-	const third = path.join(f.root, "third");
-	const fourth = path.join(f.root, "fourth");
-	for (const [target, text] of [
-		[first, "alpha\n"],
-		[second, "beta\n"],
-		[third, "gamma\n"],
-		[fourth, "delta\n"],
-	] as const) {
+	const [first, second, third, fourth] = ["first", "second", "third", "fourth"].map((n) => path.join(f.root, n));
+	for (const [target, text] of [[first!, "alpha\n"], [second!, "beta\n"], [third!, "gamma\n"], [fourth!, "delta\n"]] as const) {
 		await writeFile(target, text);
 		await utimes(target, 915148800, 946684800);
 	}
-	for (const target of [first, second]) {
+	for (const target of [first!, second!]) {
 		const token = await tool.capture([{ path: target, scope: "content" }], memoryBudget);
-		try {
-			await tool.persist(token);
-		} finally {
-			await token.release();
-		}
+		try { await tool.persist(token); } finally { await token.release(); }
 	}
 	tool.close();
 	await f.manager.close();
 	await f.store.dispose();
-
 	const worker = `
-		import { DatabaseSync } from 'node:sqlite';
-		import { lstat, writeFile, utimes } from 'node:fs/promises';
-		import { captureFileContent, readContent } from './src/content-chunks.ts';
-		import { ResourceObjectInputs } from './src/agent-execution-world.ts';
-		import { ResourceInputSession } from './src/resource-version.ts';
-		import { ProvenanceCertificateStore } from './src/reuse-store.ts';
+		import { DatabaseSync } from 'node:sqlite'; import { lstat, writeFile, utimes } from 'node:fs/promises';
+		import { captureFileContent, readContent } from './src/content-chunks.ts'; import { ResourceObjectInputs } from './src/agent-execution-world.ts';
+		import { ResourceInputSession } from './src/resource-version.ts'; import { ProvenanceCertificateStore } from './src/reuse-store.ts';
 		import { SpeculativeConfiguration } from './src/config-schema.ts';
 		const [workspace, cache, first, second, third, fourth] = process.argv.slice(2);
-		await new SpeculativeConfiguration({ filesystem: {
-			maxDigestEntries: 0, timestampQuietMs: 0, timestampQuietByFilesystem: {}
-		} }).run(async () => {
-		const store = new ProvenanceCertificateStore(cache);
-		const signal = new AbortController().signal;
+		await new SpeculativeConfiguration({ filesystem: { maxDigestEntries: 0, timestampQuietMs: 0, timestampQuietByFilesystem: {} } }).run(async () => {
+		const store = new ProvenanceCertificateStore(cache), signal = new AbortController().signal, exec = DatabaseSync.prototype.exec;
 		let commits = 0;
-		const exec = DatabaseSync.prototype.exec;
-		DatabaseSync.prototype.exec = function (sql, ...rest) {
-			if (typeof sql === 'string' && sql === 'COMMIT') commits++;
-			return exec.call(this, sql, ...rest);
-		};
+		DatabaseSync.prototype.exec = function (sql, ...rest) { if (sql === 'COMMIT') commits++; return exec.call(this, sql, ...rest); };
 		try {
-			const beforeStats = await store.stats();
-			let borrowedValues = [];
-			let republished = -1;
-			let hits = 0;
-			{
-				await using native = new ResourceObjectInputs(workspace, store, signal);
+			const beforeStats = await store.stats(), borrowedValues = []; let republished = -1, hits = 0;
+			{ await using native = new ResourceObjectInputs(workspace, store, signal);
 				for (const target of [first, second]) {
-					const borrowed = await native.borrow(target, await lstat(target, { bigint: true }), native.contents);
-					if (!borrowed?.shared || !borrowed.computation) throw new Error('cold borrow missed ' + target);
-					borrowedValues.push((await readContent(borrowed.content)).toString());
-					if (!native.remember(target, borrowed)) throw new Error('remember rejected borrowed input');
+					const b = await native.borrow(target, await lstat(target, { bigint: true }), native.contents);
+					if (!b?.shared || !b.computation) throw new Error('cold borrow missed ' + target);
+					borrowedValues.push((await readContent(b.content)).toString());
+					if (!native.remember(target, b)) throw new Error('remember rejected');
 				}
-				hits = native.hits;
-				republished = await native.publish();
+				hits = native.hits; republished = await native.publish();
 			}
-			const afterBorrowStats = await store.stats();
-			const borrowCommits = commits;
-			commits = 0;
-			let batchPublished = 0;
-			{
-				await using native = new ResourceObjectInputs(workspace, store, signal);
-				for (const target of [third, fourth])
-					native.remember(target, await captureFileContent(target, 262144, native.contents));
+			const afterBorrowStats = await store.stats(), borrowCommits = commits; commits = 0; let batchPublished = 0;
+			{ await using native = new ResourceObjectInputs(workspace, store, signal);
+				for (const target of [third, fourth]) native.remember(target, await captureFileContent(target, 262144, native.contents));
 				batchPublished = await native.publish();
 			}
-			const batchCommits = commits;
-			await writeFile(third, 'mutated\\n');
-			await utimes(third, 915148800, 946684900);
-			const session = new ResourceInputSession({ store, internalCache: true }, 262144);
-			const surviving = [];
-			try {
-				for (const target of [third, fourth]) {
-					for await (const token of session.reader('/', signal)(target)) {
-						const item = token.view?.snapshotInput(target);
-						if (item && 'content' in item) surviving.push([target, (await readContent(item.content)).toString()]);
-					}
-				}
-			} finally {
-				await session.dispose();
-			}
-			console.log(JSON.stringify({
-				borrowedValues,
-				hits,
-				republished,
-				addedOnBorrow: afterBorrowStats.inputVersions - beforeStats.inputVersions,
-				borrowCommits,
-				batchPublished,
-				batchCommits,
-				surviving,
-			}));
-		} finally {
-			await store.dispose();
-		}
-		});
+			const batchCommits = commits; await writeFile(third, 'mutated\\n'); await utimes(third, 915148800, 946684900);
+			const session = new ResourceInputSession({ store, internalCache: true }, 262144), surviving = [];
+			try { for (const t of [third, fourth]) for await (const tok of session.reader('/', signal)(t)) {
+				const item = tok.view?.snapshotInput(t); if (item && 'content' in item) surviving.push([t, (await readContent(item.content)).toString()]);
+			} } finally { await session.dispose(); }
+			console.log(JSON.stringify({ borrowedValues, hits, republished, addedOnBorrow: afterBorrowStats.inputVersions - beforeStats.inputVersions, borrowCommits, batchPublished, batchCommits, surviving }));
+		} finally { await store.dispose(); } });
 	`;
-	const { stdout } = await promisify(execFile)(process.execPath, [
-		"--input-type=module",
-		"-e",
-		worker,
-		"cold-borrow-worker",
-		f.root,
-		f.cache,
-		first,
-		second,
-		third,
-		fourth,
-	]);
+	const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", worker, "cold-borrow-worker", f.root, f.cache, first!, second!, third!, fourth!]);
 	expect(JSON.parse(stdout)).toEqual({
-		borrowedValues: ["alpha\n", "beta\n"],
-		hits: 2,
-		republished: 0,
-		addedOnBorrow: 0,
-		borrowCommits: 0,
-		batchPublished: 2,
-		batchCommits: 1,
-		surviving: [[fourth, "delta\n"]],
+		borrowedValues: ["alpha\n", "beta\n"], hits: 2, republished: 0, addedOnBorrow: 0, borrowCommits: 0,
+		batchPublished: 2, batchCommits: 1, surviving: [[fourth, "delta\n"]],
 	});
 });
 
 linux("recovers actual input bytes, names, aliases and current proofs in a cold process", async () => {
 	await using f = disposable(await fixture());
-	const file = path.join(f.root, "input");
-	const alias = path.join(f.root, "alias");
+	const [file, alias] = [path.join(f.root, "input"), path.join(f.root, "alias")];
 	await writeFile(file, "immutable input\n");
 	await symlink("input", alias);
 	for (const target of [f.root, file]) await utimes(target, 915148800, 946684800);
@@ -751,76 +643,46 @@ linux("recovers actual input bytes, names, aliases and current proofs in a cold 
 	f.manager.close();
 	await f.store.dispose();
 	const source = `
-		import { ResourceVersionManager } from './src/resource-version.ts';
-		import { ProvenanceCertificateStore } from './src/reuse-store.ts';
+		import { ResourceVersionManager } from './src/resource-version.ts'; import { ProvenanceCertificateStore } from './src/reuse-store.ts';
 		const [root, cache, id] = process.argv.slice(2), store = new ProvenanceCertificateStore(cache);
 		const manager = new ResourceVersionManager(root, { watch: false, persistentInputs: { store } });
 		const token = await manager.restore(await store.getInputVersion(id), 262144);
 		if (!token) throw new Error('cold input restore missed');
-		try { console.log(JSON.stringify({ value: (await token.view.readFile(root + '/alias')).toString(),
-			names: await token.view.readdir(root), expired: (await manager.validate(token)).expired,
-			window: (await manager.seal(token)).expired, watching: token.watching })); }
+		try { console.log(JSON.stringify({ value: (await token.view.readFile(root + '/alias')).toString(), names: await token.view.readdir(root), expired: (await manager.validate(token)).expired, window: (await manager.seal(token)).expired, watching: token.watching })); }
 		finally { await token.release(); manager.close(); await store.dispose(); }
 	`;
-	const { stdout } = await promisify(execFile)(process.execPath, [
-		"--import",
-		"tsx",
-		"--input-type=module",
-		"-e",
-		source,
-		"input-version-worker",
-		f.root,
-		f.cache,
-		id,
-	]);
-	expect(JSON.parse(stdout)).toEqual({
-		value: "immutable input\n",
-		names: ["alias", "input"],
-		expired: false,
-		window: true,
-		watching: false,
-	});
+	const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source, "input-version-worker", f.root, f.cache, id]);
+	expect(JSON.parse(stdout)).toEqual({ value: "immutable input\n", names: ["alias", "input"], expired: false, window: true, watching: false });
 	expect(await metadata([f.root, file, alias])).toEqual(before);
 });
 
-linux(
-	"binds restored input values to their observations even when a publisher seals inconsistent data",
-	async () => {
-		await using f = disposable(await fixture());
-		const file = path.join(f.root, "input");
-		const alias = path.join(f.root, "alias");
-		await writeFile(file, "original content");
-		await symlink("input", alias);
-		const token = await f.manager.capture([{ path: f.root, scope: "tree_content" }], memoryBudget);
-		f.tokens.push(token);
-		const record = (await f.store.getInputVersion(await f.manager.persist(token)))!;
-		for (const field of ["content", "names", "alias", "size", "omitted", "extra"] as const) {
-			const payload = structuredClone(record.payload) as {
-				entries: [string, Record<string, any>][];
-			};
-			let artifacts = record.artifacts;
-			const entry = (target: string) => payload.entries.find(([name]) => name === target)![1];
-			if (field === "content") {
-				const reference = await f.store.artifacts.put("tampered content");
-				entry(file).content = {
-					size: reference.size,
-					digest: reference.digest,
-					chunks: [reference],
-				};
-				artifacts = [reference];
-			} else if (field === "names") entry(f.root).entries = ["invented"];
-			else if (field === "alias") entry(alias).target = path.join(f.root, "invented");
-			else if (field === "size") entry(f.root).metadata = { ...entry(f.root).metadata, size: 1 };
-			else if (field === "omitted") payload.entries = payload.entries.filter(([name]) => name !== alias);
-			else payload.entries.push([path.join(f.root, "invented"), { ...entry(file) }]);
-			const proposed = await f.store.putInputVersion(payload, artifacts);
-			expect(await f.manager.restore(proposed, memoryBudget), field).toBeUndefined();
-		}
-		const restored = await f.manager.restore(record, memoryBudget);
-		f.tokens.push(restored!);
-		expect((await restored!.view!.readFile(alias)).toString()).toBe("original content");
-	},
-);
+linux("binds restored input values to their observations even when a publisher seals inconsistent data", async () => {
+	await using f = disposable(await fixture());
+	const [file, alias] = [path.join(f.root, "input"), path.join(f.root, "alias")];
+	await writeFile(file, "original content");
+	await symlink("input", alias);
+	const token = await f.manager.capture([{ path: f.root, scope: "tree_content" }], memoryBudget);
+	f.tokens.push(token);
+	const record = (await f.store.getInputVersion(await f.manager.persist(token)))!;
+	for (const field of ["content", "names", "alias", "size", "omitted", "extra"] as const) {
+		const payload = structuredClone(record.payload) as { entries: [string, Record<string, any>][] };
+		let artifacts = record.artifacts;
+		const entry = (target: string) => payload.entries.find(([name]) => name === target)![1];
+		if (field === "content") {
+			const reference = await f.store.artifacts.put("tampered content");
+			entry(file).content = { size: reference.size, digest: reference.digest, chunks: [reference] };
+			artifacts = [reference];
+		} else if (field === "names") entry(f.root).entries = ["invented"];
+		else if (field === "alias") entry(alias).target = path.join(f.root, "invented");
+		else if (field === "size") entry(f.root).metadata = { ...entry(f.root).metadata, size: 1 };
+		else if (field === "omitted") payload.entries = payload.entries.filter(([name]) => name !== alias);
+		else payload.entries.push([path.join(f.root, "invented"), { ...entry(file) }]);
+		expect(await f.manager.restore(await f.store.putInputVersion(payload, artifacts), memoryBudget), field).toBeUndefined();
+	}
+	const restored = await f.manager.restore(record, memoryBudget);
+	f.tokens.push(restored!);
+	expect((await restored!.view!.readFile(alias)).toString()).toBe("original content");
+});
 
 linux("partitions large file input batches into bounded multi-file records and recovers surviving files after partial edits", async () => {
 	await using f = disposable(await fixture());
@@ -828,9 +690,9 @@ linux("partitions large file input batches into bounded multi-file records and r
 	const targets: string[] = [];
 	{
 		await using files = new ResourceObjectInputs(f.root, f.store, signal);
-		for (let index = 0; index < 40; index++) {
-			const target = path.join(f.root, `file-${index}.txt`);
-			await writeFile(target, `content-${index}\n`);
+		for (let i = 0; i < 40; i++) {
+			const target = path.join(f.root, `file-${i}.txt`);
+			await writeFile(target, `content-${i}\n`);
 			await utimes(target, 915148800, 946684800);
 			targets.push(target);
 			files.remember(target, await captureFileContent(target, memoryBudget, files.contents));
@@ -840,19 +702,16 @@ linux("partitions large file input batches into bounded multi-file records and r
 	const stats = await f.store.stats();
 	expect(stats.inputVersions).toBeLessThanOrEqual(16);
 	expect(stats.inputVersions).toBeGreaterThan(0);
-
 	await writeFile(targets[0]!, "mutated-0\n");
 	await utimes(targets[0]!, 915148800, 946684900);
-
 	await using session = disposable(new ResourceInputSession({ store: f.store, internalCache: true }, memoryBudget));
 	const recovered: string[] = [];
 	const read = session.reader(path.parse(f.root).root, signal);
-	for (const target of [targets[0]!, targets[1]!, targets[39]!]) {
+	for (const target of [targets[0]!, targets[1]!, targets[39]!])
 		for await (const token of read(target)) {
 			const item = token.view?.snapshotInput(target);
 			if (item && "content" in item) recovered.push((await readContent(item.content)).toString());
 		}
-	}
 	expect(recovered).toEqual(["content-1\n", "content-39\n"]);
 });
 
@@ -860,21 +719,18 @@ test("rejects batch publications whose unique artifact closure exceeds the store
 	await using f = disposable(await fixture());
 	f.store.configure({ maxBytes: 4096 });
 	await f.store.withPublication(async () => {
-		const first = await f.store.artifacts.put(Buffer.alloc(3072, 1));
-		const second = await f.store.artifacts.put(Buffer.alloc(3072, 2));
-		const singleA = await f.store.putInputVersion({ root: f.root, preparations: [], kind: "single-a" }, [first]);
-		const singleB = await f.store.putInputVersion({ root: f.root, preparations: [], kind: "single-b" }, [second]);
-		await expect(
-			f.store.putInputVersion({ root: f.root, preparations: [], kind: "oversize" }, [first, second]),
-		).rejects.toThrow("artifact stored-byte budget exceeded");
+		const [first, second] = [await f.store.artifacts.put(Buffer.alloc(3072, 1)), await f.store.artifacts.put(Buffer.alloc(3072, 2))];
+		const [singleA, singleB] = [
+			await f.store.putInputVersion({ root: f.root, preparations: [], kind: "single-a" }, [first]),
+			await f.store.putInputVersion({ root: f.root, preparations: [], kind: "single-b" }, [second]),
+		];
+		await expect(f.store.putInputVersion({ root: f.root, preparations: [], kind: "oversize" }, [first, second])).rejects.toThrow("artifact stored-byte budget exceeded");
 		for (const record of [singleA, singleB]) {
 			const loaded = await f.store.loadArtifacts(record.artifacts);
 			expect(loaded?.bytes).toBe(3072);
 			await loaded?.dispose();
 		}
-		await expect(
-			f.store.putInputVersion({ root: f.root, preparations: [] }, [{ digest: first.digest, size: 3071 }]),
-		).rejects.toThrow("artifact integrity check failed: length");
+		await expect(f.store.putInputVersion({ root: f.root, preparations: [] }, [{ digest: first.digest, size: 3071 }])).rejects.toThrow("artifact integrity check failed: length");
 	});
 });
 
@@ -882,30 +738,18 @@ test("isolates oversized file closures during batch input publication, preserves
 	const base = await mkdtemp(path.join(os.tmpdir(), "pi-batch-inputs-"));
 	const [wsA, wsB] = [path.join(base, "ws-a"), path.join(base, "ws-b")];
 	await Promise.all([mkdir(wsA), mkdir(wsB)]);
-	const config = new SpeculativeConfiguration({
-		filesystem: { chunkBytes: 256, maxHistoryEntries: 2, timestampQuietByFilesystem: {} },
-		storage: { maxRecordBytes: 8192 },
-	});
-	const settle = async (file: string, body: string | Buffer) => {
-		await writeFile(file, body);
-		await utimes(file, 915148800, 946684800);
-	};
+	const config = new SpeculativeConfiguration({ filesystem: { chunkBytes: 256, maxHistoryEntries: 2, timestampQuietByFilesystem: {} }, storage: { maxRecordBytes: 8192 } });
+	const settle = async (file: string, body: string | Buffer) => { await writeFile(file, body); await utimes(file, 915148800, 946684800); };
 	const sig = () => AbortSignal.timeout(10000);
 	try {
-		await using store = disposable(
-			config.run(() => new ProvenanceCertificateStore(path.join(base, "cache"), { maxCertificates: 2, orphanGraceMs: 60_000 })),
-		);
-		const small = path.join(wsA, "small.txt");
-		const hugeName = path.join(wsA, `${"x".repeat(180)}-oversize.bin`);
+		await using store = disposable(config.run(() => new ProvenanceCertificateStore(path.join(base, "cache"), { maxCertificates: 2, orphanGraceMs: 60_000 })));
+		const [small, hugeName] = [path.join(wsA, "small.txt"), path.join(wsA, `${"x".repeat(180)}-oversize.bin`)];
 		await settle(small, "abc");
 		await settle(hugeName, Buffer.alloc(32 * 1024, 7));
-
 		await config.run(async () => {
 			await using inputsA = new ResourceObjectInputs(wsA, store, sig());
-			for (const file of [small, hugeName])
-				inputsA.remember(file, await captureFileContent(file, 8 * 1024 * 1024, inputsA.contents));
+			for (const file of [small, hugeName]) inputsA.remember(file, await captureFileContent(file, 8 * 1024 * 1024, inputsA.contents));
 			expect(await inputsA.publish()).toBe(1);
-
 			for (const name of ["b1.txt", "b2.txt"]) {
 				const other = path.join(wsB, name);
 				await settle(other, name);
@@ -913,52 +757,32 @@ test("isolates oversized file closures during batch input publication, preserves
 				inputsB.remember(other, await captureFileContent(other, memoryBudget, inputsB.contents));
 				expect(await inputsB.publish()).toBe(1);
 			}
-
 			const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
 			try {
 				await using checkA = new ResourceObjectInputs(wsA, store, sig());
 				const borrowed = await checkA.borrow(small, await lstat(small, { bigint: true }), checkA.contents);
 				expect(borrowed && (await readContent(borrowed.content)).toString()).toBe("abc");
-			} finally {
-				clock.mockRestore();
-			}
-
+			} finally { clock.mockRestore(); }
 			await using session = disposable(new ResourceInputSession({ store, internalCache: true }, memoryBudget));
 			const fresh = path.join(wsA, "fresh.txt");
 			await writeFile(fresh, "fresh\n");
-			const seed = await evaluateResourceQuery(
-				undefined, { signal: sig() }, wsA, async (v) => (await v.readFile(small)).toString(),
-				PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, session,
-			);
+			const seed = await evaluateResourceQuery(undefined, { signal: sig() }, wsA, async (v) => (await v.readFile(small)).toString(), PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, session);
 			const controller = new AbortController();
 			const origPublish = session.publish.bind(session);
-			vi.spyOn(session, "publish").mockImplementation(async (...args) => {
-				const ok = await origPublish(...args);
-				controller.abort(new Error("abort_after_publish"));
-				return ok;
-			});
+			vi.spyOn(session, "publish").mockImplementation(async (...args) => { const ok = await origPublish(...args); controller.abort(new Error("abort_after_publish")); return ok; });
 			const transfer = vi.fn(() => true);
-			await expect(
-				evaluateResourceQuery(
-					seed!.versions, { signal: controller.signal }, wsA,
-					async (v) => `${await v.readFile(small)}:${await v.readFile(fresh)}`,
-					PI_ACTION_SEMANTICS, memoryBudget, true, "output", transfer, session,
-				),
-			).rejects.toThrow("abort_after_publish");
+			await expect(evaluateResourceQuery(seed!.versions, { signal: controller.signal }, wsA, async (v) => `${await v.readFile(small)}:${await v.readFile(fresh)}`, PI_ACTION_SEMANTICS, memoryBudget, true, "output", transfer, session)).rejects.toThrow("abort_after_publish");
 			expect(transfer).not.toHaveBeenCalled();
 			await Promise.all(seed!.versions.map((v) => v.release()));
 			await session.dispose();
 			expect(session.contents.openChunks).toBe(0);
 		});
-
 		const [ws29, cache29] = [path.join(base, "ws-29"), path.join(base, "cache-29")];
 		await mkdir(ws29);
 		let targetFile = "";
 		await new SpeculativeConfiguration({ filesystem: { timestampQuietByFilesystem: {} } }).run(async () => {
 			await using writerStore = disposable(new ProvenanceCertificateStore(cache29));
-			await using manager = disposable(
-				new ResourceVersionManager(path.parse(ws29).root, { watch: false, persistentInputs: { store: writerStore, internalCache: true } }),
-			);
+			await using manager = disposable(new ResourceVersionManager(path.parse(ws29).root, { watch: false, persistentInputs: { store: writerStore, internalCache: true } }));
 			for (let i = 0; i < 29; i++) {
 				const file = path.join(ws29, `f-${String(i).padStart(2, "0")}.txt`);
 				if (i === 7) targetFile = file;
@@ -969,38 +793,25 @@ test("isolates oversized file closures during batch input publication, preserves
 			await using cold4k = disposable(new ProvenanceCertificateStore(cache29, { maxReadBytes: 4096 }));
 			const preparedSql: string[] = [];
 			const origPrepare = DatabaseSync.prototype.prepare;
-			const prepareSpy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, sql: string) {
-				preparedSql.push(sql);
-				return origPrepare.call(this, sql);
-			});
+			const prepareSpy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, sql: string) { preparedSql.push(sql); return origPrepare.call(this, sql); });
 			const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
 			try {
-				const idx = await cold4k.inputPathIndex(path.parse(ws29).root, 1, sig());
-				const hits = [...idx(filesystemPathKey(targetFile), true)];
+				const hits = [...(await cold4k.inputPathIndex(path.parse(ws29).root, 1, sig()))(filesystemPathKey(targetFile), true)];
 				expect(hits).toHaveLength(1);
 				expect(await cold4k.getInputVersion(hits[0]!)).toBeDefined();
 				await using recover = new ResourceObjectInputs(ws29, cold4k, sig());
 				const hit = await recover.borrow(targetFile, await lstat(targetFile, { bigint: true }), recover.contents);
 				expect(hit && (await readContent(hit.content)).toString()).toBe("payload-7");
 				expect(preparedSql.some((s) => s.includes("jsonb_each"))).toBe(false);
-			} finally {
-				clock.mockRestore();
-				prepareSpy.mockRestore();
-			}
+			} finally { clock.mockRestore(); prepareSpy.mockRestore(); }
 		});
-
 		const [wsSlice, cacheSlice] = [path.join(base, "ws-slice"), path.join(base, "cache-slice")];
 		await mkdir(wsSlice);
 		const [fileA, fileB, fileC] = ["a.txt", "b.txt", "c.txt"].map((n) => path.join(wsSlice, n));
-		for (const [f, body] of [[fileA!, "alpha-slice\n"], [fileB!, "beta-slice\n"], [fileC!, "gamma-slice\n"]] as const)
-			await settle(f, body);
+		for (const [f, body] of [[fileA!, "alpha-slice\n"], [fileB!, "beta-slice\n"], [fileC!, "gamma-slice\n"]] as const) await settle(f, body);
 		await using sliceStore = disposable(new ProvenanceCertificateStore(cacheSlice));
 		await using writeSession = disposable(new ResourceInputSession({ store: sliceStore, internalCache: true }, memoryBudget));
-		const q = await evaluateResourceQuery(
-			undefined, { signal: sig() }, wsSlice,
-			async (v) => { for (const f of [fileA!, fileB!, fileC!]) { await v.stat!(f, "type"); await v.readFile(f); } return "ok"; },
-			PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, writeSession,
-		);
+		const q = await evaluateResourceQuery(undefined, { signal: sig() }, wsSlice, async (v) => { for (const f of [fileA!, fileB!, fileC!]) { await v.stat!(f, "type"); await v.readFile(f); } return "ok"; }, PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, writeSession);
 		expect(q).toBeDefined();
 		await Promise.all(q!.versions.map((v) => v.release()));
 		const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
@@ -1009,10 +820,7 @@ test("isolates oversized file closures during batch input publication, preserves
 				await using s = disposable(new ResourceInputSession({ store: sliceStore, internalCache: true }, memoryBudget));
 				const recovered: ResourceVersionToken[] = [];
 				for await (const tok of s.reader(wsSlice, sig())(fileA, undefined, false)) recovered.push(tok);
-				return recovered.map((tok) => ({
-					obsSize: tok.observations.size,
-					paths: tok.view!.resources.map((r) => r.path),
-				}));
+				return recovered.map((tok) => ({ obsSize: tok.observations.size, paths: tok.view!.resources.map((r) => r.path) }));
 			};
 			const ok = await readSliced();
 			expect(ok).toHaveLength(1);
@@ -1020,12 +828,8 @@ test("isolates oversized file closures during batch input publication, preserves
 			expect(ok[0]!.paths).toEqual([filesystemPathKey(fileA!)]);
 			await writeFile(fileA!, "alpha-mutated\n");
 			expect(await readSliced()).toHaveLength(0);
-		} finally {
-			clock.mockRestore();
-		}
-	} finally {
-		await rm(base, { recursive: true, force: true });
-	}
+		} finally { clock.mockRestore(); }
+	} finally { await rm(base, { recursive: true, force: true }); }
 });
 
 test("target full restore skips unrelated persistent preparations while preserving dedicated preparation recovery", async () => {

@@ -313,6 +313,8 @@ export type PatternAwareActionSemantics = {
 		input: Readonly<Record<string, unknown>>,
 		schemaHash?: string,
 	) => ActionKey | undefined;
+	/** Whether an observation action captures the bounded resource inputs another action reconstructs from. */
+	readonly coversInputs?: (speculative: ActionKey, actor: ActionKey) => boolean;
 	/** Whether a workspace file exists now: a read prediction of a missing one never runs. Omitted, every read stays a candidate. */
 	readonly exists?: (target: string) => boolean;
 };
@@ -333,6 +335,22 @@ export function patternAwareActionSemantics(
 		},
 		actionKey: (tool: string, input: Readonly<Record<string, unknown>>, schemaHash?: string) =>
 			registry.buildKey(tool, input, cwd, schemaHash),
+		coversInputs: (speculative: ActionKey, actor: ActionKey) => {
+			if (
+				speculative.tool !== actor.tool ||
+				speculative.semanticsEpoch !== actor.semanticsEpoch ||
+				speculative.schemaHash !== actor.schemaHash ||
+				speculative.executionFingerprint !== actor.executionFingerprint
+			)
+				return false;
+			const definition = registry.definition(speculative);
+			return (
+				definition?.effect === "observation" &&
+				(definition.resourceScope === "content" || definition.resourceScope === "entries") &&
+				actor.resources.length > 0 &&
+				actor.resources.every((resource) => speculative.resources.includes(resource))
+			);
+		},
 		...(exists ? { exists } : {}),
 	});
 }
@@ -399,6 +417,8 @@ export type PatternAwareCandidate = {
 	/** Confidence contributed by gap zero when several horizons share this action. */
 	readonly immediateConfidence?: number;
 	readonly background?: boolean;
+	/** Pattern was learned via bounded observation resource coverage rather than exact full-argument match. */
+	readonly inputCoverage?: boolean;
 	readonly dependencies: ReadonlyArray<PatternAwareDependency>;
 	readonly continuation: PatternAwareContinuation;
 	readonly depth: number;
@@ -426,6 +446,7 @@ type MutablePattern = {
 	historicalMatches: number;
 	bindingPrecision: number;
 	rowCounts?: RowCounts;
+	inputCoverage?: boolean;
 	gap: number;
 	feedback: MutablePatternFeedback;
 	lastSeenSequence: number;
@@ -819,8 +840,9 @@ export class PatternAwareStore {
 			)
 				continue;
 			const calibrated = this.measured(pattern);
+			const successes = Math.max(feedback.matched, feedback.adopted);
 			const precision =
-				(probability(calibrated) * (1 + feedback.matched)) / (1 + feedback.matched + feedback.mismatched);
+				(probability(calibrated) * (1 + successes)) / (1 + successes + feedback.mismatched);
 			if (precision <= 0) continue;
 			const adoptionProbability = patternAdoptionProbability(pattern, this.clock, settings.decayHalfLifeEvents);
 			const readsText = Object.values(pattern.bindings).some(
@@ -863,6 +885,7 @@ export class PatternAwareStore {
 					...(confused(feedback) || calibrated.historicalStops > calibrated.historicalOpportunities / 2
 						? { background: true }
 						: {}),
+					...(pattern.inputCoverage ? { inputCoverage: true } : {}),
 					dependencies: pattern.dependencies,
 					continuation: {
 						history,
@@ -1093,23 +1116,39 @@ export class PatternAwareStore {
 		{ targetTool, targetSchemaHash, samples }: PatternPool,
 	) {
 		const rowCounts: RowCounts = {};
+		let exactMatches = 0;
 		const supported = samples.filter((sample) => {
 			if (targetTool !== predictionTool(sample.target)) return false;
 			const actual = sample.target.input;
 			const tool = sample.target.tool;
 			const actor = this.resolveActionKey(tool, actual, sample.target.schemaHash ?? targetSchemaHash);
 			const positions = new Map<string, number>();
+			let matchedExact = false;
 			const covers = ({ input }: { input: Record<string, unknown> }) => {
 				const speculative = this.resolveActionKey(tool, input, targetSchemaHash);
-				return speculative && actor
-					? speculative.key === actor.key
-					: sameValue(input, actual);
+				if (speculative && actor) {
+					if (speculative.key === actor.key) {
+						matchedExact = true;
+						return true;
+					}
+					return this.actionSemantics?.coversInputs?.(speculative, actor) === true;
+				}
+				if (sameValue(input, actual)) {
+					matchedExact = true;
+					return true;
+				}
+				return false;
 			};
 			const exact = this.bindingAnalysis
 				.applyWeightedBindings(bindings, sample.context, { actual, positions })
 				.some(covers);
-			if (!exact)
-				return !!actor && this.bindingAnalysis.applyWeightedBindings(bindings, sample.context).some(covers);
+			if (!exact) {
+				if (!actor || !this.bindingAnalysis.applyWeightedBindings(bindings, sample.context).some(covers))
+					return false;
+				if (matchedExact) exactMatches++;
+				return true;
+			}
+			if (matchedExact) exactMatches++;
 			for (const [key, position] of positions) {
 				const counts = (rowCounts[key] ??= []);
 				while (counts.length <= position) counts.push(0);
@@ -1117,7 +1156,7 @@ export class PatternAwareStore {
 			}
 			return true;
 		});
-		return { samples: supported, rowCounts };
+		return { samples: supported, rowCounts, inputCoverage: supported.length > 0 && exactMatches === 0 };
 	}
 
 	private requiredTransitions(): ReadonlySet<string> {
@@ -1229,7 +1268,7 @@ export class PatternAwareStore {
 		let learned: string | undefined;
 		if (inferred) {
 			const bindings = inferred;
-			const { samples: support, rowCounts } = this.supportingSamples(bindings, pool);
+			const { samples: support, rowCounts, inputCoverage } = this.supportingSamples(bindings, pool);
 			const { dependencies } = analyzeBindings(bindings);
 			if (
 				support.length < Math.max(this.settings.minOccurrences, Math.ceil((2 * pool.samples.length) / 3)) ||
@@ -1262,6 +1301,7 @@ export class PatternAwareStore {
 				gap,
 				bindingPrecision: support.length / pool.samples.length,
 				rowCounts: Object.keys(rowCounts).length ? rowCounts : undefined,
+				inputCoverage: inputCoverage || undefined,
 				historicalOpportunities: evidence.total,
 				historicalStops: evidence.stops,
 				historicalMatches: (evidence.hits * support.length) / pool.samples.length,
@@ -1403,8 +1443,7 @@ export class PatternAwareStore {
 			pattern.feedback.adopted >= this.settings.minOccurrences &&
 			!confused(feedbackEvidence(pattern, clock, this.settings.decayHalfLifeEvents)) &&
 			pattern.feedback.adopted >
-				pattern.feedback.observed -
-					pattern.feedback.matched +
+				Math.max(0, pattern.feedback.observed - Math.max(pattern.feedback.matched, pattern.feedback.adopted)) +
 					Object.values(pattern.feedback.rejectedAfterMatch).reduce((total, count) => total + count, 0) &&
 			Object.values(pattern.bindings).every(
 				(binding) =>
@@ -2266,7 +2305,7 @@ function feedbackEvidence({ feedback }: Pick<MutablePattern, "feedback">, clock:
 }
 function confused(feedback: ReturnType<typeof feedbackEvidence>) {
 	const failures = feedback.mismatched + feedback.rejected;
-	return failures >= 1.5 && failures > Math.max(0, feedback.matched - feedback.rejected);
+	return failures >= 1.5 && failures > Math.max(0, Math.max(feedback.matched, feedback.adopted) - feedback.rejected);
 }
 function patternAdoptionProbability(
 	pattern: Pick<MutablePattern, "feedback">,
@@ -2345,6 +2384,7 @@ function mutablePattern(value: unknown): MutablePattern | undefined {
 		feedback,
 		lastSeenSequence: Number(record.lastSeenSequence),
 		...(record.rowCounts ? { rowCounts: record.rowCounts as RowCounts } : {}),
+		...(record.inputCoverage === true ? { inputCoverage: true } : {}),
 	});
 	return {
 		...pattern,
