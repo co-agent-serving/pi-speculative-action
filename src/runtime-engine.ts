@@ -455,7 +455,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	>();
 	private readonly running = new Set<Entry<Output>>();
 	private readonly actorExecuting = new Map<string, number>();
+	private readonly observedDurations = new Map<string, number>();
 	private sequence = 0;
+	private recordObservedDuration(tool: string, key: ActionKey | undefined, ms: number) {
+		if (!Number.isFinite(ms) || ms <= 0) return;
+		const put = (k: string, v: number) => {
+			this.observedDurations.delete(k);
+			this.observedDurations.set(k, v);
+			if (this.observedDurations.size > 128) this.observedDurations.delete(this.observedDurations.keys().next().value!);
+		};
+		if (key) put(key.hash, ms);
+		const tk = "tool:" + tool;
+		const prev = this.observedDurations.get(tk);
+		put(tk, prev === undefined ? ms : Math.max(ms, prev * 0.85));
+	}
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
 		this.hooks = hooks;
@@ -885,8 +898,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const scaled =
 						runtimeCfg.exclusiveJoinWaitBaseMs +
 						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
-					const budget =
-						runtimeCfg.exclusiveJoinWaitMaxMs > 0 ? Math.min(runtimeCfg.exclusiveJoinWaitMaxMs, scaled) : scaled;
+					const expectedMs =
+						this.observedDurations.get(key.hash) ?? this.observedDurations.get("tool:" + call.tool) ?? 0;
+					const maxWaitMs =
+						headStartMs >= 200 &&
+						runtimeCfg.exclusiveJoinWaitMaxMs >= 1000 &&
+						expectedMs > runtimeCfg.exclusiveJoinWaitMaxMs
+							? Math.min(8000, Math.round(expectedMs * 1.25))
+							: runtimeCfg.exclusiveJoinWaitMaxMs;
+					const desired =
+						headStartMs >= 200 && runtimeCfg.exclusiveJoinWaitMaxMs >= 1000
+							? Math.max(scaled, Math.round(expectedMs))
+							: scaled;
+					const budget = maxWaitMs > 0 ? Math.min(maxWaitMs, desired) : desired;
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();
@@ -1170,7 +1194,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				signal.throwIfAborted();
 				const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
 				const selected = await this.select(call, key, signal, true, undefined, undefined, exhausted, skipped);
-				if (selected) return selected;
+				if (selected) {
+					this.recordObservedDuration(call.tool, key, selected.toolExecution.completedAt - selected.toolExecution.startedAt);
+					return selected;
+				}
 				const opening = this.capturing.get(key.key);
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
@@ -1246,6 +1273,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						}
 					}
 					if (key) await this.hooks.observed?.(call, key).catch(() => {});
+					this.recordObservedDuration(call.tool, key, computation.completedAt - computation.startedAt);
 					return { output, served: false, toolExecution: computation, producerRunID: id };
 				} finally {
 					if (pending) {

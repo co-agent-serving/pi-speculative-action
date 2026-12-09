@@ -1211,6 +1211,7 @@ export class PatternAwareStore {
 			this.pools.set(poolKey, pool);
 			this.pooledTransitions = undefined;
 		}
+		if (pool.samples.some((sample) => sample.target.sequence === target.sequence)) return;
 		pool.samples.push({ context, target });
 		const sampleLimit = patternPoolSampleLimit(this.settings);
 		if (pool.samples.length > sampleLimit) pool.samples.splice(0, pool.samples.length - sampleLimit);
