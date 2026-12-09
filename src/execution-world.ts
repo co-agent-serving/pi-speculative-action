@@ -494,14 +494,6 @@ export interface ToolObservationContract {
 export const EXACT_TOOL_OBSERVATION: ToolObservationContract = Object.freeze({});
 export const toolObservationContract = (action?: ActionKey): ToolObservationContract =>
 	(action?.executionContext as ToolInvocation | undefined)?.observation ?? EXACT_TOOL_OBSERVATION;
-/** Normalization affects prediction ancestry only; it never changes the Actor's output or execution proofs. */
-export function toolObservationKey(output: ToolSettlement, action?: ActionKey): string | undefined {
-	try {
-		return canonicalToolObservation(output, action).key;
-	} catch {
-		return undefined;
-	}
-}
 export function canonicalToolObservation(output: ToolSettlement, action?: ActionKey) {
 	const contract = toolObservationContract(action);
 	const original = output.result.content;
@@ -629,18 +621,6 @@ export interface SpeculativeExecutionRoute {
 	readonly acceptsCheckpoint?: (checkpoint: WorldCheckpoint) => boolean;
 	/** Live policy check for whether an exclusive branch on this route can be adopted by the Actor. */
 	readonly adoptable?: () => boolean;
-}
-export function sameSpeculativeExecutionRoute(
-	left: SpeculativeExecutionRoute,
-	right: SpeculativeExecutionRoute,
-): boolean {
-	return (
-		left.isolation === right.isolation &&
-		left.reuse === right.reuse &&
-		left.scope === right.scope &&
-		left.backend === right.backend &&
-		left.fingerprint === right.fingerprint
-	);
 }
 const WORLD_REUSE_COUNTERS = [
 	"requests",

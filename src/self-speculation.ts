@@ -130,11 +130,11 @@ export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 	retryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkRetryStreamUpdates,
 	boundaryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkBoundaryStreamUpdates,
 });
-const REASONING_PARAGRAPH_BREAK = /\n[ \t]*\n/;
 const FORK_PROBING_POLICY = Object.freeze({
-	paragraphBreakTailPadding: 4,
 	batchIdHashLength: 32,
 	prewarmWaitMaxMs: 3500,
+	maxRetryBackoffShift: 4,
+	externalDrafterInitialDivisor: 3,
 });
 interface PendingFork {
 	readonly schedule: ActorProbeSchedule;
@@ -155,7 +155,6 @@ interface PendingFork {
 	phase: "unbound" | "ready" | "probing" | "settled";
 	attempts: number;
 	lastProbeOutputChunks: number;
-	lastStructuralProbeChunks: number;
 	retryAt: number;
 	boundaryReady: boolean;
 	boundaryProbed: boolean;
@@ -250,7 +249,6 @@ export class ActorForkPlanSource {
 			phase: "unbound",
 			attempts: 0,
 			lastProbeOutputChunks: 0,
-			lastStructuralProbeChunks: -Infinity,
 			retryAt: schedule.initialStreamUpdates ?? 1,
 			boundaryReady: false,
 			boundaryProbed: false,
@@ -268,14 +266,9 @@ export class ActorForkPlanSource {
 			pending.retryAt = Math.min(pending.retryAt, pending.lastProbeOutputChunks + updates);
 		};
 		if (event.type === "thinking_end") {
-			if (pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed) {
+			// Never abort an in-flight fork on thinking_end: Actor is ~1 token from toolcall_start.
+			if (pending.phase === "ready" && pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed)
 				pending.boundaryReady = true;
-				if (pending.phase === "probing") {
-					pending.probeController?.abort();
-					pending.probeController = undefined;
-					pending.phase = "ready";
-				}
-			}
 			retrySooner(pending.schedule.boundaryStreamUpdates);
 		} else if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
 			return undefined;
@@ -284,20 +277,6 @@ export class ActorForkPlanSource {
 			else pending.reasoning += event.delta;
 			pending.generatedText += event.delta;
 			pending.outputChunks++;
-			if (
-				event.type === "thinking_delta" &&
-				!pending.boundaryProbed &&
-				pending.outputChunks >= (pending.schedule.initialStreamUpdates ?? 0) &&
-				event.delta.includes("\n") &&
-				REASONING_PARAGRAPH_BREAK.test(
-					pending.reasoning.slice(-Math.max(FORK_PROBING_POLICY.paragraphBreakTailPadding, event.delta.length + 2)),
-				) &&
-				pending.outputChunks - pending.lastProbeOutputChunks >= pending.schedule.retryStreamUpdates &&
-				pending.outputChunks - pending.lastStructuralProbeChunks >= pending.schedule.retryStreamUpdates
-			) {
-				pending.lastStructuralProbeChunks = pending.outputChunks;
-				pending.retryAt = Math.min(pending.retryAt, pending.outputChunks);
-			}
 		}
 		return this.claimProbe(pending);
 	}
@@ -340,7 +319,9 @@ export class ActorForkPlanSource {
 			pending.boundaryReady = false;
 			pending.boundaryProbed = true;
 		}
-		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates;
+		const retryGap =
+			pending.schedule.retryStreamUpdates * (1 << Math.min(pending.attempts, FORK_PROBING_POLICY.maxRetryBackoffShift));
+		pending.retryAt = pending.outputChunks + retryGap;
 		pending.attempts++;
 		return {
 			attempt: pending.attempts,
@@ -601,12 +582,12 @@ export class SelfSpeculationCoordinator {
 			options.actorForkPlanSource ??
 			createActorForkPlanSource(() => {
 				const settings = this.active?.settings ?? this.settings();
-				// When an external Drafter already covers t=0, defer the first CoT fork by one retry window.
+				// When an external Drafter already covers t=0, start the first CoT fork early enough for short-CoT turns.
 				const externalDrafter = settings.forkInitialStreamUpdates === 0 && Boolean(this.drafterActive?.());
 				return {
 					maxAttempts: settings.forkMaxAttempts,
 					initialStreamUpdates: externalDrafter
-						? settings.forkRetryStreamUpdates
+						? Math.max(1, Math.floor(settings.forkRetryStreamUpdates / FORK_PROBING_POLICY.externalDrafterInitialDivisor))
 						: settings.forkInitialStreamUpdates,
 					retryStreamUpdates: settings.forkRetryStreamUpdates,
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,

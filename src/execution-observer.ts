@@ -1032,7 +1032,16 @@ export async function observeExecution(
 			unsupported(record.unsupported.name ?? "unresolved_syscall_reference");
 			continue;
 		}
-		if (record.pathErrors && (!record.virtual || record.layout & 0xf00))
+		const emptyPathStat =
+			(name === "statx" || name === "newfstatat") &&
+			result === 0 &&
+			record.pathErrors === 1 &&
+			!record.operands[0] &&
+			((args[name === "statx" ? 2 : 3] ?? 0n) & 0x1000n) !== 0n &&
+			Boolean(record.descriptorPath) &&
+			Boolean(record.anchors[0]) &&
+			record.resolved.length === 0;
+		if (record.pathErrors && !emptyPathStat && (!record.virtual || record.layout & 0xf00))
 			incomplete.add("unreadable_path:" + name);
 		if (record.incomplete || (record.pending && !record.exec)) {
 			incomplete.add(record.incomplete ?? "unfinished:" + name);

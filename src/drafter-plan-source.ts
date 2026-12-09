@@ -28,7 +28,6 @@ import { waitForCompletion } from "./runtime-lifecycle.ts";
 import { predictionLearning, SourceRequestSuppressed } from "./settlement.ts";
 const DRAFTER_POLICY = Object.freeze({
 	maxOutputTokens: 1024,
-	minContinuationProbability: 0.25,
 	maxPrivateObsChars: 4096,
 	truncateHeadFraction: 0.75,
 });
@@ -77,28 +76,10 @@ export class DrafterTaskBudget {
 		return { requests: 0, reportedTokens: 0, unreportedRequests: 0 };
 	}
 }
-/** Probability calibration follows actual tool context and workflow shape, never argument churn. */
-export function drafterOpportunityKey(
-	model: Model<Api>, context: Context, schemas?: Readonly<Record<string, string>>,
-	hints: readonly { readonly tool: string; readonly horizon?: number }[] = [], kind = "root",
-): string {
-	const previous = [...context.messages].reverse().find(
-		(m) => m.role === "assistant" && m.content.some((part) => part.type === "toolCall"),
-	);
-	const calls = previous?.role === "assistant"
-		? [...new Set(previous.content.flatMap((part) => (part.type === "toolCall" ? [part.name] : [])))].sort()
-		: [];
-	return JSON.stringify([
-		model.provider, model.api, model.baseUrl, model.id, kind,
-		stableValueHash(schemas ?? context.tools ?? []), calls,
-		[...new Set(hints.map((hint) => JSON.stringify([hint.tool, hint.horizon ?? 0])))].sort(),
-	]);
-}
 interface DrafterBatch {
 	readonly model: Model<Api>;
 	readonly context: Context;
 	readonly options: SimpleStreamOptions;
-	readonly key: string;
 	readonly budgetPolicy: DrafterRequestSettings;
 }
 interface DrafterObservation {
@@ -120,10 +101,10 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<(DrafterBatch & { skipRoot: boolean }) | undefined>>();
-	const turnState = new WeakMap<GeneratorTurn, { rootContinuations: number; peerContinuations: number; continued: Set<string> }>();
+	const turnState = new WeakMap<GeneratorTurn, { rootContinuations: number; continued: Set<string> }>();
 	const stateFor = (turn: GeneratorTurn) => {
 		let state = turnState.get(turn);
-		if (!state) turnState.set(turn, (state = { rootContinuations: 0, peerContinuations: 0, continued: new Set() }));
+		if (!state) turnState.set(turn, (state = { rootContinuations: 0, continued: new Set() }));
 		return state;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
@@ -135,7 +116,6 @@ export function createDrafterPlanSource(
 			adoptions: number[];
 		}
 	>(speculativeConfig().prediction.calibrationBuckets);
-	const peerCalibration = new BoundedRecencyMap<string, number[]>(speculativeConfig().prediction.calibrationBuckets);
 	const calibrationKey = (batch: DrafterBatch, tool: string, depth = 0) =>
 		JSON.stringify([batch.model.id, tool, depth > 0 ? 1 : 0]);
 	const probability = (samples: readonly number[] = []) =>
@@ -185,17 +165,14 @@ export function createDrafterPlanSource(
 		const ready = (async () => {
 			const { draftModel, getDraftOptions } = input;
 			const { actorModel, actorOptions } = startInput;
-			// Optional pattern hints follow the Actor history to preserve its prefix.
+			// Only query pattern hints when explicitly enabled for prompt injection, never stalling drafter startup otherwise.
 			const patternConfig = settings.sourceConfig?.patternAware;
 			const patternDisabled =
 				typeof patternConfig === "object" &&
 				patternConfig !== null &&
 				(patternConfig as { enabled?: unknown }).enabled === false;
-			const hasPriorToolHistory = startInput.context.messages.some(
-				(message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall"),
-			);
 			const hints =
-				patternDisabled || (!drafter.drafterPatternHints && !hasPriorToolHistory)
+				!drafter.drafterPatternHints || patternDisabled
 					? []
 					: await input
 							.patternHints?.({
@@ -229,7 +206,6 @@ export function createDrafterPlanSource(
 					: selected;
 			const model = (typeof draftModel === "function" ? await draftModel(actorModel) : draftModel) ?? actorModel;
 			if (signal.aborted) return undefined;
-			const key = drafterOpportunityKey(model, startInput.context, data.schemaHashes, hints);
 			const configuredDraftOptions = getDraftOptions
 				? await getDraftOptions({ actorModel, draftModel: model, actorOptions, signal })
 				: actorOptions;
@@ -237,7 +213,7 @@ export function createDrafterPlanSource(
 			const { reasoning: requestedReasoning, ...requestOptions } = configuredDraftOptions ?? {};
 			const reasoning = clampThinkingLevel(model, getDraftOptions ? (requestedReasoning ?? "off") : "off");
 			return {
-				model, context, key, budgetPolicy: drafter,
+				model, context, budgetPolicy: drafter,
 				options: { ...requestOptions, reasoning: reasoning === "off" ? undefined : reasoning },
 				skipRoot: hints?.some(coversDrafterRoot) ?? false,
 			};
@@ -255,7 +231,6 @@ export function createDrafterPlanSource(
 		admitted?: () => void,
 		pathProbability = 1,
 		allowCascade = true,
-		peerBucket?: string,
 	): Promise<void> => {
 		await turn.request("drafter", depth ? "continuation" : "proposal", signal, async (signal, report) => {
 			const message = await completeRequest(
@@ -299,8 +274,6 @@ export function createDrafterPlanSource(
 							const row = calibration.getOrCreate(bucket, () => ({ matches: [], adoptions: [] }));
 							if (result.matched !== undefined) {
 								observe(row.matches, Number(result.matched));
-								if (peerBucket)
-									observe(peerCalibration.getOrCreate(peerBucket, () => []), Number(result.matched));
 								if (!result.matched) {
 									member.mismatched = true;
 									member.onMismatch?.();
@@ -347,50 +320,48 @@ export function createDrafterPlanSource(
 				members.every((m) => m.issued)
 			) {
 				const nextPathProb = pathProbability * Math.max(...members.map((m) => m.stepProb));
-				if (nextPathProb >= DRAFTER_POLICY.minContinuationProbability) {
-					const continueAfterActual = async () => {
-						const parentMismatch = new AbortController();
-						for (const m of members) {
-							if (m.mismatched) parentMismatch.abort();
-							else {
-								const prev = m.onMismatch;
-								m.onMismatch = () => {
-									prev?.();
-									parentMismatch.abort();
-								};
-							}
+				const continueAfterActual = async () => {
+					const parentMismatch = new AbortController();
+					for (const m of members) {
+						if (m.mismatched) parentMismatch.abort();
+						else {
+							const prev = m.onMismatch;
+							m.onMismatch = () => {
+								prev?.();
+								parentMismatch.abort();
+							};
 						}
-						const contSignal =
-							depth === 0 && turn.continuationSignal
-								? AbortSignal.any([turn.continuationSignal, parentMismatch.signal])
-								: signal;
-						const settled = await Promise.all(results);
-						if (contSignal.aborted || settled.some((v) => !v)) return;
-						const contKey = stableValueHash(
-							members.map((m) => [m.action?.key ?? m.call.name, m.result?.key ?? ""]),
-						);
-						if (tState.continued.has(contKey) || tState.rootContinuations >= maxContinuations) return;
-						tState.continued.add(contKey);
-						tState.rootContinuations++;
-						const context = continuationContext(
-							batch.context,
-							message,
-							members.map((m) => m.result!.message),
-						);
-						await draft(
-							turn,
-							{ ...batch, context },
-							contSignal,
-							group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
-							depth + 1,
-							previousWrite ?? after,
-							undefined,
-							nextPathProb,
-							false,
-						);
-					};
-					void continueAfterActual().catch(() => {});
-				}
+					}
+					const contSignal =
+						depth === 0 && turn.continuationSignal
+							? AbortSignal.any([turn.continuationSignal, parentMismatch.signal])
+							: signal;
+					const settled = await Promise.all(results);
+					if (contSignal.aborted || settled.some((v) => !v)) return;
+					const contKey = stableValueHash(
+						members.map((m) => [m.action?.key ?? m.call.name, m.result?.key ?? ""]),
+					);
+					if (tState.continued.has(contKey) || tState.rootContinuations >= maxContinuations) return;
+					tState.continued.add(contKey);
+					tState.rootContinuations++;
+					const context = continuationContext(
+						batch.context,
+						message,
+						members.map((m) => m.result!.message),
+					);
+					await draft(
+						turn,
+						{ ...batch, context },
+						contSignal,
+						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
+						depth + 1,
+						previousWrite ?? after,
+						undefined,
+						nextPathProb,
+						false,
+					);
+				};
+				void continueAfterActual().catch(() => {});
 			}
 			return members.filter((m) => m.issued).length;
 		});
@@ -431,17 +402,12 @@ export function createDrafterPlanSource(
 			);
 		},
 		async peers(turn, source, peers) {
-			if (source === "drafter" || !enabled(turn) || !peers.length) return;
-			const isPreview = source === "actor_preview";
-			const peerSignal = isPreview ? (turn.continuationSignal ?? turn.signal) : turn.signal;
+			// Only continue from confirmed streaming Actor tool calls (actor_preview), avoiding speculative d=1 fan-out off unconfirmed guesses.
+			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
+			const peerSignal = turn.continuationSignal ?? turn.signal;
 			const batch = await prepare(turn);
 			if (!batch || peerSignal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
-			const maxContinuations = batch.budgetPolicy.drafterMaxDepth;
 			const tState = stateFor(turn);
-			if (!isPreview && tState.peerContinuations >= maxContinuations) return;
-			const peerBucket = JSON.stringify([batch.model.id, source, ...peers.map((p) => p.key.tool).sort()]);
-			const peerProb = isPreview ? 1 : probability(peerCalibration.get(peerBucket));
-			if (peerProb < DRAFTER_POLICY.minContinuationProbability) return;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
@@ -451,7 +417,6 @@ export function createDrafterPlanSource(
 			const writers = peers.filter((p) => p.effect !== "observation");
 			if (writers.length > 1) return;
 			tState.continued.add(contKey);
-			if (!isPreview) tState.peerContinuations++;
 			const context = continuationContext(
 				batch.context,
 				{ ...fauxAssistantMessage(calls, { stopReason: "toolUse" }), api: batch.model.api, provider: batch.model.provider, model: batch.model.id },
@@ -460,7 +425,7 @@ export function createDrafterPlanSource(
 			await draft(
 				turn, { ...batch, context }, peerSignal,
 				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
-				1, writers[0]?.run.runID, undefined, peerProb, false, peerBucket,
+				1, writers[0]?.run.runID, undefined, 1, false,
 			);
 		},
 	};

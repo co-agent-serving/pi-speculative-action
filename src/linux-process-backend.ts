@@ -337,12 +337,15 @@ interface DispatcherResponse {
 type WriterTraceState =
 	| { readonly kind: "traced"; readonly tail: TraceTail }
 	| { readonly kind: "settled"; readonly writes: readonly TracedWrite[]; readonly unsafe?: boolean };
+let sessionWriterSequence = 0;
 /** A brokered run writing into a session's workspace: its launcher's pid and, once known, what it and the runs brokered from its tree wrote. */
 interface SessionWriter {
 	readonly channel?: ReturnType<typeof controlledSubcomputeChannel>;
 	readonly id: string;
 	readonly owner: string;
+	readonly order: number;
 	readonly startedAt: number;
+	readonly replayed?: true;
 	endedAt?: number;
 	trace: WriterTraceState;
 	readonly pid?: number;
@@ -354,6 +357,7 @@ interface SessionWriter {
 	observed?: ReadonlyMap<string, number>;
 	evidence?: DynamicDependencyCertificate;
 	observation?: ExecutionObservation;
+	ownershipReady?: Promise<void>;
 }
 async function readWriterTrace(
 	writer: SessionWriter,
@@ -2078,7 +2082,9 @@ export class LinuxProcessReuseBackend {
 						const writer: SessionWriter = {
 							id: `${session.token}:${requestID}`,
 							owner: session.token,
+							order: ++sessionWriterSequence,
 							startedAt,
+							replayed: true,
 							pid: domain?.pid,
 							evidence: certificate.dependencyCertificate,
 							external: paths.filter((target) => !pathContains(session.sourceRoot, target)),
@@ -2171,6 +2177,7 @@ export class LinuxProcessReuseBackend {
 					let certificateID: Sha256Digest | undefined;
 					let unattributed: ExecutionObservation | undefined;
 					let writer: SessionWriter | undefined;
+					let resolveOwnership: (() => void) | undefined;
 					const failureDetail = (error: unknown) =>
 						`${errorMessage(error)}; process=${JSON.stringify({
 							stage,
@@ -2306,13 +2313,17 @@ export class LinuxProcessReuseBackend {
 							...request.args,
 						];
 						const processStarted = performance.now();
+						const ownershipSettled = Promise.withResolvers<void>();
+						resolveOwnership = ownershipSettled.resolve;
 						session.writers.add(
 							(writer = {
 								channel,
 								id: `${session.token}:${requestID}`,
 								owner: session.token,
+								order: ++sessionWriterSequence,
 								startedAt: Date.now(),
 								trace: { kind: "traced", tail },
+								ownershipReady: ownershipSettled.promise,
 								...(domain ? { pid: domain.pid } : {}),
 							}),
 						);
@@ -2445,10 +2456,21 @@ export class LinuxProcessReuseBackend {
 										if (name !== undefined) looked.set(name, Math.max(looked.get(name) ?? 0, at));
 									}
 									// A run brokered from its own tree, which its trace holds as a launcher, wrote on its behalf.
+									// Strictly order by writer creation sequence so an exec-replaced child (e.g. rustup -> cargo sharing one PID)
+									// never mistakes its own pre-exec launcher for a descendant.
 									const traced = new Set(observation.pids);
-									const children = sessionWriters(session).filter(
-										(other) => other !== own && other.pid !== undefined && traced.has(other.pid),
-									);
+									const isDescendant = (other: SessionWriter) =>
+										other.order > own.order && other.pid !== undefined && traced.has(other.pid);
+									const awaited = new Set<SessionWriter>([own]);
+									for (;;) {
+										const pendingChildren = sessionWriters(session).filter(
+											(other) => !awaited.has(other) && isDescendant(other) && other.ownershipReady !== undefined,
+										);
+										if (!pendingChildren.length) break;
+										for (const child of pendingChildren) awaited.add(child);
+										await Promise.allSettled(pendingChildren.map((child) => child.ownershipReady));
+									}
+									const children = sessionWriters(session).filter(isDescendant);
 									const descendants = (own.descendants = [
 										...new Set(children.flatMap((child) => [child, ...(child.descendants ?? [])])),
 									]);
@@ -2458,6 +2480,7 @@ export class LinuxProcessReuseBackend {
 											.flatMap(({ path: target }) => named(target) ?? [])
 											.map((name) => [name, looked.get(name) ?? own.endedAt!] as const),
 									);
+									ownershipSettled.resolve();
 									return writerOwnership(session, [own, ...descendants]);
 								});
 							const captures = [transaction.finish(ownership), observing] as const;
@@ -2473,7 +2496,13 @@ export class LinuxProcessReuseBackend {
 								throw error;
 							});
 							own.written ??= observation.written ?? [];
+							own.observed ??= new Map(
+								observation.paths
+									.flatMap(({ path: target }) => named(target) ?? [])
+									.map((name) => [name, own.endedAt!] as const),
+							);
 							own.external = observation.external ?? [];
+							ownershipSettled.resolve();
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
 								for (const reason of observation.incompleteReasons)
@@ -2712,7 +2741,7 @@ export class LinuxProcessReuseBackend {
 								await channel?.validate();
 								// A nested domain process's traced output omits stdout/stderr written by held-exec for replayed descendants.
 								const replayedDescendant =
-									Boolean(domain) && (own.descendants?.some((child) => child.trace.kind === "settled") ?? false);
+									Boolean(domain) && (own.descendants?.some((child) => child.replayed) ?? false);
 								if (!replayedDescendant) {
 									if (speculativeConfig().processReuse.persistCompletedCertificates)
 										await this.publishCompletedCertificate(input);
@@ -2763,6 +2792,7 @@ export class LinuxProcessReuseBackend {
 						this.setError(session, failureDetail(error), "bypasses");
 						return { kind: "bypass" };
 					} finally {
+						resolveOwnership?.();
 						releaseRunning?.();
 						await inputCheck;
 						const durationMs = Math.max(0, performance.now() - started);
@@ -4023,9 +4053,11 @@ async function captureDependencies(
 		incompleteReasons: [...incompleteReasons],
 	};
 }
-/** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself. */
+/** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
 function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWriter) {
-	const writers = sessionWriters(session).filter((writer) => writer !== self && writer.pid === pid);
+	const writers = sessionWriters(session).filter(
+		(writer) => writer !== self && writer.pid === pid && (!self || writer.order > self.order),
+	);
 	return writers.length && writers.every((writer) => writer.written)
 		? [
 				...new Set(
