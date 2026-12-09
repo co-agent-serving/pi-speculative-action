@@ -828,7 +828,7 @@ export class SelfSpeculationCoordinator {
 							},
 							options: {
 								...forkPayload(settings),
-								...(reusePrewarmed && probe.outputChunks === 0
+								...(reusePrewarmed && !state.forkContextCached
 									? { prewarm_wait_ms: Math.min(3500, settings.timeoutMs) }
 									: {}),
 							},
@@ -1386,19 +1386,10 @@ function cloneSerializable(value: unknown): unknown {
 function modelPayload(model: Model<Api>): Readonly<Record<string, unknown>> {
 	return { provider: model.provider, api: model.api, id: model.id };
 }
-const originOf = (value: string | undefined) =>
-	URL.canParse(value ?? "") ? new URL(value!).origin : undefined;
+const originOf = (value: string | undefined) => (URL.canParse(value ?? "") ? new URL(value!).origin : undefined);
 function decoderEvidenceContext(state: TurnState, tool: string, source: string) {
 	const { endpoint, actorProfile, draftFormat: format, draftBoundary: boundary } = state.settings;
-	return {
-		model: state.modelKey,
-		endpoint,
-		actorProfile,
-		format,
-		boundary,
-		tool,
-		source,
-	};
+	return { model: state.modelKey, endpoint, actorProfile, format, boundary, tool, source };
 }
 function actionEvidenceContext(state: TurnState, tool: string, source: string) {
 	return { model: state.modelKey, tool, source };
@@ -1417,9 +1408,7 @@ function parseVerificationOutcome(
 		const tokens = verificationTokenCounts(step);
 		const candidateIndex = verificationNumber(step, "candidate_index") ?? index;
 		const candidateID =
-			step.candidate_id === undefined || step.candidate_id === null
-				? undefined
-				: nonEmptyString(step.candidate_id);
+			step.candidate_id === undefined || step.candidate_id === null ? undefined : nonEmptyString(step.candidate_id);
 		if (step.candidate_id !== undefined && step.candidate_id !== null && !candidateID)
 			throw new Error("self-speculation verification candidate_id must be a non-empty string");
 		const candidateIDs = uniqueStrings([candidateID, ...array(step.candidate_ids)]);
@@ -1439,17 +1428,12 @@ function parseVerificationOutcome(
 	const stepAcceptedTokens = steps.reduce((total, step) => total + step.acceptedTokens, 0);
 	const stepRejectedTokens = steps.reduce((total, step) => total + step.rejectedTokens, 0);
 	const speculativeSteps = verificationNumber(verification, "num_spec_steps") ?? steps.length;
-	const tokens = verificationTokenCounts(verification, {
-		draftedTokens: stepDraftedTokens,
-		acceptedTokens: stepAcceptedTokens,
-	});
+	const tokens = verificationTokenCounts(verification, { draftedTokens: stepDraftedTokens, acceptedTokens: stepAcceptedTokens });
 	const { draftedTokens, acceptedTokens, rejectedTokens } = tokens;
 	if (
 		steps.length > 0 &&
-		(speculativeSteps !== steps.length ||
-			draftedTokens !== stepDraftedTokens ||
-			acceptedTokens !== stepAcceptedTokens ||
-			rejectedTokens !== stepRejectedTokens)
+		(speculativeSteps !== steps.length || draftedTokens !== stepDraftedTokens ||
+			acceptedTokens !== stepAcceptedTokens || rejectedTokens !== stepRejectedTokens)
 	)
 		throw new Error("self-speculation verification totals do not match its steps");
 	const unresolvedProposals = verificationNumber(verification, "unresolved_proposals") ?? 0;
@@ -1458,22 +1442,15 @@ function parseVerificationOutcome(
 		verificationNumber(verification, "mean_acceptance_length", false) ??
 		(speculativeSteps > 0 ? 1 + acceptedTokens / speculativeSteps : 1);
 	return Object.freeze({
-		requestID,
-		speculativeSteps,
-		...tokens,
+		requestID, speculativeSteps, ...tokens,
 		acceptanceRate: draftedTokens > 0 ? acceptedTokens / draftedTokens : 0,
-		meanAcceptanceLength,
-		unresolvedProposals,
-		unresolvedDraftTokens,
+		meanAcceptanceLength, unresolvedProposals, unresolvedDraftTokens,
 		steps: Object.freeze(steps),
 	});
 }
 function verificationTokenCounts(
 	value: Readonly<Record<string, unknown>>,
-	totals?: {
-		draftedTokens: number;
-		acceptedTokens: number;
-	},
+	totals?: { draftedTokens: number; acceptedTokens: number },
 ) {
 	const draftedTokens = totals
 		? (verificationNumber(value, "num_draft_tokens") ?? totals.draftedTokens)
@@ -1488,11 +1465,7 @@ function verificationTokenCounts(
 		throw new Error(`self-speculation verification ${totals ? "" : "step "}token counts are inconsistent`);
 	return { draftedTokens, acceptedTokens, rejectedTokens };
 }
-function verificationNumber(
-	record: Readonly<Record<string, unknown>>,
-	field: string,
-	integer = true,
-): number | undefined {
+function verificationNumber(record: Readonly<Record<string, unknown>>, field: string, integer = true): number | undefined {
 	const value = record[field];
 	if (value === undefined || value === null) return undefined;
 	if (!isFiniteNumber(value) || value < 0)
@@ -1501,11 +1474,7 @@ function verificationNumber(
 		throw new Error(`self-speculation verification ${field} must be an integer`);
 	return value;
 }
-function requiredVerificationInteger(
-	value: Readonly<Record<string, unknown>>,
-	field: string,
-	positive = false,
-): number {
+function requiredVerificationInteger(value: Readonly<Record<string, unknown>>, field: string, positive = false): number {
 	const number = verificationNumber(value, field);
 	if (number === undefined || (positive && number === 0))
 		throw new Error(`self-speculation verification ${field} must be ${positive ? "positive" : "present"}`);
@@ -1515,42 +1484,25 @@ export function httpEndpoint(value: unknown, fallback: string): string {
 	const selected = nonEmptyString(value);
 	try {
 		const url = new URL(selected ?? "");
-		return /^https?:\/\//i.test(selected!) &&
-			url.hostname &&
-			!url.search &&
-			!url.hash &&
-			!url.username &&
-			!url.password &&
-			!/[\s\\]/.test(selected!)
+		return /^https?:\/\//i.test(selected!) && url.hostname && !url.search && !url.hash &&
+			!url.username && !url.password && !/[\s\\]/.test(selected!)
 			? selected!.replace(/\/+$/u, "")
 			: fallback;
 	} catch {
 		return fallback;
 	}
 }
-function controlPlaneKey(settings: SelfSpeculationSettings): string {
-	return JSON.stringify([settings.endpoint, settings.capabilitiesPath, settings.apiKeyEnv]);
-}
+const controlPlaneKey = (s: SelfSpeculationSettings): string => JSON.stringify([s.endpoint, s.capabilitiesPath, s.apiKeyEnv]);
 export function httpPath(value: unknown, fallback: string): string {
 	const selected = nonEmptyString(value);
 	return selected && /^\/(?!\/)[^\s\\]*$/.test(selected) ? selected : fallback;
 }
-function requiresForkLogprobs(settings: SelfSpeculationSettings): boolean {
-	return (
-		settings.requireLogprobs ||
-		((settings.forkTransport === "provider" || settings.forkActionEnabled) &&
-			settings.forkActionMinConfidence > 0)
-	);
-}
-function nonEmptyString(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-function array(value: unknown): readonly unknown[] {
-	return Array.isArray(value) ? value : [];
-}
-function actionIdentity(key: string): string {
-	return `action:${hash("sha256", key)}`;
-}
+const requiresForkLogprobs = (s: SelfSpeculationSettings): boolean =>
+	s.requireLogprobs || ((s.forkTransport === "provider" || s.forkActionEnabled) && s.forkActionMinConfidence > 0);
+const nonEmptyString = (value: unknown): string | undefined =>
+	typeof value === "string" && value.trim() ? value.trim() : undefined;
+const array = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);
+const actionIdentity = (key: string): string => `action:${hash("sha256", key)}`;
 function parsedSidecarActionCall(value: unknown, fallbackIndex: number) {
 	const call = record(value);
 	const tool = nonEmptyString(call?.name);
@@ -1559,23 +1511,9 @@ function parsedSidecarActionCall(value: unknown, fallbackIndex: number) {
 	const index = isSafeCount(call?.index) ? call.index : fallbackIndex;
 	const callID = nonEmptyString(call?.call_id);
 	const format = nonEmptyString(call?.format);
-	return {
-		index,
-		...(callID ? { callID } : {}),
-		...(format ? { format } : {}),
-		tool,
-		input: structuredClone(input),
-	};
+	return { index, ...(callID ? { callID } : {}), ...(format ? { format } : {}), tool, input };
 }
-function sidecarActionBatchID(fingerprint: string): string {
-	return `fork:${hash("sha256", fingerprint).slice(0, 32)}`;
-}
-function uniqueStrings(value: unknown): string[] {
-	return [
-		...new Set(
-			array(value)
-				.map(nonEmptyString)
-				.filter((item): item is string => item !== undefined),
-		),
-	];
-}
+const sidecarActionBatchID = (fingerprint: string): string => `fork:${hash("sha256", fingerprint).slice(0, 32)}`;
+const uniqueStrings = (value: unknown): string[] => [
+	...new Set(array(value).map(nonEmptyString).filter((item): item is string => item !== undefined)),
+];
