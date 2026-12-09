@@ -2071,9 +2071,11 @@ type ResourceEvent = {
 type ResourceWatcher = Pick<FSWatcher, "close"> & {
 	readonly settle?: () => Promise<void>;
 };
+const WATCH_SCAN_YIELD_INTERVAL = 64;
 /** Linux's recursive Node watcher performs ordinary stat/readdir calls. Install
- * nonrecursive inode watches through the read view instead, and rescan renamed
- * subtrees through one fresh view. Symbolic links are covered by their parent. */
+ * nonrecursive inode watches on directories (and multi-hardlink files) through
+ * the read view instead, and rescan renamed subtrees through one fresh view.
+ * Single-link regular files and symlinks are covered by their parent directory. */
 async function watchReadonlyFilesystem(
 	root: string,
 	changed: (target: string, type: "change" | "rename") => void,
@@ -2109,10 +2111,15 @@ async function watchReadonlyFilesystem(
 				dirty.clear();
 				await using filesystem = await openFilesystemReadView();
 				const sourceRoot = await filesystem.realpath(root);
+				let scanned = 0;
 				for (const subtree of roots) {
 					const seen = new Set<string>();
 					const paths = [subtree];
 					for (let cursor = 0; cursor < paths.length && !stopped; cursor++) {
+						if (scanned > 0 && scanned % WATCH_SCAN_YIELD_INTERVAL === 0)
+							await new Promise<void>((resolve) => setImmediate(resolve));
+						if (stopped) break;
+						scanned++;
 						const target = paths[cursor];
 						let descriptor: number | undefined;
 						try {
@@ -2121,23 +2128,27 @@ async function watchReadonlyFilesystem(
 							if (stat.isSymbolicLink()) continue;
 							if (!containsFilesystemPath(sourceRoot, readlinkSync(`/proc/self/fd/${descriptor}`)))
 								throw new Error("filesystem watcher directory escaped its root");
-							seen.add(target);
-							const identity = `${stat.dev}:${stat.ino}`;
-							const prior = watched.get(target);
 							const directory = stat.isDirectory();
-							if (prior?.identity !== identity) {
-								prior?.watcher.close();
-								const watcher = watch(`/proc/self/fd/${descriptor}`, (event, filename) => {
-									if (stopped) return;
-									changed(directory && filename ? path.join(target, filename.toString()) : target, event);
-									if (event === "rename") {
-										changed(target, event);
-										dirty.add(directory ? target : path.dirname(target));
-										void refresh().catch(fail);
-									}
-								});
-								watcher.on("error", fail);
-								watched.set(target, { watcher, identity });
+							// Directory watches already report modify/attrib/rename on single-link regular files.
+							if (directory || stat.nlink > 1n) {
+								seen.add(target);
+								const identity = `${stat.dev}:${stat.ino}`;
+								const prior = watched.get(target);
+								if (prior?.identity !== identity) {
+									prior?.watcher.close();
+									const watcher = watch(`/proc/self/fd/${descriptor}`, (event, filename) => {
+										if (stopped) return;
+										const entryPath = directory && filename ? path.join(target, filename.toString()) : target;
+										changed(entryPath, event);
+										if (event === "rename") {
+											changed(target, event);
+											dirty.add(directory ? (filename ? entryPath : target) : path.dirname(target));
+											void refresh().catch(fail);
+										}
+									});
+									watcher.on("error", fail);
+									watched.set(target, { watcher, identity });
+								}
 							}
 							if (directory)
 								for (const { name } of await readFilesystemDirectory(target, filesystem))

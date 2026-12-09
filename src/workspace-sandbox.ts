@@ -2200,7 +2200,8 @@ export class WorkspaceSandboxService {
 								!change.object &&
 								change.after !== undefined
 							) {
-								staged.set(change, await stageAtomicWrite(change.after, change.afterMode, change.root));
+								const stagingDir = change.before !== undefined ? path.dirname(change.target) : change.root;
+								staged.set(change, await stageAtomicWrite(change.after, change.afterMode, stagingDir));
 							}
 						});
 						await restoreModifiedTimes(
@@ -2222,7 +2223,8 @@ export class WorkspaceSandboxService {
 								)
 									continue;
 								const source = reference.before ? reference.path : staged.get(group.source)!;
-								const temporary = path.join(change.root, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
+								const linkDir = change.before !== undefined ? path.dirname(change.target) : change.root;
+								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 								if (reference.before) nativeStarted = true;
 								await link(source, temporary);
 								staged.set(change, temporary);

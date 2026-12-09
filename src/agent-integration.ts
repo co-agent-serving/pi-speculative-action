@@ -925,6 +925,7 @@ function assembleAgentExecutionHost(
 						return tool.execute(callID, call.input, signal);
 					};
 					try {
+						const observedSteps: typeof dependencies = [];
 						const result = await executionGateway.executeAuthoritative(
 							operation,
 							() =>
@@ -934,13 +935,14 @@ function assembleAgentExecutionHost(
 									invoke,
 									(bindings, steps) => {
 										remember(action, tool, bindings);
-										if (steps) dependencies.push(...steps);
+										if (steps) observedSteps.push(...steps);
 									},
 									currentSettings.prepareObservedOperations,
 									resources.inputs,
 									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled },
 								),
 							{
+								computationDependencies: () => observedSteps,
 								settled: (receipt) => {
 									dependencies.push({ computation: receipt.toolExecution, shared: [receipt.toolExecution] });
 								},
@@ -1274,15 +1276,6 @@ function assembleAgentExecutionHost(
 		turns.set(turnID, turn);
 		controllers.set(turn, controller);
 		turnSequences.set(turn, sequenceAtStart);
-		if (settings.enabled && settings.reuseEnabled !== false && startInput.tools.length)
-			void pending
-				.track(
-					executionGateway.prewarm(
-						options.cwd,
-						startInput.tools.map((tool) => tool.name),
-					),
-				)
-				.catch(() => {});
 		await subscriptions.publish("turn_started", {
 			startInput,
 			data,
@@ -1297,6 +1290,22 @@ function assembleAgentExecutionHost(
 		});
 		for (const generator of generators)
 			void pending.track(Promise.resolve(generator.start(turn))).catch(() => {});
+		if (settings.enabled && settings.reuseEnabled !== false && startInput.tools.length) {
+			const toolNames = startInput.tools.map((tool) => tool.name);
+			void pending
+				.track(
+					new Promise<void>((resolve) => {
+						setImmediate(() => {
+							if (closed || signal?.aborted) {
+								resolve();
+								return;
+							}
+							void executionGateway.prewarm(options.cwd, toolNames).then(resolve, () => resolve());
+						});
+					}),
+				)
+				.catch(() => {});
+		}
 	};
 	let workspaceCursor: import("./resource-version.ts").ResourceVersionToken | undefined;
 	let maintenance = Promise.resolve();

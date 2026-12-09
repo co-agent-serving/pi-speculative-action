@@ -692,7 +692,6 @@ async function installController(
 		readonly timer: ReturnType<typeof setTimeout>;
 		readonly detach?: () => void;
 	};
-	const PROCESS_STREAM_PREVIEW_DEFER_MS = 350;
 	let pendingProcessPreviews: PendingProcessPreview[] = [];
 	const cancelPendingPreview = (item: PendingProcessPreview) => {
 		clearTimeout(item.timer);
@@ -840,8 +839,12 @@ async function installController(
 					nextContext.signal,
 				);
 				if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback) {
-					processBackend.prewarm();
-					workspaceSandbox.prewarm(nextContext.cwd);
+					const prewarmCwd = nextContext.cwd;
+					setImmediate(() => {
+						if (lifecycle.sealed) return;
+						processBackend.prewarm();
+						workspaceSandbox.prewarm(prewarmCwd);
+					});
 				}
 			} catch {
 				// Speculation is optional; the actor request remains authoritative.
@@ -874,7 +877,7 @@ async function installController(
 						pendingProcessPreviews.splice(index, 1);
 						entry.detach?.();
 						submitPreviewNow(tool, callID, input, signal);
-					}, PROCESS_STREAM_PREVIEW_DEFER_MS),
+					}, speculativeConfig().runtime.streamPreviewDeferMs),
 					detach: signal
 						? (() => {
 								const onAbort = () => {
@@ -1306,8 +1309,8 @@ function sourceSummary(settings: EffectiveSpeculativeActionSettings): string {
 	return sources || "No source enabled";
 }
 function formatDrafterBudgetStatus(snapshot: ActionDrafterBudgetSnapshot): string {
-	const { budget, observations } = snapshot;
-	return `Action Drafter usage: ${budget.requests} requests, ${budget.reportedTokens} reported tokens, ${budget.unreportedRequests} requests without usage\nPrivate observations: ${observations.forecasted} forecasted, ${observations.matched}/${observations.compared} exact matches against completed speculative results`;
+	const { budget } = snapshot;
+	return `Action Drafter usage: ${budget.requests} requests, ${budget.reportedTokens} reported tokens, ${budget.unreportedRequests} requests without usage`;
 }
 const FORK_TRANSPORT_LABELS: Readonly<Record<SelfSpeculationSettings["forkTransport"], string>> = {
 	provider: "Provider-integrated",

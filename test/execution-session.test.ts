@@ -3,7 +3,7 @@ import { aborted, promisify } from "node:util";
 import { cp, link, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { fauxText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxText, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { SpeculativeConfiguration } from "../src/config-schema.ts";
@@ -607,52 +607,8 @@ test("session close awaits async or rejecting release before close and drains so
 	}
 });
 
-test("issues both Drafter calls before a slow scope reply and continues from their ready results", async () => {
-	const classify = Promise.withResolvers<void>();
-	const entered = Promise.withResolvers<void>();
-	const calls: unknown[] = [];
-	let forecasts = 0, continuations = 0;
-	const host = systemHost("/virtual", [createReadTool("/virtual")], {
-		executionSession: {
-			speculate(call) {
-				calls.push(call.input.path);
-				const runID = String(call.input.path);
-				return { runID, completion: Promise.resolve(okCompletion(runID, "done")) };
-			},
-			execute: async () => { throw new Error("unexpected Actor call"); },
-			release() {}, async flush() {}, async close() {},
-		},
-		getSettings: () => ({ enabled: true, drafterEnabled: true, candidateLimit: 1, drafterMaxDepth: 1 }),
-		complete: async (_model, context) => {
-			const privateTool = context.tools?.[0]?.name;
-			if (privateTool === "speculative_continuations") {
-				entered.resolve();
-				await classify.promise;
-				return toolUse(privateTool, { scopes: [["a"], ["b"]] });
-			}
-			if (privateTool === "speculative_observations") forecasts++;
-			if (context.messages.some((m) => m.role === "toolResult")) {
-				continuations++;
-				return fauxAssistantMessage("complete");
-			}
-			return fauxAssistantMessage(["a", "b"].map((id) => fauxToolCall("read", { path: id }, { id })));
-		},
-	});
-	try {
-		await host.start("turn");
-		await entered.promise;
-		expect(calls).toEqual(["a", "b"]);
-		classify.resolve();
-		await expect.poll(() => continuations).toBe(2);
-		expect(forecasts).toBe(0);
-	} finally {
-		classify.resolve();
-		await host.dispose();
-	}
-});
-
-test("a five-method session drives all call generators and streaming preview, including Drafter correction", async () => {
-	const calls = new Map<string, string>(), releases = new Set<string>();
+test("a five-method session drives all call generators and streaming preview, including Drafter continuation", async () => {
+	const calls = new Map<string, string>();
 	const root = Promise.withResolvers<RunCompletion<ToolSettlement>>();
 	const session: ExecutionSession<ToolSettlement> = {
 		speculate(call, opts = {}) {
@@ -666,7 +622,7 @@ test("a five-method session drives all call generators and streaming preview, in
 			output: output(String(call.input.path)), served: true, reuseKind: "exact" as const,
 			producerRunID: [...calls].find(([, p]) => p === call.input.path)?.[0], toolExecution: interval(),
 		})),
-		release: (id) => { releases.add(id); }, flush: vi.fn(async () => {}), close: vi.fn(async () => {}),
+		release: () => {}, flush: vi.fn(async () => {}), close: vi.fn(async () => {}),
 	};
 	const fork = createActorForkPlanSource();
 	const policy = { ...PATTERN_AWARE_DEFAULTS, enabled: true, maxFutureGap: 0, maxContextLength: 1, multiStepEnabled: false };
@@ -686,12 +642,10 @@ test("a five-method session drives all call generators and streaming preview, in
 			selfSpeculation: { enabled: true, forkEnabled: true, forkActionEnabled: true, forkTransport: "sidecar" },
 		}),
 		complete: async (_model, context) => {
-			if (context.tools?.[0]?.name === "speculative_observations")
-				return toolUse("speculative_observations", { results: [{ callID: "r", isError: false, content: [fauxText("guess")] }] });
 			const fact = context.messages.findLast((m) => m.role === "toolResult");
 			if (!fact) return toolUse("read", { path: "root" }, { id: "r" });
 			if (fact.role !== "toolResult" || fact.toolCallId !== "r") return fauxAssistantMessage("done");
-			return toolUse("read", { path: fact.content[0]?.type === "text" && fact.content[0].text === "guess" ? "wrong" : "correct" });
+			return toolUse("read", { path: "correct" });
 		},
 	}, {}, "live");
 	try {
@@ -699,14 +653,12 @@ test("a five-method session drives all call generators and streaming preview, in
 		await host.start("turn");
 		fork.publish("turn", [{ id: "fork", calls: [{ id: "forked", index: 0, tool: "read", input: { path: "sidecar" } }] }]);
 		await host.preview("read", { path: "stream" });
-		await expect.poll(() => [...calls.values()]).toEqual(expect.arrayContaining(["wrong", "sidecar", "stream", "learned.txt"]));
+		await expect.poll(() => [...calls.values()]).toEqual(expect.arrayContaining(["root", "sidecar", "stream", "learned.txt"]));
 		const rootID = [...calls].find(([, p]) => p === "root")![0];
 		root.resolve(okCompletion(rootID, "actual"));
 		await expect.poll(() => [...calls.values()]).toContain("correct");
-		expect(releases.has([...calls].find(([, p]) => p === "wrong")![0])).toBe(true);
 		await host.execute("read", { path: "learned.txt" });
 		expect(credit).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ match: expect.objectContaining({ matched: true }) }), true);
-		expect(host.drafter.observations).toEqual({ forecasted: 1, compared: 1, matched: 0 });
 	} finally {
 		root.resolve({ status: "cancelled", reason: "closed" });
 		await host.dispose();
@@ -867,7 +819,6 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 			actorForkPlanSource: fork,
 			executionWorlds: [sandbox.createExecutionWorld(), resourceWorld()],
 			complete: async (_model, context) => {
-				if (context.tools?.[0]?.name === "speculative_observations") return fauxAssistantMessage("wait");
 				const results = context.messages.filter((m) => m.role === "toolResult");
 				if (!results.length) return toolUse("write", { path: "dep.txt", content: "chained\n" }, { id: "dw" });
 				if (results.length === 1) return toolUse("read", { path: "dep.txt" }, { id: "dr" });

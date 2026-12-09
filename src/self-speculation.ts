@@ -132,7 +132,6 @@ export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 });
 const REASONING_PARAGRAPH_BREAK = /\n[ \t]*\n/;
 const FORK_PROBING_POLICY = Object.freeze({
-	maxBackoffMultiplier: 3,
 	paragraphBreakTailPadding: 4,
 	batchIdHashLength: 32,
 	prewarmWaitMaxMs: 3500,
@@ -271,10 +270,7 @@ export class ActorForkPlanSource {
 		if (event.type === "thinking_end") {
 			if (pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed) {
 				pending.boundaryReady = true;
-				if (
-					pending.phase === "probing" &&
-					pending.outputChunks - pending.lastProbeOutputChunks >= pending.schedule.retryStreamUpdates
-				) {
+				if (pending.phase === "probing") {
 					pending.probeController?.abort();
 					pending.probeController = undefined;
 					pending.phase = "ready";
@@ -344,8 +340,7 @@ export class ActorForkPlanSource {
 			pending.boundaryReady = false;
 			pending.boundaryProbed = true;
 		}
-		const backoff = Math.min(FORK_PROBING_POLICY.maxBackoffMultiplier, 2 ** pending.attempts);
-		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates * backoff;
+		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates;
 		pending.attempts++;
 		return {
 			attempt: pending.attempts,

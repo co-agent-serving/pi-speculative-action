@@ -7,7 +7,7 @@ type ReadonlyConfig<Value> = Value extends object
 export type SpeculativeConfig = ReadonlyConfig<typeof DEFAULT_SPECULATIVE_CONFIG>;
 export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	drafter: {
-		drafterMaxDepth: 3,
+		drafterMaxDepth: 1,
 		drafterDeterministicCandidates: 1,
 		drafterTemperatureMin: 0.7,
 		drafterTemperatureMax: 0.7,
@@ -63,7 +63,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		forkTemperature: 0,
 		forkMaxAttempts: 8,
 		forkMaxCalls: 1,
-		forkMaxTokens: 256,
+		forkMaxTokens: 512,
 		forkInitialStreamUpdates: 0,
 		forkRetryStreamUpdates: 12,
 		forkBoundaryStreamUpdates: 1,
@@ -275,6 +275,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		exclusiveJoinWaitMinHeadStartMs: 40,
 		exclusiveJoinWaitBaseMs: 250,
 		exclusiveJoinWaitMaxMs: 2000,
+		streamPreviewDeferMs: 350,
 		logCharacters: 120,
 		sourceFailureCharacters: 200,
 	},

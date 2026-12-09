@@ -8,7 +8,7 @@ import type {
 	SimpleStreamOptions,
 	ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { clampThinkingLevel, fauxAssistantMessage, Type, validateToolArguments } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { ActionKey } from "./action-semantics.ts";
 import type { DrafterModelOptions } from "./agent-integration.ts";
 import type { CallGenerator, CompletedCall, GeneratedCall, GeneratorTurn } from "./call-generators.ts";
@@ -21,17 +21,14 @@ import {
 	normalizeDrafterRequestSettings,
 } from "./config-schema.ts";
 import type { ToolSettlement } from "./execution-world.ts";
-import { canonicalToolObservation, toolObservationContract } from "./execution-world.ts";
+import { canonicalToolObservation } from "./execution-world.ts";
 import { BoundedRecencyMap, immutableSnapshot, stableValueHash } from "./primitives.ts";
 import { coversDrafterRoot, type PatternPlanSourceController } from "./pattern-plan-source.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 import { predictionLearning, SourceRequestSuppressed } from "./settlement.ts";
 const DRAFTER_POLICY = Object.freeze({
-	latencyEwmaPrevWeight: 0.7,
 	maxOutputTokens: 1024,
-	continuationsPerDepth: 2,
-	minContinuationProbability: 0.2,
-	maxObsWaitMs: 1500,
+	minContinuationProbability: 0.25,
 	maxPrivateObsChars: 4096,
 	truncateHeadFraction: 0.75,
 });
@@ -104,9 +101,6 @@ interface DrafterBatch {
 	readonly key: string;
 	readonly budgetPolicy: DrafterRequestSettings;
 }
-interface DrafterPlanFeedback extends DrafterBatch {
-	readonly message: AssistantMessage;
-}
 interface DrafterObservation {
 	readonly message: ToolResultMessage;
 	readonly key: string;
@@ -118,11 +112,6 @@ interface DrafterCall {
 }
 export interface DrafterPlanSnapshot {
 	readonly budget: DrafterBudgetSnapshot;
-	readonly observations: {
-		readonly forecasted: number;
-		readonly compared: number;
-		readonly matched: number;
-	};
 }
 export function createDrafterPlanSource(
 	input: DrafterModelOptions & {
@@ -131,23 +120,14 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<(DrafterBatch & { skipRoot: boolean }) | undefined>>();
-	const turnState = new WeakMap<GeneratorTurn, { continuations: number; continued: Set<string> }>();
+	const turnState = new WeakMap<GeneratorTurn, { rootContinuations: number; peerContinuations: number; continued: Set<string> }>();
 	const stateFor = (turn: GeneratorTurn) => {
 		let state = turnState.get(turn);
-		if (!state) turnState.set(turn, (state = { continuations: 0, continued: new Set() }));
+		if (!state) turnState.set(turn, (state = { rootContinuations: 0, peerContinuations: 0, continued: new Set() }));
 		return state;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
-	const observations = { forecasted: 0, compared: 0, matched: 0 };
-	const latencies = new BoundedRecencyMap<string, number>(speculativeConfig().prediction.calibrationBuckets);
-	const latencyKey = (batch: DrafterBatch, tool?: string) =>
-		JSON.stringify([batch.model.provider, batch.model.baseUrl, batch.model.id, tool ?? null]);
-	const recordLatency = (key: string, ms: number) => {
-		const prev = latencies.get(key);
-		const prevWeight = DRAFTER_POLICY.latencyEwmaPrevWeight;
-		latencies.set(key, prev === undefined ? ms : prev * prevWeight + ms * (1 - prevWeight));
-	};
-	// Separate Beta(1, 1) estimates over the latest 32 eligible outcomes per model, depth class, and tool contract.
+	// Separate Beta(1, 1) estimates over the latest 32 eligible outcomes per model, depth class, and tool.
 	const calibration = new BoundedRecencyMap<
 		string,
 		{
@@ -155,11 +135,9 @@ export function createDrafterPlanSource(
 			adoptions: number[];
 		}
 	>(speculativeConfig().prediction.calibrationBuckets);
-	const obsCalibration = new BoundedRecencyMap<string, number[]>(speculativeConfig().prediction.calibrationBuckets);
-	const scopeCalibration = new BoundedRecencyMap<string, number[]>(speculativeConfig().prediction.calibrationBuckets);
 	const peerCalibration = new BoundedRecencyMap<string, number[]>(speculativeConfig().prediction.calibrationBuckets);
 	const calibrationKey = (batch: DrafterBatch, tool: string, depth = 0) =>
-		JSON.stringify([batch.key, tool, depth > 0 ? 1 : 0]);
+		JSON.stringify([batch.model.id, tool, depth > 0 ? 1 : 0]);
 	const probability = (samples: readonly number[] = []) =>
 		(samples.reduce((sum, value) => sum + value, 0) +
 			speculativeConfig().prediction.calibrationSuccessPrior) /
@@ -185,7 +163,6 @@ export function createDrafterPlanSource(
 		const forced = !options.reasoning && force
 			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force) }
 			: {};
-		const started = performance.now();
 		const response = await waitForCompletion(
 			budget.run({ model: batch.model, context, options: { ...options, ...forced, signal }, complete: input.complete })
 				.then((message) => {
@@ -198,7 +175,6 @@ export function createDrafterPlanSource(
 			signal,
 		);
 		if (response.status !== "completed") return;
-		if (response.value) recordLatency(latencyKey(batch), performance.now() - started);
 		return response.value;
 	};
 	const prepare = (turn: GeneratorTurn) => {
@@ -351,38 +327,26 @@ export function createDrafterPlanSource(
 				if (!member.issued) return;
 				const result = await member.issued.run.completion;
 				if (result.status !== "completed") return;
-				recordLatency(latencyKey(batch, member.call.name), performance.now() - member.started);
 				member.result = privateObservation(member.call, result.output, member.action);
 				return { ...member.issued, output: result.output };
 			});
 			void Promise.all(results).then((peers) => {
 				if (!signal.aborted && peers.every((p): p is CompletedCall => !!p)) turn.peers("drafter", peers);
 			});
-			const maxContinuations = batch.budgetPolicy.drafterMaxDepth * DRAFTER_POLICY.continuationsPerDepth;
+			const maxContinuations = batch.budgetPolicy.drafterMaxDepth;
 			const tState = stateFor(turn);
-			if (allowCascade && depth < batch.budgetPolicy.drafterMaxDepth && tState.continuations < maxContinuations) {
-				let scopes = [calls.map((call) => call.id)];
-				if (
-					depth === 0 &&
-					calls.length > 1 &&
-					members.some((m) => m.issued) &&
-					probability(scopeCalibration.get(latencyKey(batch))) >= DRAFTER_POLICY.minContinuationProbability
-				) {
-					const context = scopeContext(batch, message, calls);
-					const reply = await completeRequest(batch, context, signal, report, CONTINUATION_TOOL).catch(() => undefined);
-					const args = privateToolArguments(reply, context);
-					if (reply) observe(scopeCalibration.getOrCreate(latencyKey(batch), () => []), Number(!!args));
-					if (args) scopes = args.scopes as string[][];
-				}
-				if (signal.aborted) return members.filter((m) => m.issued).length;
-				for (const ids of new Map(scopes.map((ids) => [JSON.stringify([...ids].sort()), ids])).values()) {
-					const visible = members.filter((m) => ids.includes(m.call.id));
-					if (!visible.length || visible.some((m) => !m.issued)) continue;
-					const nextPathProb = pathProbability * Math.max(...visible.map((m) => m.stepProb));
-					if (nextPathProb < DRAFTER_POLICY.minContinuationProbability) continue;
-					const reconcile = async () => {
+			if (
+				allowCascade &&
+				depth < batch.budgetPolicy.drafterMaxDepth &&
+				tState.rootContinuations < maxContinuations &&
+				members.length > 0 &&
+				members.every((m) => m.issued)
+			) {
+				const nextPathProb = pathProbability * Math.max(...members.map((m) => m.stepProb));
+				if (nextPathProb >= DRAFTER_POLICY.minContinuationProbability) {
+					const continueAfterActual = async () => {
 						const parentMismatch = new AbortController();
-						for (const m of visible) {
+						for (const m of members) {
 							if (m.mismatched) parentMismatch.abort();
 							else {
 								const prev = m.onMismatch;
@@ -396,158 +360,32 @@ export function createDrafterPlanSource(
 							depth === 0 && turn.continuationSignal
 								? AbortSignal.any([turn.continuationSignal, parentMismatch.signal])
 								: signal;
-						const actual = Promise.all(visible.map((m) => results[members.indexOf(m)]!));
-						const forecasts = new Map<string, DrafterObservation>();
-						// Never spend a forecast round trip (2 * modelMs) if the real tool finishes sooner.
-						const missing = visible.filter((m) => !m.result);
-						const modelMs = latencies.get(latencyKey(batch)) ?? 0;
-						const waitMs = missing.length && modelMs > 0 ? Math.min(modelMs * 2, DRAFTER_POLICY.maxObsWaitMs) : 0;
-						if (waitMs > 0) await waitForCompletion(actual, contSignal, waitMs);
-						if (contSignal.aborted) return;
-						const pending = visible.filter((m) => !m.result);
-						const guessed = new AbortController();
-						const suffixSignal = AbortSignal.any([contSignal, guessed.signal]);
-						const suffix = async (
-							observed: ReadonlyMap<string, DrafterObservation>,
-							suffixSignal: AbortSignal,
-							replace = false,
-						) => {
-							const contKey = stableValueHash(
-								visible.map((m) => [m.action?.key ?? m.call.name, observed.get(m.call.id)?.key ?? ""]),
-							);
-							if (tState.continued.has(contKey) || (!replace && tState.continuations >= maxContinuations)) return;
-							tState.continued.add(contKey);
-							if (!replace) tState.continuations++;
-							// A private write is a state dependency even when its model observation was withheld.
-							const context = continuationContext(
-								batch.context,
-								message,
-								members.map(
-									(m) =>
-										(ids.includes(m.call.id) && observed.get(m.call.id)?.message) ||
-										privateObservation(m.call, {
-											result: {
-												content: [
-													{ type: "text", text: "Observation withheld from this continuation branch." },
-												],
-												details: {},
-											},
-											isError: false,
-										}).message,
-								),
-							);
-							await draft(
-								turn,
-								{ ...batch, context },
-								suffixSignal,
-								group + "/" + ids.join(",") + "/" + depth,
-								depth + 1,
-								previousWrite ?? after,
-								undefined,
-								nextPathProb,
-							);
-						};
-						let forecasted = false;
-						const compared = new Set<string>();
-						let mismatch = false;
-						const compare = (member: DrafterCall) => {
-							const predicted = forecasts.get(member.call.id);
-							if (!predicted || !member.result || compared.has(member.call.id)) return;
-							compared.add(member.call.id);
-							observations.compared++;
-							const matched = member.result.key === predicted.key;
-							observe(obsCalibration.getOrCreate(latencyKey(batch, member.call.name), () => []), Number(matched));
-							if (matched) observations.matched++;
-							else {
-								mismatch = true;
-								guessed.abort();
-							}
-						};
-						const canForecast =
-							pending.length > 0 &&
-							tState.continuations < maxContinuations &&
-							pending.every(
-								(m) =>
-									probability(obsCalibration.get(latencyKey(batch, m.call.name))) >=
-									DRAFTER_POLICY.minContinuationProbability,
-							);
-						if (canForecast) {
-							const stopForecast = new AbortController();
-							void actual.then(() => {
-								if (!forecasted && !stopForecast.signal.aborted) {
-									for (const m of pending)
-										observe(obsCalibration.getOrCreate(latencyKey(batch, m.call.name), () => []), 0);
-									stopForecast.abort(new SourceRequestSuppressed({ stage: "source", code: "actual_result_ready" }));
-								}
-							});
-							await turn.request(
-								"drafter",
-								"observation",
-								AbortSignal.any([contSignal, stopForecast.signal]),
-								async (observationSignal, report) => {
-									const context = observationContext(
-										{ ...batch, message },
-										pending,
-										visible.flatMap((m) => (m.result ? [m.result.message] : [])),
-									);
-									const reply = await completeRequest(
-										batch,
-										context,
-										observationSignal,
-										report,
-										OBSERVATION_TOOL,
-									);
-									const values = privateToolArguments(reply, context)?.results as
-										| (Pick<ToolResultMessage, "content" | "isError"> & {
-												callID: string;
-												exitCode?: number;
-										  })[]
-										| undefined;
-									if (!values || new Set(values.map((v) => v.callID)).size !== pending.length) {
-										if (reply)
-											for (const m of pending)
-												observe(obsCalibration.getOrCreate(latencyKey(batch, m.call.name), () => []), 0);
-										return 0;
-									}
-									for (const m of visible) {
-										const value = values.find((v) => v.callID === m.call.id);
-										if (value) {
-											forecasts.set(
-												m.call.id,
-												privateObservation(
-													m.call,
-													{
-														result: { content: value.content, details: {} },
-														isError: value.isError,
-														exitCode: value.exitCode,
-													},
-													m.action,
-												),
-											);
-											observations.forecasted++;
-										} else if (m.result) forecasts.set(m.call.id, m.result);
-									}
-									if (forecasts.size !== visible.length || contSignal.aborted) return 0;
-									forecasted = true;
-									for (const m of pending) {
-										compare(m);
-										void results[members.indexOf(m)]!.then(() => compare(m));
-									}
-									if (mismatch) return 0;
-									void suffix(forecasts, suffixSignal).catch(() => {});
-									return values.length;
-								},
-							);
-						}
-						const settled = await actual;
-						if (contSignal.aborted || settled.some((v) => !v)) {
-							guessed.abort();
-							return;
-						}
-						if (!forecasted || mismatch)
-							await suffix(new Map(visible.map((m) => [m.call.id, m.result!])), contSignal, forecasted && mismatch);
+						const settled = await Promise.all(results);
+						if (contSignal.aborted || settled.some((v) => !v)) return;
+						const contKey = stableValueHash(
+							members.map((m) => [m.action?.key ?? m.call.name, m.result?.key ?? ""]),
+						);
+						if (tState.continued.has(contKey) || tState.rootContinuations >= maxContinuations) return;
+						tState.continued.add(contKey);
+						tState.rootContinuations++;
+						const context = continuationContext(
+							batch.context,
+							message,
+							members.map((m) => m.result!.message),
+						);
+						await draft(
+							turn,
+							{ ...batch, context },
+							contSignal,
+							group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
+							depth + 1,
+							previousWrite ?? after,
+							undefined,
+							nextPathProb,
+							false,
+						);
 					};
-					void reconcile().catch(() => {});
+					void continueAfterActual().catch(() => {});
 				}
 			}
 			return members.filter((m) => m.issued).length;
@@ -582,6 +420,8 @@ export function createDrafterPlanSource(
 							if (!controller.signal.aborted && speculativeConfig().prediction.concurrentProposalPolicy === "first_produced")
 								for (const peer of controllers) if (peer !== controller) peer.abort();
 						},
+						1,
+						index === 0,
 					),
 				),
 			);
@@ -592,10 +432,10 @@ export function createDrafterPlanSource(
 			const peerSignal = isPreview ? (turn.continuationSignal ?? turn.signal) : turn.signal;
 			const batch = await prepare(turn);
 			if (!batch || peerSignal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
-			const maxContinuations = batch.budgetPolicy.drafterMaxDepth * DRAFTER_POLICY.continuationsPerDepth;
+			const maxContinuations = batch.budgetPolicy.drafterMaxDepth;
 			const tState = stateFor(turn);
-			if (!isPreview && tState.continuations >= maxContinuations) return;
-			const peerBucket = JSON.stringify([batch.key, source, ...peers.map((p) => p.key.tool).sort()]);
+			if (!isPreview && tState.peerContinuations >= maxContinuations) return;
+			const peerBucket = JSON.stringify([batch.model.id, source, ...peers.map((p) => p.key.tool).sort()]);
 			const peerProb = isPreview ? 1 : probability(peerCalibration.get(peerBucket));
 			if (peerProb < DRAFTER_POLICY.minContinuationProbability) return;
 			const calls = peers.map(({ key }, index) => ({
@@ -607,7 +447,7 @@ export function createDrafterPlanSource(
 			const writers = peers.filter((p) => p.effect !== "observation");
 			if (writers.length > 1) return;
 			tState.continued.add(contKey);
-			if (!isPreview) tState.continuations++;
+			if (!isPreview) tState.peerContinuations++;
 			const context = continuationContext(
 				batch.context,
 				{ ...fauxAssistantMessage(calls, { stopReason: "toolUse" }), api: batch.model.api, provider: batch.model.provider, model: batch.model.id },
@@ -623,7 +463,7 @@ export function createDrafterPlanSource(
 	return {
 		source,
 		finish: () => budget.finishTask(),
-		snapshot: (): DrafterPlanSnapshot => ({ budget: budget.snapshot(), observations: { ...observations } }),
+		snapshot: (): DrafterPlanSnapshot => ({ budget: budget.snapshot() }),
 	};
 }
 /** Simple streams drop toolChoice for most APIs; spell a forced call on the final payload where the API has one. */
@@ -654,109 +494,6 @@ const FORCED_TOOL_CHOICE: Readonly<Record<string, unknown>> = {
 	"azure-openai-responses": "required",
 	"openai-codex-responses": "required",
 };
-const OBSERVATION_TOOL = "speculative_observations";
-const CONTINUATION_TOOL = "speculative_continuations";
-function scopeContext(
-	batch: DrafterBatch,
-	message: AssistantMessage,
-	calls: readonly AgentToolCall[],
-): Context {
-	return {
-		...batch.context,
-		messages: [
-			...batch.context.messages,
-			{
-				role: "user",
-				timestamp: Date.now(),
-				content: `Before seeing this batch's results, choose the observation scopes needed to predict subsequent tool calls. Each scope starts an independent continuation that can read only those call results. Use separate scopes for independent work and a joint scope when results must be combined. Do not duplicate work across scopes.\n${JSON.stringify({ draft: message.content })}`,
-			},
-		],
-		tools: [
-			{
-				name: CONTINUATION_TOOL,
-				description: "Select the minimal sets of tool observations needed by subsequent branches.",
-				parameters: Type.Object(
-					{
-						scopes: Type.Array(
-							Type.Array(Type.Union(calls.map((call) => Type.Literal(call.id))), {
-								minItems: 1,
-								uniqueItems: true,
-							}),
-							{ minItems: 1, uniqueItems: true },
-						),
-					},
-					{ additionalProperties: false },
-				),
-			},
-		],
-	};
-}
-const OBSERVATION_CONTENT = Type.Array(
-	Type.Union([
-		Type.Object({ type: Type.Literal("text"), text: Type.String() }),
-		Type.Object({
-			type: Type.Literal("image"),
-			data: Type.String(),
-			mimeType: Type.String(),
-		}),
-	]),
-);
-function observationContext(
-	batch: DrafterPlanFeedback,
-	missing: readonly DrafterCall[],
-	observations: readonly ToolResultMessage[],
-): Context {
-	const candidates = missing.map(({ call, action }) => {
-		const { content = OBSERVATION_CONTENT } = toolObservationContract(action);
-		return {
-			call,
-			tool: batch.context.tools?.find((tool) => tool.name === call.name),
-			observation: { content },
-		};
-	});
-	return {
-		...batch.context,
-		messages: [
-			...batch.context.messages,
-			{
-				role: "user",
-				timestamp: Date.now(),
-				content: `Predict the pending observations under their bound schemas.\n${JSON.stringify({
-					draft: batch.message.content,
-					observations,
-					candidates,
-				})}`,
-			},
-		],
-		tools: [
-			{
-				name: OBSERVATION_TOOL,
-				description: "Private predicted tool observations; never executable results.",
-				parameters: Type.Object(
-					{
-						results: Type.Array(
-							Type.Union(
-								candidates.map(({ call, observation }) =>
-									Type.Object(
-										{
-											callID: Type.Literal(call.id),
-											isError: Type.Boolean(),
-											exitCode: Type.Optional(Type.Integer()),
-											content: observation.content,
-										},
-										{ additionalProperties: false },
-									),
-								),
-							),
-							{ minItems: missing.length, maxItems: missing.length },
-						),
-					},
-					{ additionalProperties: false },
-				),
-			},
-		],
-	};
-}
 function truncateObservationContent(content: ToolResultMessage["content"]): ToolResultMessage["content"] {
 	let remaining: number = DRAFTER_POLICY.maxPrivateObsChars;
 	const out: ToolResultMessage["content"] = [];
@@ -798,16 +535,6 @@ function privateObservation(
 			timestamp: Date.now(),
 		},
 	};
-}
-function privateToolArguments(
-	message: AssistantMessage | undefined,
-	context: Context,
-): Record<string, unknown> | undefined {
-	const calls = message?.content.filter((item): item is AgentToolCall => item.type === "toolCall");
-	const tool = context.tools![0]!;
-	if (calls?.length !== 1 || calls[0]!.name !== tool.name) return undefined;
-	const args = validateToolArguments(tool, calls[0]!);
-	return stableValueHash(args) === stableValueHash(calls[0]!.arguments) ? args : undefined;
 }
 function continuationContext(
 	context: Context,

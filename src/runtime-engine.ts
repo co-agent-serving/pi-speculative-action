@@ -61,11 +61,8 @@ const inputPartition = (resource: string, descendants = false) =>
 	`inputs:${descendants ? "tree" : "path"}:` + filesystemPathKey(resource);
 const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
-	observedDurationDecayFactor: 0.85,
-	minHeadStartExpectedFraction: 0.25,
 	safetyFactor: 1.25,
-	minObservedWaitMs: 30,
-	maxExtendedWaitMs: 15000,
+	minJoinWaitMs: 30,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -476,7 +473,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (key) put(key.hash, ms);
 		const tk = "tool:" + tool;
 		const prev = this.observedDurations.get(tk);
-		put(tk, prev === undefined ? ms : Math.max(ms, prev * JOIN_WAIT_POLICY.observedDurationDecayFactor));
+		put(tk, prev === undefined ? ms : (prev + ms) / 2);
 	}
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -902,39 +899,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						continue;
 					}
 					const headStartMs = Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
-					const minHeadStart =
-						effect === "workspace_mutation"
-							? 0
-							: expectedMs > 0
-								? Math.min(
-										runtimeCfg.exclusiveJoinWaitMinHeadStartMs,
-										Math.round(expectedMs * JOIN_WAIT_POLICY.minHeadStartExpectedFraction),
-									)
-								: runtimeCfg.exclusiveJoinWaitMinHeadStartMs;
+					const minHeadStart = effect === "workspace_mutation" ? 0 : runtimeCfg.exclusiveJoinWaitMinHeadStartMs;
 					if (minHeadStart > 0 && headStartMs < minHeadStart) {
 						rejectRunning(cause("control", "join_budget_exceeded"));
 						continue;
 					}
-					let budget: number;
-					if (expectedMs > 0) {
-						const expectedTotal = Math.round(expectedMs * JOIN_WAIT_POLICY.safetyFactor);
-						const floorWait =
-							effect === "workspace_mutation"
-								? runtimeCfg.exclusiveJoinWaitBaseMs
-								: JOIN_WAIT_POLICY.minObservedWaitMs;
-						const remaining = Math.max(floorWait, expectedTotal - Math.round(headStartMs));
-						const maxWait =
-							headStartMs >= runtimeCfg.exclusiveJoinWaitBaseMs && expectedTotal > runtimeCfg.exclusiveJoinWaitMaxMs
-								? Math.min(JOIN_WAIT_POLICY.maxExtendedWaitMs, expectedTotal)
-								: runtimeCfg.exclusiveJoinWaitMaxMs;
-						budget = maxWait > 0 ? Math.min(maxWait, remaining) : remaining;
-					} else {
-						const maxWait =
-							runtimeCfg.exclusiveJoinWaitMaxMs > 0 && headStartMs >= runtimeCfg.exclusiveJoinWaitBaseMs
-								? Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, JOIN_WAIT_POLICY.maxExtendedWaitMs)
-								: runtimeCfg.exclusiveJoinWaitMaxMs;
-						budget = maxWait > 0 ? maxWait : runtimeCfg.exclusiveJoinWaitBaseMs;
-					}
+					const maxWait = runtimeCfg.exclusiveJoinWaitMaxMs > 0 ? runtimeCfg.exclusiveJoinWaitMaxMs : runtimeCfg.exclusiveJoinWaitBaseMs;
+					const floorWait = effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : JOIN_WAIT_POLICY.minJoinWaitMs;
+					const budget =
+						expectedMs > 0
+							? Math.min(maxWait, Math.max(floorWait, Math.round(expectedMs * JOIN_WAIT_POLICY.safetyFactor - headStartMs)))
+							: maxWait;
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();
@@ -1231,7 +1206,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const opening = this.capturing.get(key.key);
 				const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 				const skipAdmission =
-					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) < JOIN_WAIT_POLICY.minObservedWaitMs ||
+					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) <
+						speculativeConfig().runtime.exclusiveJoinWaitMinHeadStartMs ||
 					(effect === "unbounded" && speculativeConfig().runtime.exclusiveJoinWaitMinHeadStartMs > 0);
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
