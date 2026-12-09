@@ -941,7 +941,11 @@ export class LinuxProcessReuseBackend {
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
-				const native = this.nativeObservation(options.sourceRoot, this.observations.getStore()?.scope, request.signal);
+				const native = this.nativeObservation(
+					options.sourceRoot,
+					this.observations.getStore()?.scope ?? request.scope,
+					request.signal,
+				);
 				const safeRealpath = (target: string) => {
 					try { return realpathSync(target); } catch { return target; }
 				};
@@ -2670,11 +2674,16 @@ export class LinuxProcessReuseBackend {
 								}
 								stage = "certificate_publication";
 								await channel?.validate();
-								if (speculativeConfig().processReuse.persistCompletedCertificates)
-									await this.publishCompletedCertificate(input);
-								stage = "handoff_registration";
-								if (await this.handoffs.publish(weakKey, work, input, computation))
-									this.add(session, outlet ? "wholeCommandPublished" : "published");
+								// A nested domain process's traced output omits stdout/stderr written by held-exec for replayed descendants.
+								const replayedDescendant =
+									Boolean(domain) && (own.descendants?.some((child) => child.trace.kind === "settled") ?? false);
+								if (!replayedDescendant) {
+									if (speculativeConfig().processReuse.persistCompletedCertificates)
+										await this.publishCompletedCertificate(input);
+									stage = "handoff_registration";
+									if (await this.handoffs.publish(weakKey, work, input, computation))
+										this.add(session, outlet ? "wholeCommandPublished" : "published");
+								}
 								const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
 								const binding =
 									!outlet &&
@@ -3729,6 +3738,7 @@ async function captureDependencies(
 			safe: boolean;
 		}
 	>();
+	const afterWriteMetadataTargets = new Map<string, string>();
 	while (pending.length) {
 		const wave = pending.splice(0, pending.length);
 		const walkedWave = await mapFilesystem(wave, async (item) => {
@@ -3818,7 +3828,10 @@ async function captureDependencies(
 				const identity = dynamicDependencyIdentity(res.dependency);
 				// A missing slot needs these fields bound before the write, possibly by a brokered child.
 				if (res.afterWrite && res.input?.kind === "metadata") {
-					if (!dependencies.has(identity)) dependencies.set(identity, undefined);
+					if (!dependencies.has(identity)) {
+						dependencies.set(identity, undefined);
+						afterWriteMetadataTargets.set(identity, res.dependency.path);
+					}
 				} else add(res.input);
 				continue;
 			}
@@ -3919,8 +3932,21 @@ async function captureDependencies(
 		await mapFilesystem([...new Set(runs.flatMap((run) => run.dependencies))], atStart)
 	).flatMap((dependency) => dependency ?? (add(undefined, "start_state_unavailable"), []));
 	for (const [identity, dependency] of dependencies)
-		if (!dependency && !rebased.some((dependency) => dynamicDependencyIdentity(dependency) === identity))
-			add(undefined, `metadata_after_write:${identity}`);
+		if (!dependency && !rebased.some((dependency) => dynamicDependencyIdentity(dependency) === identity)) {
+			const target = afterWriteMetadataTargets.get(identity);
+			const accepted = acceptedReplayTaints();
+			if (
+				target &&
+				accepted.includes("clock") &&
+				accepted.includes("confinement_observation") &&
+				(changed.has(target) || external.before.get(target) !== undefined)
+			) {
+				// Self-written outputs already have their prestate bound by effects/external.before;
+				// stat() after write only observes clock timestamps and sandbox device/inode identity.
+				taints.add("clock");
+				taints.add("confinement_observation");
+			} else add(undefined, `metadata_after_write:${identity}`);
+		}
 	const sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);
 	for (const dependency of rebased) add(dependency);

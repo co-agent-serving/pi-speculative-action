@@ -348,7 +348,10 @@ async function startLinuxOverlayfs(
 			};
 			try {
 				const normal = await unmount("normal unmount failed and required process termination");
-				if (!normal) child.kill("SIGKILL");
+				if (normal) {
+					// After fusermount unmounts, signal foreground fuse-overlayfs so clone_fd threads wake from fuse_dev_do_read immediately.
+					if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+				} else child.kill("SIGKILL");
 				if (!(await exited())) {
 					child.kill("SIGKILL");
 					if (!(await exited())) failures.push("FUSE process did not report closure after SIGKILL");

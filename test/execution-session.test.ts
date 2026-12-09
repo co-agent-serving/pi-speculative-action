@@ -936,7 +936,6 @@ test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, a
 		runtime: {
 			exclusiveJoinWaitMinHeadStartMs: 0,
 			exclusiveJoinWaitBaseMs: 250,
-			exclusiveJoinWaitHeadStartMultiplier: 2,
 			exclusiveJoinWaitMaxMs: 400,
 		},
 	});

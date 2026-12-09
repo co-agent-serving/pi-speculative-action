@@ -65,7 +65,7 @@ const JOIN_WAIT_POLICY = Object.freeze({
 	minHeadStartExpectedFraction: 0.25,
 	safetyFactor: 1.25,
 	minObservedWaitMs: 30,
-	maxExtendedWaitMs: 8000,
+	maxExtendedWaitMs: 15000,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -929,14 +929,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								: runtimeCfg.exclusiveJoinWaitMaxMs;
 						budget = maxWait > 0 ? Math.min(maxWait, remaining) : remaining;
 					} else {
-						const scaled =
-							runtimeCfg.exclusiveJoinWaitBaseMs +
-							Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
 						const maxWait =
 							runtimeCfg.exclusiveJoinWaitMaxMs > 0 && headStartMs >= runtimeCfg.exclusiveJoinWaitBaseMs
-								? Math.min(JOIN_WAIT_POLICY.maxExtendedWaitMs, Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, scaled))
+								? Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, JOIN_WAIT_POLICY.maxExtendedWaitMs)
 								: runtimeCfg.exclusiveJoinWaitMaxMs;
-						budget = maxWait > 0 ? Math.min(maxWait, scaled) : scaled;
+						budget = maxWait > 0 ? maxWait : runtimeCfg.exclusiveJoinWaitBaseMs;
 					}
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);

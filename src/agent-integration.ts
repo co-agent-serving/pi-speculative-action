@@ -1393,6 +1393,12 @@ function assembleAgentExecutionHost(
 			const actor = lastActor.get(turnID);
 			for (const [id, p] of predictions)
 				if (terminal || p.lastDecision <= decision) {
+					const releaseRunningUnbounded =
+						!closed &&
+						p.state.kind === "running" &&
+						!p.after &&
+						p.identity.source !== "pattern_aware" &&
+						actionSemantics.effect(p.key) === "unbounded";
 					settlePrediction(
 						id,
 						p,
@@ -1411,6 +1417,7 @@ function assembleAgentExecutionHost(
 						false,
 						turn,
 					);
+					if (releaseRunningUnbounded) void releaseRun(id);
 				}
 			lastActor.delete(turnID);
 			const own = turnHandles.get(turn);
@@ -1431,6 +1438,29 @@ function assembleAgentExecutionHost(
 		if (terminal) {
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
+		}
+	};
+	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
+		const unbounded = keep.filter((target) => actionSemantics.effect(target) === "unbounded");
+		if (
+			unbounded.length &&
+			!unbounded.every((target) =>
+				[...predictions.values()].some((p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target)),
+			)
+		)
+			return;
+		for (const [id, p] of predictions) {
+			if (
+				p.state.kind !== "running" ||
+				p.lastDecision > decision ||
+				p.after ||
+				p.identity.source === "pattern_aware" ||
+				(excludePreview && p.identity.source === "actor_preview") ||
+				actionSemantics.effect(p.key) !== "unbounded" ||
+				keep.some((target) => actionKeyMatch(p.key, target))
+			)
+				continue;
+			void releaseRun(id);
 		}
 	};
 	return {
@@ -1514,28 +1544,13 @@ function assembleAgentExecutionHost(
 						tool: call.tool,
 						input: action.input,
 					});
-				// Release still-running unmatched depth-0 unbounded predictions immediately
-				// so missed heavy sandboxes do not compete for CPU during the Actor's own unbounded execution.
 				const knownActions = turn ? finalizedOutputs.get(turn) : undefined;
 				if (
 					action &&
 					actionSemantics.effect(action) === "unbounded" &&
 					(knownActions || !turn || (previews.get(turn)?.size ?? 0) <= 1)
-				) {
-					const keep = knownActions?.length ? knownActions : [action];
-					for (const [id, p] of predictions) {
-						if (
-							p.lastDecision <= decision &&
-							!p.after &&
-							p.identity.source !== "actor_preview" &&
-							p.identity.source !== "pattern_aware" &&
-							p.state.kind === "running" &&
-							actionSemantics.effect(p.key) === "unbounded" &&
-							!keep.some((target) => actionKeyMatch(p.key, target))
-						)
-							void releaseRun(id);
-					}
-				}
+				)
+					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action], true);
 				const result = await measured(call, () => session.execute(call, { signal }));
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
@@ -1675,18 +1690,7 @@ function assembleAgentExecutionHost(
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
 			finalizedOutputs.set(turn, finalizedActions);
-			for (const [id, p] of predictions) {
-				if (
-					p.state.kind !== "running" ||
-					p.lastDecision > decision ||
-					p.after ||
-					p.identity.source === "pattern_aware" ||
-					actionSemantics.effect(p.key) !== "unbounded" ||
-					finalizedActions.some((action) => actionKeyMatch(p.key, action))
-				)
-					continue;
-				void releaseRun(id);
-			}
+			releaseUnmatchedUnbounded(finalizedActions, false);
 		},
 		drafterBudgetSnapshot: drafterPlans.snapshot,
 		dispose: async () => {
