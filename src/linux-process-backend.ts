@@ -1632,13 +1632,30 @@ export class LinuxProcessReuseBackend {
 		await mkdir(upper, { recursive: true, mode: 0o700 });
 		if (input.workspace.metadataImage) {
 			// The COW root is bookkeeping storage. A process statting / observes the host root.
-			const rows = JSON.parse(await readFile(input.workspace.metadataImage, "utf8"));
 			const roots = await Promise.all([lstat(upper, { bigint: true }), lstat("/", { bigint: true })]);
-			rows.push([
-				...roots.map((info) => FILESYSTEM_METADATA_FIELDS.map((field) => String(info[field]))),
-				0,
-			]);
-			await writeFile(input.workspace.metadataImage, JSON.stringify(rows));
+			const row = [...roots.map((info) => FILESYSTEM_METADATA_FIELDS.map((field) => String(info[field]))), 0];
+			const handle = await open(input.workspace.metadataImage, "r+");
+			let spliced = false;
+			try {
+				const { size } = await handle.stat();
+				if (size >= 2) {
+					const tail = Buffer.allocUnsafe(2);
+					await handle.read(tail, 0, 2, size - 2);
+					if (tail[1] === 0x5d) {
+						const prefix = tail[0] === 0x5b ? "" : ",";
+						const patch = Buffer.from(`${prefix}${JSON.stringify(row)}]`, "utf8");
+						await handle.write(patch, 0, patch.length, size - 1);
+						spliced = true;
+					}
+				}
+			} finally {
+				await handle.close();
+			}
+			if (!spliced) {
+				const rows = JSON.parse(await readFile(input.workspace.metadataImage, "utf8"));
+				rows.push(row);
+				await writeFile(input.workspace.metadataImage, JSON.stringify(rows));
+			}
 		}
 		domain.watch([path.join(processRoot, "private")]);
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));

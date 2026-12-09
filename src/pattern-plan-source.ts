@@ -458,8 +458,8 @@ export function createPatternPlanSource({
 			terminal !== undefined && batch?.size
 				? [...batch.entries()].sort(([left], [right]) => left - right).map(([, event]) => event)
 				: [];
-		analysisTail = analysisTail
-			.then(() => new Promise<void>(setImmediate))
+		const hasWork = events.length > 0 || terminal !== undefined;
+		analysisTail = (hasWork ? analysisTail.then(() => new Promise<void>(setImmediate)) : analysisTail)
 			.then(async () => {
 				const store = await resolveStore(patternSettings);
 				if (events.length) store.observeBatch(events);

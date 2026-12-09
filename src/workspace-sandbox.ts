@@ -125,7 +125,7 @@ import {
 	type ToolFilesystemOperations,
 } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
-import { LeaseScope, RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
+import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import type { ResourceValidation } from "./settlement.ts";
 interface WorkspaceEntryChange {
 	readonly changeDigest: Sha256Digest;
@@ -1648,6 +1648,7 @@ export class WorkspaceSandboxService {
 			readonly release: () => Promise<void>;
 		}
 	>();
+	private readonly baselineWarmups = new Map<string, Promise<void>>();
 	private baseline?: {
 		readonly pool: ContentChunkPool;
 		readonly release: () => Promise<void>;
@@ -1756,11 +1757,12 @@ export class WorkspaceSandboxService {
 	}
 	dispose(): Promise<void> {
 		return this.lifetime.dispose(async () => {
-			for (const watcher of this.watchers.values()) watcher.close();
-			this.watchers.clear();
 			const sourceBaselines = [...this.sourceBaselines.values()];
 			this.sourceBaselines.clear();
+			this.baselineWarmups.clear();
 			await Promise.allSettled(sourceBaselines.map((entry) => entry.release()));
+			for (const watcher of this.watchers.values()) watcher.close();
+			this.watchers.clear();
 			const baseline = this.baseline;
 			this.baseline = undefined;
 			baseline?.files.clear();
@@ -2500,6 +2502,70 @@ export class WorkspaceSandboxService {
 			await releaseParent();
 		}
 	}
+	private storeSourceBaseline(
+		watchKey: string,
+		entry: {
+			readonly capturedAtMs: number;
+			readonly maxTreeBytes: number;
+			readonly excludesKey: string;
+			readonly hasContent: boolean;
+			readonly captured: WorkspaceCapturedVersions;
+			readonly original: ReadonlyMap<string, BigIntStats>;
+			readonly liveOverlayCache?: LiveOverlayBaselineCache;
+			readonly pools: readonly ContentChunkPool[];
+		},
+	): void {
+		if (this.lifetime.sealed) return;
+		const releases = entry.pools.map((pool) => pool.retain());
+		const priorCached = this.sourceBaselines.get(watchKey);
+		if (priorCached) void priorCached.release().catch(() => {});
+		this.sourceBaselines.set(watchKey, {
+			...entry,
+			release: async () => {
+				await Promise.allSettled(releases.map((fn) => fn()));
+			},
+		});
+		if (this.sourceBaselines.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxSourceBaselines) {
+			const oldestKey = this.sourceBaselines.keys().next().value!;
+			const evicted = this.sourceBaselines.get(oldestKey);
+			this.sourceBaselines.delete(oldestKey);
+			void evicted?.release().catch(() => {});
+		}
+	}
+	private warmLiveOverlayBaseline(sourceRoot: string, signal?: AbortSignal): Promise<void> {
+		const watchKey = filesystemPathKey(sourceRoot);
+		const existing = this.baselineWarmups.get(watchKey);
+		if (existing) return existing;
+		const configured = speculativeConfig().filesystem;
+		const excludesKey = configured.excludes.join("\0");
+		const cached = this.sourceBaselines.get(watchKey);
+		if (cached && cached.maxTreeBytes === configured.maxTreeBytes && cached.excludesKey === excludesKey)
+			return Promise.resolve();
+		const task = (async () => {
+			signal?.throwIfAborted();
+			const capturedAtMs = Date.now();
+			const captured = await new WorkspaceStructureCapture(sourceRoot, { signal }).captureVersions();
+			signal?.throwIfAborted();
+			if (!captured.snapshot.complete || this.lifetime.sealed) return;
+			const original = new Map([...captured.entries].map(([name, item]) => [name, item.captured.info]));
+			this.storeSourceBaseline(watchKey, {
+				capturedAtMs,
+				maxTreeBytes: configured.maxTreeBytes,
+				excludesKey,
+				hasContent: false,
+				captured,
+				original,
+				liveOverlayCache: buildLiveOverlayCache(original, captured.snapshot),
+				pools: [],
+			});
+		})()
+			.catch(() => undefined)
+			.finally(() => {
+				if (this.baselineWarmups.get(watchKey) === task) this.baselineWarmups.delete(watchKey);
+			});
+		this.baselineWarmups.set(watchKey, task);
+		return task;
+	}
 	async prepare(
 		cwd: string,
 		options: PrepareSandboxWorkspaceOptions = {},
@@ -2507,8 +2573,11 @@ export class WorkspaceSandboxService {
 		this.assertOpen();
 		options.signal?.throwIfAborted();
 		const qualified = await this.resolveDriver(options);
-		if (!(await lstat(path.resolve(cwd))).isDirectory()) throw new Error("workspace root is not a directory");
+		const sourceRoot = path.resolve(cwd);
+		if (!(await lstat(sourceRoot)).isDirectory()) throw new Error("workspace root is not a directory");
 		options.signal?.throwIfAborted();
+		if (qualified.driver === "overlayfs" && options.liveLower && process.platform === "linux")
+			await this.warmLiveOverlayBaseline(sourceRoot, options.signal);
 		return Object.freeze(qualified);
 	}
 	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): {
@@ -3030,6 +3099,11 @@ export class WorkspaceSandboxService {
 			const live = driver === "overlayfs" && Boolean(options.liveLower);
 			const watchKey = filesystemPathKey(sourceRoot);
 			const excludesKey = configured.excludes.join("\0");
+			if (!nextDirectories && reuseWatcher && live) {
+				const warmup = this.baselineWarmups.get(watchKey);
+				if (warmup) await waitForCompletion(warmup, options.signal);
+				options.signal?.throwIfAborted();
+			}
 			let captured: WorkspaceCapturedVersions | undefined;
 			let original: ReadonlyMap<string, BigIntStats> | undefined;
 			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
@@ -3155,10 +3229,7 @@ export class WorkspaceSandboxService {
 			original ??= new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info]));
 			if (live) liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot);
 			if (baselinePools && baselineCapturedAtMs !== undefined && !nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
-				const releases = baselinePools.map((pool) => pool.retain());
-				const priorCached = this.sourceBaselines.get(watchKey);
-				if (priorCached) void priorCached.release().catch(() => {});
-				this.sourceBaselines.set(watchKey, {
+				this.storeSourceBaseline(watchKey, {
 					capturedAtMs: baselineCapturedAtMs,
 					maxTreeBytes: configured.maxTreeBytes,
 					excludesKey,
@@ -3167,16 +3238,7 @@ export class WorkspaceSandboxService {
 					original,
 					liveOverlayCache,
 					pools: baselinePools,
-					release: async () => {
-						await Promise.allSettled(releases.map((fn) => fn()));
-					},
 				});
-				if (this.sourceBaselines.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxSourceBaselines) {
-					const oldestKey = this.sourceBaselines.keys().next().value!;
-					const evicted = this.sourceBaselines.get(oldestKey);
-					this.sourceBaselines.delete(oldestKey);
-					void evicted?.release().catch(() => {});
-				}
 			}
 			options.signal?.throwIfAborted();
 			await mkdir(processRoot);

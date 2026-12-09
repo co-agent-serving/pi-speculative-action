@@ -839,7 +839,6 @@ async function installController(
 					},
 					nextContext.signal,
 				);
-				void recoverSpeculation(() => refreshExecutionDiagnostics());
 				if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback) {
 					processBackend.prewarm();
 					workspaceSandbox.prewarm(nextContext.cwd);
@@ -942,6 +941,10 @@ async function installController(
 			ui?.setStatus(STATUS_KEY, undefined);
 			ui = undefined;
 			return lifecycle.dispose(async () => {
+				if (executionDiagnostics.some((world) => world.state === "registered")) {
+					const updated = await recoverSpeculation(() => host.executionWorldDiagnostics(false));
+					if (updated) executionDiagnostics = updated;
+				}
 				const routes = executionRoutes();
 				return Promise.resolve()
 					.then(() => settingsStore.flush())

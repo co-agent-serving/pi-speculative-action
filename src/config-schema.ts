@@ -182,7 +182,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		overlayResolved: 8,
 		overlayDegraded: 16,
 		overlayNegativeMs: 30000,
-		overlayPollMs: 10,
+		overlayPollMs: 2,
 		concurrency: 12,
 		timestampQuietMs: 2000,
 		clockAdvanceTimeoutMs: 2000,

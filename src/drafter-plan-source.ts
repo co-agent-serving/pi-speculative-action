@@ -210,15 +210,22 @@ export function createDrafterPlanSource(
 			const { draftModel, getDraftOptions } = input;
 			const { actorModel, actorOptions } = startInput;
 			// Optional pattern hints follow the Actor history to preserve its prefix.
-			const hints = await input
-				.patternHints?.({
-					sessionID: startInput.sessionID,
-					startInput,
-					schemaHashes: data.schemaHashes,
-					patternIdentities: data.patternIdentities,
-					settings,
-				})
-				.catch(() => []);
+			const patternConfig = settings.sourceConfig?.patternAware;
+			const patternDisabled =
+				typeof patternConfig === "object" &&
+				patternConfig !== null &&
+				(patternConfig as { enabled?: unknown }).enabled === false;
+			const hints = patternDisabled
+				? []
+				: await input
+						.patternHints?.({
+							sessionID: startInput.sessionID,
+							startInput,
+							schemaHashes: data.schemaHashes,
+							patternIdentities: data.patternIdentities,
+							settings,
+						})
+						.catch(() => []);
 			if (signal.aborted) return undefined;
 			const selected: Context = settings.tools
 				? {
