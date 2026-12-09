@@ -442,6 +442,7 @@ async function installController(
 			const configured = settings().selfSpeculation;
 			return settings().enabled ? configured : { ...configured, enabled: false };
 		},
+		drafterActive: () => settings().enabled && settings().drafterEnabled,
 		fetch: dependencies.selfSpeculationFetch,
 		toolEffect: (tool) => PI_ACTION_SEMANTICS.effect(tool),
 		// Without reasoning, the Drafter must answer with the calls the Actor's own reasoning is heading for.

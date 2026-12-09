@@ -122,12 +122,22 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<(DrafterBatch & { skipRoot: boolean }) | undefined>>();
+	const turnState = new WeakMap<GeneratorTurn, { continuations: number; continued: Set<string> }>();
+	const stateFor = (turn: GeneratorTurn) => {
+		let state = turnState.get(turn);
+		if (!state) turnState.set(turn, (state = { continuations: 0, continued: new Set() }));
+		return state;
+	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
 	const observations = { forecasted: 0, compared: 0, matched: 0 };
 	const latencies = new BoundedRecencyMap<string, number>(speculativeConfig().prediction.calibrationBuckets);
 	const latencyKey = (batch: DrafterBatch, tool?: string) =>
 		JSON.stringify([batch.model.provider, batch.model.baseUrl, batch.model.id, tool ?? null]);
-	// Separate Beta(1, 1) estimates over the latest 32 eligible outcomes per model and tool contract.
+	const recordLatency = (key: string, ms: number) => {
+		const prev = latencies.get(key);
+		latencies.set(key, prev === undefined ? ms : prev * 0.7 + ms * 0.3);
+	};
+	// Separate Beta(1, 1) estimates over the latest 32 eligible outcomes per model, depth class, and tool contract.
 	const calibration = new BoundedRecencyMap<
 		string,
 		{
@@ -135,7 +145,9 @@ export function createDrafterPlanSource(
 			adoptions: number[];
 		}
 	>(speculativeConfig().prediction.calibrationBuckets);
-	const calibrationKey = (batch: DrafterBatch, tool: string) => JSON.stringify([batch.key, tool]);
+	const obsCalibration = new BoundedRecencyMap<string, number[]>(speculativeConfig().prediction.calibrationBuckets);
+	const calibrationKey = (batch: DrafterBatch, tool: string, depth = 0) =>
+		JSON.stringify([batch.key, tool, depth > 0 ? 1 : 0]);
 	const probability = (samples: readonly number[] = []) =>
 		(samples.reduce((sum, value) => sum + value, 0) +
 			speculativeConfig().prediction.calibrationSuccessPrior) /
@@ -152,7 +164,9 @@ export function createDrafterPlanSource(
 	) => {
 		signal.throwIfAborted();
 		const options = {
-			...batch.options, deferred: false,
+			...batch.options,
+			maxTokens: Math.min(batch.options.maxTokens ?? 1024, 1024),
+			deferred: false,
 			sessionId: batch.options.sessionId ?? input.sessionID,
 			cacheRetention: batch.options.cacheRetention ?? ("short" as const),
 		};
@@ -172,7 +186,7 @@ export function createDrafterPlanSource(
 			signal,
 		);
 		if (response.status !== "completed") return;
-		if (response.value) latencies.set(latencyKey(batch), performance.now() - started);
+		if (response.value) recordLatency(latencyKey(batch), performance.now() - started);
 		return response.value;
 	};
 	const prepare = (turn: GeneratorTurn) => {
@@ -240,6 +254,7 @@ export function createDrafterPlanSource(
 		depth = 0,
 		after?: string,
 		admitted?: () => void,
+		pathProbability = 1,
 	): Promise<void> => {
 		await turn.request("drafter", depth ? "continuation" : "proposal", signal, async (signal, report) => {
 			const message = await completeRequest(
@@ -252,11 +267,12 @@ export function createDrafterPlanSource(
 			if (!message) return 0;
 			const calls = message.content.filter((item): item is AgentToolCall => item.type === "toolCall");
 			if (!calls.length || new Set(calls.map((call) => call.id)).size !== calls.length) return 0;
-			const members: (DrafterCall & { issued?: GeneratedCall; started: number })[] = [];
+			const members: (DrafterCall & { issued?: GeneratedCall; started: number; stepProb: number })[] = [];
 			let previousWrite: string | undefined;
 			for (const [index, call] of calls.entries()) {
-				const bucket = calibrationKey(batch, call.name);
+				const bucket = calibrationKey(batch, call.name, depth);
 				const samples = calibration.get(bucket);
+				const stepProb = probability(samples?.matches);
 				const issued = await turn.issue(
 					{
 						group,
@@ -265,7 +281,10 @@ export function createDrafterPlanSource(
 						tool: call.name,
 						input: call.arguments,
 						depth,
-						empiricalProbability: probability(samples?.matches),
+						horizon: depth,
+						latestHorizon: depth,
+						conditionalProbability: stepProb,
+						empiricalProbability: pathProbability * stepProb,
 						adoptionProbability: probability(samples?.adoptions),
 						onFeedback: (settlement, served) => {
 							const result = predictionLearning(settlement, served);
@@ -276,7 +295,7 @@ export function createDrafterPlanSource(
 					},
 					{ after, previousWrite, signal },
 				);
-				members.push({ call, action: issued?.key, issued, started: performance.now() });
+				members.push({ call, action: issued?.key, issued, started: performance.now(), stepProb });
 				if (issued) {
 					// The Drafter owns every run whose arguments depend on this private forecast.
 					const withdraw = () => {
@@ -293,16 +312,18 @@ export function createDrafterPlanSource(
 				if (!member.issued) return;
 				const result = await member.issued.run.completion;
 				if (result.status !== "completed") return;
-				latencies.set(latencyKey(batch, member.call.name), performance.now() - member.started);
+				recordLatency(latencyKey(batch, member.call.name), performance.now() - member.started);
 				member.result = privateObservation(member.call, result.output, member.action);
 				return { ...member.issued, output: result.output };
 			});
 			void Promise.all(results).then((peers) => {
 				if (!signal.aborted && peers.every((p): p is CompletedCall => !!p)) turn.peers("drafter", peers);
 			});
-			if (depth < batch.budgetPolicy.drafterMaxDepth) {
+			const maxContinuations = Math.max(4, batch.budgetPolicy.drafterMaxDepth * 2);
+			const tState = stateFor(turn);
+			if (depth < batch.budgetPolicy.drafterMaxDepth && tState.continuations < maxContinuations) {
 				let scopes = [calls.map((call) => call.id)];
-				if (calls.length > 1 && members.some((m) => m.issued)) {
+				if (depth === 0 && calls.length > 1 && members.some((m) => m.issued)) {
 					const context = scopeContext(batch, message, calls);
 					const reply = await completeRequest(batch, context, signal, report, CONTINUATION_TOOL).catch(() => undefined);
 					const args = privateToolArguments(reply, context);
@@ -312,16 +333,25 @@ export function createDrafterPlanSource(
 				for (const ids of new Map(scopes.map((ids) => [JSON.stringify([...ids].sort()), ids])).values()) {
 					const visible = members.filter((m) => ids.includes(m.call.id));
 					if (!visible.length || visible.some((m) => !m.issued)) continue;
+					const nextPathProb = pathProbability * Math.max(...visible.map((m) => m.stepProb));
+					if (nextPathProb < 0.08) continue;
 					const reconcile = async () => {
 						const actual = Promise.all(visible.map((m) => results[members.indexOf(m)]!));
 						const forecasts = new Map<string, DrafterObservation>();
-						// When every pending tool previously beat this model, give the actual results
-						// their measured head start. A slower invocation can still open a forecast.
+						// Give fast tools a measured head start before spending an LLM observation forecast.
 						const missing = visible.filter((m) => !m.result);
 						const modelMs = latencies.get(latencyKey(batch)) ?? 0;
-						const durations = missing.map((m) => latencies.get(latencyKey(batch, m.call.name)));
-						if (durations.length && durations.every((ms): ms is number => ms !== undefined && ms < modelMs))
-							await waitForCompletion(actual, signal, Math.max(...durations));
+						const waitMs = missing.length
+							? Math.max(
+									...missing.map((m) => {
+										const toolMs = latencies.get(latencyKey(batch, m.call.name));
+										if (toolMs !== undefined && toolMs < modelMs)
+											return Math.min(modelMs, Math.max(toolMs * 1.5, 100));
+										return modelMs > 25 ? Math.min(modelMs * 0.5, 200) : 0;
+									}),
+								)
+							: 0;
+						if (waitMs > 0) await waitForCompletion(actual, signal, waitMs);
 						if (signal.aborted) return;
 						const pending = visible.filter((m) => !m.result);
 						const guessed = new AbortController();
@@ -330,8 +360,13 @@ export function createDrafterPlanSource(
 							observed: ReadonlyMap<string, DrafterObservation>,
 							suffixSignal: AbortSignal,
 						) => {
+							const contKey = stableValueHash(
+								visible.map((m) => [m.action?.key ?? m.call.name, observed.get(m.call.id)?.key ?? ""]),
+							);
+							if (tState.continued.has(contKey) || tState.continuations >= maxContinuations) return;
+							tState.continued.add(contKey);
+							tState.continuations++;
 							// A private write is a state dependency even when its model observation was withheld.
-
 							const context = continuationContext(
 								batch.context,
 								message,
@@ -356,6 +391,8 @@ export function createDrafterPlanSource(
 								group + "/" + ids.join(",") + "/" + depth,
 								depth + 1,
 								previousWrite ?? after,
+								undefined,
+								nextPathProb,
 							);
 						};
 						let forecasted = false;
@@ -366,13 +403,19 @@ export function createDrafterPlanSource(
 							if (!predicted || !member.result || compared.has(member.call.id)) return;
 							compared.add(member.call.id);
 							observations.compared++;
-							if (member.result.key === predicted.key) observations.matched++;
+							const matched = member.result.key === predicted.key;
+							observe(obsCalibration.getOrCreate(latencyKey(batch, member.call.name), () => []), Number(matched));
+							if (matched) observations.matched++;
 							else {
 								mismatch = true;
 								guessed.abort();
 							}
 						};
-						if (pending.length) {
+						const canForecast =
+							pending.length > 0 &&
+							tState.continuations < maxContinuations &&
+							pending.every((m) => probability(obsCalibration.get(latencyKey(batch, m.call.name))) >= 0.25);
+						if (canForecast) {
 							const stopForecast = new AbortController();
 							void actual.then(() => stopForecast.abort(new SourceRequestSuppressed({ stage: "source", code: "actual_result_ready" })));
 							await turn.request(
@@ -480,17 +523,24 @@ export function createDrafterPlanSource(
 			if (source === "drafter" || !enabled(turn) || !peers.length) return;
 			const batch = await prepare(turn);
 			if (!batch || turn.signal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
+			const maxContinuations = Math.max(4, batch.budgetPolicy.drafterMaxDepth * 2);
+			const tState = stateFor(turn);
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
+			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
+			const contKey = stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key]));
+			if (tState.continued.has(contKey) || tState.continuations >= maxContinuations) return;
+			const writers = peers.filter((p) => p.effect !== "observation");
+			if (writers.length > 1) return;
+			tState.continued.add(contKey);
+			tState.continuations++;
 			const context = continuationContext(
 				batch.context,
 				{ ...fauxAssistantMessage(calls, { stopReason: "toolUse" }), api: batch.model.api, provider: batch.model.provider, model: batch.model.id },
-				peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key).message),
+				obs.map((o) => o.message),
 			);
-			const writers = peers.filter((p) => p.effect !== "observation");
-			if (writers.length <= 1)
-				await draft(turn, { ...batch, context }, turn.signal, "drafter:peer:" + peers.map((p) => p.run.runID).join(","), 1, writers[0]?.run.runID);
+			await draft(turn, { ...batch, context }, turn.signal, "drafter:peer:" + peers.map((p) => p.run.runID).join(","), 1, writers[0]?.run.runID, undefined, 0.5);
 		},
 	};
 	return {

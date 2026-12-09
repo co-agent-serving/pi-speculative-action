@@ -456,6 +456,7 @@ export interface SelfSpeculationCoordinatorSnapshot extends ReturnType<
 export interface SelfSpeculationVerificationOutcome extends ReturnType<typeof parseVerificationOutcome> {}
 export interface SelfSpeculationCoordinatorOptions {
 	readonly settings: () => SelfSpeculationSettings;
+	readonly drafterActive?: () => boolean;
 	readonly fetch?: typeof globalThis.fetch;
 	readonly requestID?: () => string;
 	readonly actorForkPlanSource?: ActorForkPlanSource;
@@ -565,6 +566,7 @@ const COUNTERS = [
  */
 export class SelfSpeculationCoordinator {
 	private readonly settings: () => SelfSpeculationSettings;
+	private readonly drafterActive?: () => boolean;
 	private readonly fetch: typeof globalThis.fetch;
 	private readonly requestID: () => string;
 	readonly actorForkPlanSource: ActorForkPlanSource;
@@ -600,15 +602,21 @@ export class SelfSpeculationCoordinator {
 	private lastProfileResolutionSource?: string;
 	constructor(options: SelfSpeculationCoordinatorOptions) {
 		this.settings = options.settings;
+		this.drafterActive = options.drafterActive;
 		this.fetch = options.fetch ?? globalThis.fetch;
 		this.requestID = options.requestID ?? randomUUID;
 		this.actorForkPlanSource =
 			options.actorForkPlanSource ??
 			createActorForkPlanSource(() => {
 				const settings = this.active?.settings ?? this.settings();
+				// When an external Drafter already covers t=0, wait for Actor thinking chunks before forking.
+				const initialStreamUpdates =
+					settings.forkInitialStreamUpdates === 0 && this.drafterActive?.()
+						? Math.max(12, settings.forkRetryStreamUpdates)
+						: settings.forkInitialStreamUpdates;
 				return {
 					maxAttempts: settings.forkMaxAttempts,
-					initialStreamUpdates: settings.forkInitialStreamUpdates,
+					initialStreamUpdates,
 					retryStreamUpdates: settings.forkRetryStreamUpdates,
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,
 				};
@@ -769,6 +777,7 @@ export class SelfSpeculationCoordinator {
 			!settings.forkEnabled ||
 			settings.forkTransport !== "sidecar" ||
 			settings.forkInitialStreamUpdates !== 0 ||
+			this.drafterActive?.() ||
 			!state.requestID ||
 			state.forkTask ||
 			this.active !== state
@@ -1373,6 +1382,7 @@ function rankedCandidates(
 		.sort(
 			(left, right) =>
 				left.candidate.horizon - right.candidate.horizon ||
+				right.candidate.sources.size - left.candidate.sources.size ||
 				right.calibration.jointProbability - left.calibration.jointProbability ||
 				right.calibration.decoderProbability - left.calibration.decoderProbability ||
 				right.candidate.conditionalProbability - left.candidate.conditionalProbability ||

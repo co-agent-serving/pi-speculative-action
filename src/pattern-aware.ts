@@ -407,6 +407,7 @@ export type PatternAwareContinuation = {
 	readonly history: ReadonlyArray<PatternAwareEvent>;
 	readonly visitedPatternIDs: ReadonlyArray<string>;
 	readonly pathProbability: number;
+	readonly baseHorizon?: number;
 };
 export type PatternAwareObservation = Pick<
 	PatternAwareEventInput,
@@ -655,11 +656,16 @@ export class PatternAwareStore {
 		});
 		const before = history.slice();
 		for (const event of events) {
+			const seenTransitions = new Set<string>();
 			for (const { context, signatures, gap, tokens } of contexts) {
 				const witnessed =
 					event.learnTarget !== false && (!gap || this.bindingAnalysis.witness(context, event.input));
-				// Ineligible tools and unwitnessed future targets still consume an opportunity at this gap.
-				this.observeTransition(tokens, witnessed ? predictionTool(event) : "\0", event.sequence);
+				// Ineligible tools and unwitnessed future targets still consume one opportunity per unique signature key.
+				const tKey = JSON.stringify(tokens);
+				if (!seenTransitions.has(tKey)) {
+					seenTransitions.add(tKey);
+					this.observeTransition(tokens, witnessed ? predictionTool(event) : "\0", event.sequence);
+				}
 				if (witnessed) this.learnOccurrence(context, signatures, event, gap, tokens);
 			}
 			if (event.learnTarget !== false) {
@@ -767,6 +773,7 @@ export class PatternAwareStore {
 				history,
 				visitedPatternIDs: continuation.visitedPatternIDs,
 				pathProbability: parentConfirmed ? 1 : continuation.pathProbability,
+				baseHorizon: (continuation.baseHorizon ?? 0) + 1,
 			},
 			predictionSettings,
 			identities,
@@ -800,9 +807,10 @@ export class PatternAwareStore {
 					? undefined
 					: pattern.targetTool;
 			if (!tool || (pattern.targetSchemaHash && schemaHashes[tool] !== pattern.targetSchemaHash)) continue;
-			const horizon = pattern.gap;
-			if (horizon > settings.maxFutureGap) continue;
-			if (horizon && !settings.multiStepEnabled) continue;
+			const baseHorizon = continuation.baseHorizon ?? 0;
+			const horizon = baseHorizon + pattern.gap;
+			if (pattern.gap > settings.maxFutureGap) continue;
+			if ((pattern.gap || baseHorizon) && !settings.multiStepEnabled) continue;
 			const feedback = feedbackEvidence(pattern, this.clock, settings.decayHalfLifeEvents);
 			if (
 				pattern.context.length > 1 &&
@@ -860,6 +868,7 @@ export class PatternAwareStore {
 						history,
 						visitedPatternIDs: [...continuation.visitedPatternIDs, pattern.id],
 						pathProbability: empiricalProbability,
+						baseHorizon: horizon,
 					},
 					depth: continuation.visitedPatternIDs.length + 1,
 				};
@@ -1007,6 +1016,14 @@ export class PatternAwareStore {
 			const context = history.slice(index);
 			for (const pattern of patterns) yield { pattern, context };
 		}
+		// Parallel calls in the latest batch are sorted alphabetically; also match single-event patterns for earlier members.
+		const lastBatchStart = actionBatchStarts(history).at(-1) ?? history.length;
+		for (let i = lastBatchStart; i < history.length - 1; i++) {
+			const patterns = this.contexts.get(JSON.stringify([tokens[i]]));
+			if (!patterns) continue;
+			const context = [history[i]!];
+			for (const pattern of patterns) yield { pattern, context };
+		}
 	}
 	/** Batch members share immutable context slices without retaining links to older windows. */
 	private *learningContexts(history: ReadonlyArray<PatternAwareEvent>) {
@@ -1024,6 +1041,9 @@ export class PatternAwareStore {
 						context: history.slice(end - this.settings.maxContextLength, end),
 						gap,
 					};
+				if (gap === 0 && length === 1 && end - start > 1) {
+					for (let i = start; i < end; i++) yield { context: [history[i]!], gap };
+				}
 				if (end - start >= this.settings.maxContextLength) break;
 			}
 		}
@@ -1175,7 +1195,10 @@ export class PatternAwareStore {
 			const first =
 				previous &&
 				[...this.learningContexts(previous.history)].find(
-					(window) => window.gap === gap && window.context.length === context.length,
+					(window) =>
+						window.gap === gap &&
+						window.context.length === context.length &&
+						sameValue(window.context.map(signature), signatures),
 				);
 			pool = {
 				key: poolKey,
