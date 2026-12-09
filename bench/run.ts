@@ -1,6 +1,5 @@
 import { safeName } from "./suite-report.ts";
 import { openRunJournal } from "./run-journal.ts";
-import { parsePatternPresets } from "./pattern-options.ts";
 import { benchmarkTraceReport, slowCallReport } from "./trace-report.ts";
 import { execHostFile } from "../src/primitives.ts";
 import { mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
@@ -93,7 +92,6 @@ const { values } = parseArgs({
 		"run-name": { type: "string" },
 		output: { type: "string" },
 		"pattern-state": { type: "string" },
-		"pattern-presets": { type: "string" },
 		"drafter-disabled": { type: "boolean", default: false },
 		"speculation-disabled": { type: "boolean", default: false },
 		"pattern-aware": { type: "boolean", default: false },
@@ -156,7 +154,6 @@ const options = {
 	speculationEnabled: !values["speculation-disabled"],
 	prepareObservedOperations: values["prepare-observed-operations"] ?? false,
 	patternAware: values["pattern-aware"] ?? false,
-	patternPresets: parsePatternPresets(values["pattern-presets"]),
 	selfSpeculation: values["self-speculation"] ?? false,
 	selfSpeculationTransport:
 		values["self-speculation-transport"] ?? (values["self-speculation-endpoint"] ? "sidecar" : "drafter"),
@@ -298,10 +295,7 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 			drafterPatternHints: input.drafterPatternHints,
 			prepareObservedOperations: input.prepareObservedOperations,
 			predictionTimeoutMs: input.timeoutMs,
-			patternAware: {
-				enabled: input.patternAware,
-				...(input.patternPresets !== undefined ? { presets: input.patternPresets } : {}),
-			},
+			patternAware: { enabled: input.patternAware },
 			...(input.selfSpeculation
 				? {
 						selfSpeculation: {

@@ -12,7 +12,6 @@ import {
 	type SuiteBenchmarkRun,
 	type SuiteBenchmarkSummary,
 } from "./suite-report.ts";
-import { parsePatternPresets } from "./pattern-options.ts";
 
 type SuiteFile = Readonly<Record<string, readonly string[]>>;
 
@@ -33,12 +32,6 @@ for (const option of [
 	...(parsed.paired ? ["--speculation-disabled"] : []),
 ]) {
 	if (hasOption(parsed.forwarded, option)) throw new Error(`${option} is controlled by the suite runner`);
-}
-if (hasOption(parsed.forwarded, "--pattern-presets")) {
-	const selection = optionValue(parsed.forwarded, "--pattern-presets");
-	if (selection === undefined || selection.startsWith("--"))
-		throw new Error("--pattern-presets requires a value");
-	parsePatternPresets(selection); // Validate before creating outputs; forward the explicit selection unchanged to every arm.
 }
 
 const label = optionValue(parsed.forwarded, "--label") ?? "baseline";
