@@ -52,7 +52,7 @@ import {
 	createSerializablePreparationBinding,
 	type ToolFilesystemOperations,
 } from "./resource-version.ts";
-import { SharedAbortScope } from "./runtime-lifecycle.ts";
+import { PendingTasks, SharedAbortScope } from "./runtime-lifecycle.ts";
 const requirePi = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const { Minimatch } = requirePi("minimatch") as {
 	Minimatch: new (
@@ -584,7 +584,12 @@ async function prepareGrepEngine() {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-captured-search-"));
 	const executable = path.join(root, name);
 	const probeRoot = path.join(root, "qualification");
-	const release = () => fs.rm(root, { recursive: true, force: true });
+	const pendingCleanup = new PendingTasks();
+	const cleanup = (dir: string) => void pendingCleanup.track(fs.rm(dir, { recursive: true, force: true }).catch(() => {}));
+	const release = async () => {
+		await pendingCleanup.drain();
+		await fs.rm(root, { recursive: true, force: true });
+	};
 	const environment = {
 		HOME: os.homedir(),
 		LC_ALL: "C",
@@ -625,7 +630,7 @@ async function prepareGrepEngine() {
 		signal.throwIfAborted();
 		const matches = new Map<string, GrepMatch[]>();
 		for (const line of result.stdout.split("\n")) {
-			if (!line) continue;
+			if (!line || !line.includes('"type":"match"')) continue;
 			const { type, data } = JSON.parse(line);
 			if (type !== "match") continue;
 			const key = path.basename(data.path.text);
@@ -729,6 +734,7 @@ async function prepareGrepEngine() {
 			const rows = new Map<string, GrepMatch[]>();
 			const collect = async () => {
 				for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+					if (!line.includes('"type":"match"')) continue;
 					const { type, data } = JSON.parse(line);
 					if (type !== "match") continue;
 					const file: string = data.path.text ?? Buffer.from(data.path.bytes, "base64").toString();
@@ -748,7 +754,7 @@ async function prepareGrepEngine() {
 				await closed.catch(() => {});
 			}
 		};
-		return { root, identity, matchesBinding, selectionBinding, execute, search, checkCaptureBudget, release, jj };
+		return { root, identity, matchesBinding, selectionBinding, execute, search, checkCaptureBudget, cleanup, release, jj };
 	} catch (error) {
 		await release();
 		throw error;
@@ -866,7 +872,7 @@ async function runCapturedGrep(
 				return inputs.map((_, index) => byFile.get(String(index)) ?? []);
 			} finally {
 				for (const withdraw of release) withdraw();
-				await fs.rm(root, { recursive: true, force: true });
+				engine.cleanup(root);
 			}
 		});
 		return batch.then((results) => {

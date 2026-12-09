@@ -338,8 +338,7 @@ export function estimateStructuredBytes(value: unknown, seen?: Set<object>): num
 	if (typeof value === "function" || typeof value === "symbol") return Number.MAX_SAFE_INTEGER;
 	if (typeof value !== "object") return 8;
 	if (types.isProxy(value)) return Number.MAX_SAFE_INTEGER;
-	if (ArrayBuffer.isView(value)) return value.byteLength + 16;
-	if (value instanceof ArrayBuffer) return value.byteLength + 16;
+	if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value.byteLength + 16;
 	if (value instanceof Date) return 16;
 	if (value instanceof RegExp) return Buffer.byteLength(value.source) + 16;
 	if (value instanceof Error) return Buffer.byteLength(value.message) + 64;
@@ -347,37 +346,20 @@ export function estimateStructuredBytes(value: unknown, seen?: Set<object>): num
 	if (active.has(value)) return 8;
 	active.add(value);
 	let size = 16;
+	const add = (n: number) => (n === Number.MAX_SAFE_INTEGER ? ((size = n), false) : ((size += n), true));
 	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) {
-			const item = estimateStructuredBytes(value[i], active);
-			if (item === Number.MAX_SAFE_INTEGER) return item;
-			size += item;
+		for (let i = 0; i < value.length; i++) if (!add(estimateStructuredBytes(value[i], active))) return size;
+	} else if (value instanceof Map) {
+		for (const [k, v] of value)
+			if (!add(estimateStructuredBytes(k, active)) || !add(estimateStructuredBytes(v, active))) return size;
+	} else if (value instanceof Set) {
+		for (const v of value) if (!add(estimateStructuredBytes(v, active))) return size;
+	} else {
+		const record = value as Record<string, unknown>;
+		for (const key in record) {
+			if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+			if (!add(Buffer.byteLength(key) + 8) || !add(estimateStructuredBytes(record[key], active))) return size;
 		}
-		return size;
-	}
-	if (value instanceof Map) {
-		for (const [k, v] of value) {
-			const ks = estimateStructuredBytes(k, active);
-			const vs = estimateStructuredBytes(v, active);
-			if (ks === Number.MAX_SAFE_INTEGER || vs === Number.MAX_SAFE_INTEGER) return Number.MAX_SAFE_INTEGER;
-			size += ks + vs;
-		}
-		return size;
-	}
-	if (value instanceof Set) {
-		for (const v of value) {
-			const vs = estimateStructuredBytes(v, active);
-			if (vs === Number.MAX_SAFE_INTEGER) return vs;
-			size += vs;
-		}
-		return size;
-	}
-	const record = value as Record<string, unknown>;
-	for (const key in record) {
-		if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
-		const vs = estimateStructuredBytes(record[key], active);
-		if (vs === Number.MAX_SAFE_INTEGER) return vs;
-		size += Buffer.byteLength(key) + 8 + vs;
 	}
 	return size;
 }

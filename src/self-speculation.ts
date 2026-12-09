@@ -473,7 +473,7 @@ interface TurnState {
 	readonly turnID: string;
 	readonly decisionSequence: number;
 	readonly model: Model<Api>;
-	readonly context: ReturnType<typeof contextPayload>;
+	context?: ReturnType<typeof contextPayload>;
 	readonly actorContext: Context;
 	readonly settings: SelfSpeculationSettings;
 	readonly candidates: Map<string, CandidateRecord>;
@@ -635,7 +635,6 @@ export class SelfSpeculationCoordinator {
 			turnID,
 			decisionSequence,
 			model,
-			context: contextPayload(context),
 			actorContext: context,
 			settings,
 			candidates,
@@ -809,7 +808,7 @@ export class SelfSpeculationCoordinator {
 			? {}
 			: state.providerPayload !== undefined
 				? { provider_payload: state.providerPayload }
-				: state.context;
+				: (state.context ??= contextPayload(state.actorContext));
 		const task = (
 			settings.forkTransport === "drafter"
 				? this.draftedFork(state, probe, signal)

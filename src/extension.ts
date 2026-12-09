@@ -1419,42 +1419,26 @@ function formatSelfSpeculationStatus(bridge: SelfSpeculationCoordinatorSnapshot)
 		`${bridge.failures} failures${bridge.lastError ? `, last error: ${bridge.lastError}` : ""}`,
 	].join("; ");
 }
-function activeModelReference(ctx: ExtensionContext): string {
-	return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "active model";
-}
-function bestCapabilityState(states: readonly ExecutionWorldHealthState[]): ExecutionWorldHealthState {
-	return states.includes("ready") ? "ready" : states.includes("registered") ? "registered" : "unavailable";
-}
-function processRouteCapability(state: ProcessRouteSnapshot["state"]): ExecutionWorldHealthState {
-	return state === "ready" ? "ready" : state === "idle" || state === "probing" ? "registered" : "unavailable";
-}
-function searchExecutionLabel(mode: string): string {
-	return mode === "captured" ? "Captured search" : "Native Pi";
-}
-function processRouteLabel(state: ProcessRouteSnapshot["state"]): string {
-	return {
-		disabled: "Disabled",
-		idle: "Idle",
-		probing: "Checking",
-		ready: "Ready",
-		unavailable: "Unavailable",
-	}[state];
-}
+const activeModelReference = (ctx: ExtensionContext) => (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "active model");
+const bestCapabilityState = (states: readonly ExecutionWorldHealthState[]): ExecutionWorldHealthState =>
+	states.includes("ready") ? "ready" : states.includes("registered") ? "registered" : "unavailable";
+const processRouteCapability = (state: ProcessRouteSnapshot["state"]): ExecutionWorldHealthState =>
+	state === "ready" ? "ready" : state === "idle" || state === "probing" ? "registered" : "unavailable";
+const searchExecutionLabel = (mode: string) => (mode === "captured" ? "Captured search" : "Native Pi");
+const PROCESS_ROUTE_LABELS: Record<ProcessRouteSnapshot["state"], string> = {
+	disabled: "Disabled", idle: "Idle", probing: "Checking", ready: "Ready", unavailable: "Unavailable",
+};
+const processRouteLabel = (state: ProcessRouteSnapshot["state"]) => PROCESS_ROUTE_LABELS[state];
 const executionKinds: Record<SpeculativeExecution, string> = {
-	runtime_sandbox: "isolated runtime",
-	resource_snapshot: "sealed file inputs",
-	workspace_branch: "private workspace",
+	runtime_sandbox: "isolated runtime", resource_snapshot: "sealed file inputs", workspace_branch: "private workspace",
 };
 const capabilityLabels: Record<ExecutionWorldHealthState, string> = {
-	ready: "Ready",
-	registered: "Check",
-	unavailable: "Unavailable",
+	ready: "Ready", registered: "Check", unavailable: "Unavailable",
 };
-function formatSubcomputations(metrics: SpeculativeTraceSummary): string[] {
-	return Object.entries(metrics.subcomputations ?? {}).map(([name, { hits, misses, reusedMs }]) =>
-		"Step " + name + " " + formatRatio(hits, hits + misses) + " hits, " + formatDuration(reusedMs) + " reused",
+const formatSubcomputations = (metrics: SpeculativeTraceSummary): string[] =>
+	Object.entries(metrics.subcomputations ?? {}).map(([name, { hits, misses, reusedMs }]) =>
+		`Step ${name} ${formatRatio(hits, hits + misses)} hits, ${formatDuration(reusedMs)} reused`,
 	);
-}
 function formatSpeculativeFooter(
 	settings: EffectiveSpeculativeActionSettings,
 	metrics: SpeculativeActionMetrics,
@@ -1463,28 +1447,24 @@ function formatSpeculativeFooter(
 	const { worlds, actorProcessReplay } = routes;
 	const providers = worlds.length + (actorProcessReplay ? 1 : 0);
 	const ready =
-		worlds.filter((world) => world.state === "ready" || world.observation?.state === "ready").length +
+		worlds.filter((w) => w.state === "ready" || w.observation?.state === "ready").length +
 		(actorProcessReplay && processRouteCapability(actorProcessReplay.state) === "ready" ? 1 : 0);
-	const reuse = metrics.actorProcessReuse;
-	const storageWorlds = worlds.filter((world) => world.storage);
-	const storedEntries = storageWorlds.reduce((total, world) => total + (world.storage?.entries ?? 0), 0);
-	const storedBytes = storageWorlds.reduce((total, world) => total + (world.storage?.bytes ?? 0), 0);
+	const storageWorlds = worlds.filter((w) => w.storage);
+	const storedEntries = storageWorlds.reduce((t, w) => t + (w.storage?.entries ?? 0), 0);
+	const storedBytes = storageWorlds.reduce((t, w) => t + (w.storage?.bytes ?? 0), 0);
 	return [
 		`spec: ${settings.enabled ? "on" : "off"}, reuse: ${settings.reuseEnabled ? "on" : "off"}`,
 		metrics.tasks > 0 ? `${formatSpeedup(metrics)}; ${formatHiddenCompute(metrics)}` : "Tool SpeedUp n/a",
 		`tools reused ${formatRatio(metrics.speculativeHits, metrics.actorActions)}`,
 		...formatSubcomputations(metrics),
-		...(hasProcessReuse(reuse) ? [`Bash Actor ${formatActorProcessFooter(reuse)}`] : []),
+		...(hasProcessReuse(metrics.actorProcessReuse) ? [`Bash Actor ${formatActorProcessFooter(metrics.actorProcessReuse)}`] : []),
 		`live results ${metrics.cache.resultEntries}/${metrics.cache.cacheCapacity} (${formatBytes(metrics.cache.resultBytes)})`,
 		...(storageWorlds.length ? [`reuse history ${storedEntries} entries (${formatBytes(storedBytes)})`] : []),
 		providers > 0 ? `providers ${ready}/${providers} ready` : "providers probing",
 		"unsafe→Actor",
 	].join(" · ");
 }
-function executionWorldSummary(
-	tools: ReadonlyMap<string, ToolCapabilityRow>,
-	routes: ExecutionRoutesSnapshot,
-): string {
+function executionWorldSummary(tools: ReadonlyMap<string, ToolCapabilityRow>, routes: ExecutionRoutesSnapshot): string {
 	const { worlds, actorProcessReplay } = routes;
 	if (!worlds.length && !actorProcessReplay) return "Execution capabilities: unavailable";
 	return [
@@ -1492,149 +1472,95 @@ function executionWorldSummary(
 		capabilityTable(tools),
 		...(routes.searchDetail ? [`Search executor: ${routes.searchDetail}`] : []),
 		"Providers:",
-		...(actorProcessReplay
-			? [
-					`- Native child reuse: ${processRouteLabel(actorProcessReplay.state)} — ${actorProcessReplay.detail}`,
-				]
-			: []),
+		...(actorProcessReplay ? [`- Native child reuse: ${processRouteLabel(actorProcessReplay.state)} — ${actorProcessReplay.detail}`] : []),
 		...worlds.map(
-			(world) =>
-				`- ${executionKinds[world.isolation]} (${world.id}): Fork ${capabilityLabels[world.state]} — ${world.detail}; Observe ${world.observation ? `${capabilityLabels[world.observation.state]} — ${world.observation.detail}` : "Unavailable"}${
-					world.storage
-						? `; storage ${world.storage.entries}/${world.storage.maxEntries}, ${formatBytes(world.storage.bytes)}/${formatBytes(world.storage.maxBytes)}, ${world.storage.orphanArtifacts ?? 0} orphan artifacts${world.storage.overBudget ? "; over budget" : ""}`
+			(w) =>
+				`- ${executionKinds[w.isolation]} (${w.id}): Fork ${capabilityLabels[w.state]} — ${w.detail}; Observe ${w.observation ? `${capabilityLabels[w.observation.state]} — ${w.observation.detail}` : "Unavailable"}${
+					w.storage
+						? `; storage ${w.storage.entries}/${w.storage.maxEntries}, ${formatBytes(w.storage.bytes)}/${formatBytes(w.storage.maxBytes)}, ${w.storage.orphanArtifacts ?? 0} orphan artifacts${w.storage.overBudget ? "; over budget" : ""}`
 						: ""
 				}`,
 		),
 	].join("\n");
 }
 function capabilityTable(tools: ReadonlyMap<string, ToolCapabilityRow>): string {
-	const rows = [...tools].map(([tool, capability]) => [
-		tool,
-		capabilityLabels[capability.replay],
-		capabilityLabels[capability.observe],
-		capabilityLabels[capability.fork],
-	]);
-	const table = [["Tool", "Replay", "Observe", "Fork"], ...rows];
-	const widths = table[0]!.map((_, column) => Math.max(...table.map((row) => row[column]!.length)));
-	return table
-		.map((row) =>
-			row
-				.map((cell, column) => cell.padEnd(widths[column]!))
-				.join("  ")
-				.trimEnd(),
+	const table = [
+		["Tool", "Replay", "Observe", "Fork"],
+		...[...tools].map(([tool, c]) => [tool, capabilityLabels[c.replay], capabilityLabels[c.observe], capabilityLabels[c.fork]]),
+	];
+	const widths = table[0]!.map((_, col) => Math.max(...table.map((row) => row[col]!.length)));
+	return table.map((row) => row.map((cell, col) => cell.padEnd(widths[col]!)).join("  ").trimEnd()).join("\n");
+}
+const tallySummary = (counts: Readonly<Record<string, readonly number[]>>, fmt: (c: readonly number[]) => string) =>
+	Object.entries(counts).map(([k, v]) => `${k} ${fmt(v)}`).join("; ") || "none";
+const modeSummary = (sources: SpeculativeTraceSummary["modesBySource"]) =>
+	Object.entries(sources)
+		.flatMap(([source, modes]) =>
+			Object.entries(modes).map(([mode, r]) =>
+				`${source === "pattern_aware" ? mode : `${source}/${mode}`}: ${r.matched}/${r.observed} matched, ${r.adopted} adopted; ${formatDuration(r.hiddenComputeMs)} hidden, ${formatDuration(r.productionMs)} production wall (${r.started} started)`,
+			),
 		)
-		.join("\n");
-}
-function tallySummary(
-	counts: Readonly<Record<string, readonly number[]>>,
-	format: (counts: readonly number[]) => string,
-): string {
-	return (
-		Object.entries(counts)
-			.map(([key, value]) => `${key} ${format(value)}`)
-			.join("; ") || "none"
-	);
-}
-function modeSummary(sources: SpeculativeTraceSummary["modesBySource"]): string {
-	return (
-		Object.entries(sources)
-			.flatMap(([source, modes]) =>
-				Object.entries(modes).map(([mode, result]) => {
-					const label = source === "pattern_aware" ? mode : `${source}/${mode}`;
-					return `${label}: ${result.matched}/${result.observed} matched, ${result.adopted} adopted; ${formatDuration(result.hiddenComputeMs)} hidden, ${formatDuration(result.productionMs)} production wall (${result.started} started)`;
-				}),
-			)
-			.join("; ") || "none"
-	);
-}
-function countSummary(counts: Readonly<Record<string, number>>): string {
-	const entries = Object.entries(counts).sort(([leftKey, left], [rightKey, right]) =>
-		right === left ? leftKey.localeCompare(rightKey) : right - left,
-	);
-	return entries.length > 0 ? entries.map(([key, count]) => `${key}=${count}`).join(", ") : "none";
-}
+		.join("; ") || "none";
+const countSummary = (counts: Readonly<Record<string, number>>) =>
+	Object.entries(counts)
+		.sort(([lk, l], [rk, r]) => (r === l ? lk.localeCompare(rk) : r - l))
+		.map(([k, n]) => `${k}=${n}`)
+		.join(", ") || "none";
 type TimingSummary = Pick<SpeculativeTraceSummary, "toolComputeMs" | "hiddenComputeMs"> & {
 	readonly hiddenComputeIncomplete?: true;
 	readonly adoptionWaitMs?: number;
 };
-function formatHiddenCompute(timing: TimingSummary): string {
-	return `${formatDuration(timing.hiddenComputeMs)} tool computation hidden${timing.hiddenComputeIncomplete ? " (known lower bound)" : ""}`;
-}
-function formatTaskTiming(timing: TimingSummary): string {
-	return (
-		`${formatSpeedup(timing)}; ${formatHiddenCompute(timing)}; ` +
-		`${formatDuration(timing.toolComputeMs ?? NaN)} total tool computation` +
-		(timing.adoptionWaitMs === undefined
-			? ""
-			: `; ${formatDuration(timing.adoptionWaitMs)} adoption/control wait`)
-	);
-}
-function formatSpeedup(timing: TimingSummary): string {
-	const ratio = toolSpeedup(timing);
-	return `Tool SpeedUp ${ratio === null ? (!timing.hiddenComputeIncomplete && Number.isFinite(timing.toolComputeMs) && timing.toolComputeMs === timing.hiddenComputeMs && timing.hiddenComputeMs > 0 ? "fully hidden" : "n/a") : `${ratio.toFixed(2)}x`}`;
-}
+const formatHiddenCompute = (t: TimingSummary) =>
+	`${formatDuration(t.hiddenComputeMs)} tool computation hidden${t.hiddenComputeIncomplete ? " (known lower bound)" : ""}`;
+const formatTaskTiming = (t: TimingSummary) =>
+	`${formatSpeedup(t)}; ${formatHiddenCompute(t)}; ${formatDuration(t.toolComputeMs ?? NaN)} total tool computation${t.adoptionWaitMs === undefined ? "" : `; ${formatDuration(t.adoptionWaitMs)} adoption/control wait`}`;
+const formatSpeedup = (t: TimingSummary) => {
+	const ratio = toolSpeedup(t);
+	return `Tool SpeedUp ${ratio === null ? (!t.hiddenComputeIncomplete && Number.isFinite(t.toolComputeMs) && t.toolComputeMs === t.hiddenComputeMs && t.hiddenComputeMs > 0 ? "fully hidden" : "n/a") : `${ratio.toFixed(2)}x`}`;
+};
 function formatDuration(ms: number): string {
 	if (!Number.isFinite(ms)) return "n/a";
-	const value = Math.max(0, ms);
-	if (value > 0 && value < 1) return "<1ms";
-	if (value < 1000) return `${Math.round(value)}ms`;
-	if (value < 60000) return `${(value / 1000).toFixed(value < 10000 ? 1 : 0).replace(/\.0$/, "")}s`;
-	const seconds = Math.round(value / 1000);
-	return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+	const v = Math.max(0, ms);
+	if (v > 0 && v < 1) return "<1ms";
+	if (v < 1000) return `${Math.round(v)}ms`;
+	if (v < 60000) return `${(v / 1000).toFixed(v < 10000 ? 1 : 0).replace(/\.0$/, "")}s`;
+	const s = Math.round(v / 1000);
+	return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 function formatBytes(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-	if (bytes < 1024) return `${Math.round(bytes)} B`;
-	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KiB`;
-	if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MiB`;
-	return `${(bytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, "")} GiB`;
+	const units = ["B", "KiB", "MiB", "GiB"];
+	let u = 0;
+	let v = bytes;
+	while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+	return u === 0 ? `${Math.round(v)} B` : `${v.toFixed(1).replace(/\.0$/, "")} ${units[u]}`;
 }
-function formatPercent(value: number): string {
-	return `${Math.round(value * 100)}%`;
-}
-function formatNumber(value: number): string {
-	return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(3)));
-}
-function formatRatio(numerator: number, denominator: number): string {
-	return `${numerator}/${denominator} (${denominator > 0 ? formatPercent(numerator / denominator) : "n/a"})`;
-}
-function hasProcessReuse(reuse: WorldReuseMetrics): boolean {
-	return reuse.requests + reuse.wholeCommandRequests + reuse.fileInputHits + reuse.fileInputsPublished > 0;
-}
-function formatProcessWorkReuse(reuse: WorldReuseMetrics): string {
-	const hits = reuse.hits + reuse.wholeCommandHits;
-	const workMs = reuse.reusedProcessMs + reuse.wholeCommandReusedProcessMs;
+const formatPercent = (v: number) => `${Math.round(v * 100)}%`;
+const formatNumber = (v: number) => (Number.isInteger(v) ? String(v) : String(Number(v.toFixed(3))));
+const formatRatio = (num: number, den: number) => `${num}/${den} (${den > 0 ? formatPercent(num / den) : "n/a"})`;
+const hasProcessReuse = (r: WorldReuseMetrics) =>
+	r.requests + r.wholeCommandRequests + r.fileInputHits + r.fileInputsPublished > 0;
+function formatProcessWorkReuse(r: WorldReuseMetrics): string {
+	const hits = r.hits + r.wholeCommandHits;
+	const workMs = r.reusedProcessMs + r.wholeCommandReusedProcessMs;
 	return [
-		reuse.wholeCommandRequests
-			? `whole ${formatRatio(reuse.wholeCommandHits, reuse.wholeCommandRequests)}`
-			: "",
-		reuse.requests ? `child ${formatRatio(reuse.hits, reuse.requests)}` : "",
-		reuse.fileInputHits || reuse.fileInputsPublished
-			? `${reuse.fileInputHits} file inputs reused, ${reuse.fileInputsPublished} published`
-			: "",
-		hits > 0
-			? workMs > 0
-				? `${formatDuration(workMs)} recorded process work reused`
-				: "work timing unavailable"
-			: "",
-	]
-		.filter(Boolean)
-		.join("; ");
+		r.wholeCommandRequests ? `whole ${formatRatio(r.wholeCommandHits, r.wholeCommandRequests)}` : "",
+		r.requests ? `child ${formatRatio(r.hits, r.requests)}` : "",
+		r.fileInputHits || r.fileInputsPublished ? `${r.fileInputHits} file inputs reused, ${r.fileInputsPublished} published` : "",
+		hits > 0 ? (workMs > 0 ? `${formatDuration(workMs)} recorded process work reused` : "work timing unavailable") : "",
+	].filter(Boolean).join("; ");
 }
-function formatActorProcessReuse(reuse: WorldReuseMetrics): string {
-	const origins = [
-		reuse.sameTurnHits ? `${reuse.sameTurnHits} same-turn` : "",
-		reuse.crossTurnHits ? `${reuse.crossTurnHits} earlier-turn` : "",
-		reuse.unattributedHits ? `${reuse.unattributedHits} stored` : "",
-		reuse.joinedHits ? `${reuse.joinedHits} joined` : "",
-	].filter(Boolean);
-	return [formatProcessWorkReuse(reuse), ...origins].filter(Boolean).join("; ");
+function formatActorProcessReuse(r: WorldReuseMetrics): string {
+	return [
+		formatProcessWorkReuse(r),
+		r.sameTurnHits ? `${r.sameTurnHits} same-turn` : "",
+		r.crossTurnHits ? `${r.crossTurnHits} earlier-turn` : "",
+		r.unattributedHits ? `${r.unattributedHits} stored` : "",
+		r.joinedHits ? `${r.joinedHits} joined` : "",
+	].filter(Boolean).join("; ");
 }
-function formatActorProcessFooter(reuse: WorldReuseMetrics): string {
-	const hits = reuse.hits + reuse.wholeCommandHits;
-	const requests = reuse.requests + reuse.wholeCommandRequests;
-	const workMs = reuse.reusedProcessMs + reuse.wholeCommandReusedProcessMs;
-	return [`${formatRatio(hits, requests)} reused`, workMs > 0 ? `${formatDuration(workMs)} work` : ""]
-		.filter(Boolean)
-		.join(" · ");
+function formatActorProcessFooter(r: WorldReuseMetrics): string {
+	const workMs = r.reusedProcessMs + r.wholeCommandReusedProcessMs;
+	return [`${formatRatio(r.hits + r.wholeCommandHits, r.requests + r.wholeCommandRequests)} reused`, workMs > 0 ? `${formatDuration(workMs)} work` : ""]
+		.filter(Boolean).join(" · ");
 }
