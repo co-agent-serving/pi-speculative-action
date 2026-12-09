@@ -8,6 +8,7 @@ import {
 	openSync,
 	readSync,
 	renameSync,
+	statSync,
 	unlinkSync,
 	utimesSync,
 	writeSync,
@@ -736,6 +737,7 @@ export class ProvenanceCertificateStore {
 		readonly db: DatabaseSync;
 		readonly dev: bigint;
 		readonly ino: bigint;
+		readonly statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
 		schemaVersion?: number;
 	};
 	private readonly inputEntrySummaries = new Map<
@@ -1608,7 +1610,17 @@ export class ProvenanceCertificateStore {
 		signal: AbortSignal,
 	): Promise<Record<string, SQLOutputValue>[] | undefined> {
 		const target = path.join(this.root, "metadata.sqlite");
-		const present = await stat(target, { bigint: true }).catch(ignoreMissing);
+		let present: ReturnType<typeof statSync> | undefined;
+		if (process.platform === "linux") {
+			try {
+				present = statSync(target, { bigint: true });
+			} catch (error) {
+				if (!missing(error)) throw error;
+				present = undefined;
+			}
+		} else {
+			present = await stat(target, { bigint: true }).catch(ignoreMissing);
+		}
 		if (!present) {
 			this.readonlyDb?.db.close();
 			this.readonlyDb = undefined;
@@ -1625,13 +1637,22 @@ export class ProvenanceCertificateStore {
 			this.lastPreparedCatalogs.clear();
 			const opened = new DatabaseSync(target, { readOnly: true });
 			opened.exec("PRAGMA query_only=ON");
-			this.readonlyDb = { db: opened, dev: present.dev, ino: present.ino };
+			this.readonlyDb = { db: opened, dev: present.dev, ino: present.ino, statements: new Map() };
 			database = opened;
 		}
+		const prepareCached = (query: string) => {
+			let stmt = this.readonlyDb!.statements.get(query);
+			if (!stmt) {
+				stmt = database!.prepare(query);
+				if (this.readonlyDb!.statements.size >= 64) this.readonlyDb!.statements.clear();
+				this.readonlyDb!.statements.set(query, stmt);
+			}
+			return stmt;
+		};
 		database.exec("BEGIN");
 		try {
 			const schemaVersion = Number(
-				(database.prepare("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)
+				(prepareCached("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)
 					?.schema_version ?? -1,
 			);
 			if (this.readonlyDb!.schemaVersion !== schemaVersion) {
@@ -1640,10 +1661,11 @@ export class ProvenanceCertificateStore {
 			}
 			const rows: Record<string, SQLOutputValue>[] = [];
 			let bytes = 0;
-			for (const row of database.prepare(sql).iterate(...parameters)) {
+			const maxReadBytes = this.maxReadBytes;
+			for (const row of prepareCached(sql).iterate(...parameters)) {
 				signal.throwIfAborted();
-				bytes += serialize(row).byteLength;
-				if (bytes > this.maxReadBytes) throw new Error("SQLite read result budget exceeded");
+				bytes += estimateSqliteRowBytes(row);
+				if (bytes > maxReadBytes) throw new Error("SQLite read result budget exceeded");
 				rows.push(row);
 			}
 			return rows;
@@ -1991,6 +2013,18 @@ function certificateMaxManifestChunks(cert: ProcessProvenanceCertificate): numbe
 		}
 	}
 	return max;
+}
+function estimateSqliteRowBytes(row: Record<string, SQLOutputValue>): number {
+	let size = 16;
+	for (const key in row) {
+		size += key.length + 8;
+		const val = row[key];
+		if (typeof val === "string") size += Buffer.byteLength(val);
+		else if (val instanceof Uint8Array) size += val.byteLength;
+		else if (typeof val === "number" || typeof val === "bigint") size += 8;
+		else if (val !== null && val !== undefined) size += serialize(val).byteLength;
+	}
+	return size;
 }
 function decodeCertificate(value: unknown): ProcessProvenanceCertificate | undefined {
 	if (typeof value !== "string") return undefined;

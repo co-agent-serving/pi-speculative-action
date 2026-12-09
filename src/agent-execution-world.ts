@@ -436,9 +436,10 @@ export async function evaluateResourceQuery<Output>(
 	const inputSource = publish && Object.freeze({});
 	const discardSealed = () => TimelineInterval.outside(() => sealedLeases.dispose());
 	try {
-		const result = await withFilesystemReadView(
-			undefined,
-			async (fsView) => {
+		const result = await withRetainedFilesystemReadView(() =>
+			withFilesystemReadView(
+				undefined,
+				async (fsView) => {
 				const queryLeases = new LeaseScope();
 				const ownedLeases = new LeaseScope();
 				const tempProofLeases = new LeaseScope();
@@ -810,7 +811,7 @@ export async function evaluateResourceQuery<Output>(
 				}
 			},
 			discardSealed,
-		);
+		));
 		if (result && (!transfer || !result.versions.length || transfer(result.versions))) {
 			sealedLeases.move();
 		}
