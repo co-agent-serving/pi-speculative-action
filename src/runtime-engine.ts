@@ -1,5 +1,4 @@
 import path from "node:path";
-import { serialize } from "node:v8";
 import {
 	actionKeyMatch,
 	type ActionEffect,
@@ -24,6 +23,7 @@ import type {
 import {
 	cloneSharedData,
 	errorDetail,
+	estimateStructuredBytes,
 	hasErrorCode,
 	filesystemPathKey,
 	nonNegativeFinite as finiteValue,
@@ -241,15 +241,8 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		}
 	}
 }
-function estimateValueBytes(value: unknown): number {
-	try {
-		return serialize(value).byteLength;
-	} catch {
-		return Number.MAX_SAFE_INTEGER;
-	}
-}
 function inputIndexBytes(branch: WorldBranch<unknown>): number {
-	return estimateValueBytes(branch.inputResources ?? []);
+	return estimateStructuredBytes(branch.inputResources ?? []);
 }
 interface ViewResource {
 	readonly dispose: () => void | Promise<void>;
@@ -562,7 +555,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const limits = this.limits();
 		if (!limits.maxEntries) return;
 		const output = cloneSharedData(view.output);
-		const bytes = estimateValueBytes(output) + Buffer.byteLength(key.key) + finiteValue(view.capturedBytes);
+		const bytes = estimateStructuredBytes(output) + Buffer.byteLength(key.key) + finiteValue(view.capturedBytes);
 		let existingViewsBytes = 0;
 		for (const item of entry.resultViews?.values() ?? []) existingViewsBytes += item.bytes;
 		const baseBytes = entry.estimatedBytes - existingViewsBytes;
@@ -687,7 +680,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private retain(entry: Entry<Output>, branch: WorldBranch<Output>, execution: TimelineInterval) {
 		const limits = this.limits();
-		entry.estimatedBytes = estimateValueBytes(branch.output) + inputIndexBytes(branch) + branch.capturedBytes;
+		entry.estimatedBytes = estimateStructuredBytes(branch.output) + inputIndexBytes(branch) + branch.capturedBytes;
 		this.running.delete(entry);
 		entry.phase = "settled";
 		entry.work.succeed(branch, execution, execution.completedAt - execution.startedAt);
@@ -973,7 +966,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				lease?.release();
 				entry.pins--;
 				if (entry.phase === "adopted" && !this.pool.has(entry) && !entry.pins)
-					await this.disposeBranch(entry);
+					void this.disposeBranch(entry);
 				else this.releaseUnreferenced(entry);
 				this.trim();
 			}
@@ -1242,7 +1235,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								try {
 									await this.keepInputs(entry, branch, computation, true);
 								} finally {
-									await this.lifetime.release(branch);
+									void this.lifetime.release(branch);
 								}
 							} else {
 								entry.work.start(computation.startedAt);

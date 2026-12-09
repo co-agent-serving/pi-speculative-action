@@ -22,7 +22,6 @@ import { writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
-import { serialize } from "node:v8";
 import path from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline";
@@ -40,6 +39,7 @@ import {
 import { captureStableFile } from "./filesystem-evidence.ts";
 import {
 	asRecord,
+	estimateStructuredBytes,
 	execHostFile,
 	isRecord,
 	isSafeCount,
@@ -548,7 +548,7 @@ async function runCapturedFind(
 							]),
 							async (inputs, active) => {
 								const value = await select(inputs, active);
-								return { value, bytes: serialize(value).byteLength, dispose: () => {} };
+								return { value, bytes: estimateStructuredBytes(value), dispose: () => {} };
 							},
 							async (value) => value,
 							target,
@@ -809,7 +809,7 @@ async function runCapturedGrep(
 				limits.maxInputBytes, limits.maxResultBytes, limits.braceExpandMax]),
 			async (inputs, signal) => {
 				const value = await select(inputs, signal);
-				return { value, bytes: serialize(value).byteLength, dispose: () => {} };
+				return { value, bytes: estimateStructuredBytes(value), dispose: () => {} };
 			},
 			async (value) => value, target, active,
 		)
@@ -877,7 +877,7 @@ async function runCapturedGrep(
 	const matchesFor = (source: string) => {
 		const build = async (inputs: ToolFilesystemOperations, signal: AbortSignal) => {
 			const value = await enqueue(source, inputs, signal);
-			return { value, bytes: serialize(value).byteLength, dispose: () => {} };
+			return { value, bytes: estimateStructuredBytes(value), dispose: () => {} };
 		};
 		const key = JSON.stringify([source, query.pattern, !!query.ignoreCase, !!query.literal]);
 		const consume = async (rows: GrepMatch[]) => {

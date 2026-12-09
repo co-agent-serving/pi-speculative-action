@@ -3356,7 +3356,17 @@ async function sealSessionEvidence(
 			external,
 			writers.flatMap((writer) => writer.evidence ?? []),
 		);
-		for (const reason of evidence.incompleteReasons) markSessionUnadoptable(session, `top_evidence:${reason}`);
+		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
+		for (const reason of evidence.incompleteReasons) {
+			if (
+				retryableCoverage &&
+				(reason === "workspace_directory_not_materialized" || reason === "partial_workspace_write")
+			) {
+				session.incompleteReasons.add(`top_evidence:${reason}`);
+			} else {
+				markSessionUnadoptable(session, `top_evidence:${reason}`);
+			}
+		}
 		session.sealing.topLevelEvidence = {
 			...evidence,
 			complete: evidence.complete && session.incompleteReasons.size === 0,

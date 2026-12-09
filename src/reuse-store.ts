@@ -27,7 +27,6 @@ import {
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { serialize } from "node:v8";
 import {
 	currentSpeculativeConfiguration,
 	nonNegativeNumber,
@@ -56,6 +55,7 @@ import {
 	hasErrorCode,
 	ignoreMissing,
 	digestObject,
+	estimateStructuredBytes,
 	filesystemPathKey,
 	isSafeCount,
 	isSha256Digest,
@@ -1602,7 +1602,7 @@ export class ProvenanceCertificateStore {
 			const maxReadBytes = this.maxReadBytes;
 			for (const row of prepareCached(sql).iterate(...parameters)) {
 				signal.throwIfAborted();
-				bytes += estimateSqliteRowBytes(row);
+				bytes += estimateStructuredBytes(row);
 				if (bytes > maxReadBytes) throw new Error("SQLite read result budget exceeded");
 				rows.push(row);
 			}
@@ -1961,18 +1961,6 @@ function certificateMaxManifestChunks(cert: ProcessProvenanceCertificate): numbe
 		}
 	}
 	return max;
-}
-function estimateSqliteRowBytes(row: Record<string, SQLOutputValue>): number {
-	let size = 16;
-	for (const key in row) {
-		size += key.length + 8;
-		const val = row[key];
-		if (typeof val === "string") size += Buffer.byteLength(val);
-		else if (val instanceof Uint8Array) size += val.byteLength;
-		else if (typeof val === "number" || typeof val === "bigint") size += 8;
-		else if (val !== null && val !== undefined) size += serialize(val).byteLength;
-	}
-	return size;
 }
 function decodeCertificate(value: unknown): ProcessProvenanceCertificate | undefined {
 	if (typeof value !== "string") return undefined;

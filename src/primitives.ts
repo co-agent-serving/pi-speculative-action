@@ -330,6 +330,57 @@ function isArrayIndex(value: string) {
 export function isObject(value: unknown): value is object {
 	return value !== null && typeof value === "object";
 }
+/** Fast approximate byte-size estimator replacing hot-path `v8.serialize(value).byteLength`. */
+export function estimateStructuredBytes(value: unknown, seen?: Set<object>): number {
+	if (value === null || value === undefined || typeof value === "boolean") return 4;
+	if (typeof value === "number" || typeof value === "bigint") return 8;
+	if (typeof value === "string") return Buffer.byteLength(value) + 8;
+	if (typeof value === "function" || typeof value === "symbol") return Number.MAX_SAFE_INTEGER;
+	if (typeof value !== "object") return 8;
+	if (types.isProxy(value)) return Number.MAX_SAFE_INTEGER;
+	if (ArrayBuffer.isView(value)) return value.byteLength + 16;
+	if (value instanceof ArrayBuffer) return value.byteLength + 16;
+	if (value instanceof Date) return 16;
+	if (value instanceof RegExp) return Buffer.byteLength(value.source) + 16;
+	if (value instanceof Error) return Buffer.byteLength(value.message) + 64;
+	const active = seen ?? new Set<object>();
+	if (active.has(value)) return 8;
+	active.add(value);
+	let size = 16;
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			const item = estimateStructuredBytes(value[i], active);
+			if (item === Number.MAX_SAFE_INTEGER) return item;
+			size += item;
+		}
+		return size;
+	}
+	if (value instanceof Map) {
+		for (const [k, v] of value) {
+			const ks = estimateStructuredBytes(k, active);
+			const vs = estimateStructuredBytes(v, active);
+			if (ks === Number.MAX_SAFE_INTEGER || vs === Number.MAX_SAFE_INTEGER) return Number.MAX_SAFE_INTEGER;
+			size += ks + vs;
+		}
+		return size;
+	}
+	if (value instanceof Set) {
+		for (const v of value) {
+			const vs = estimateStructuredBytes(v, active);
+			if (vs === Number.MAX_SAFE_INTEGER) return vs;
+			size += vs;
+		}
+		return size;
+	}
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+		const vs = estimateStructuredBytes(record[key], active);
+		if (vs === Number.MAX_SAFE_INTEGER) return vs;
+		size += Buffer.byteLength(key) + 8 + vs;
+	}
+	return size;
+}
 export const execHostFile = promisify(execFile);
 /** Resolve a trusted host executable from explicit paths before consulting PATH. */
 export async function resolveHostExecutable(

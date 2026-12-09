@@ -56,6 +56,7 @@ import {
 } from "./filesystem-evidence.ts";
 import {
 	containsFilesystemPath,
+	estimateStructuredBytes,
 	filesystemPathKey,
 	hasErrorCode,
 	isSafeCount,
@@ -485,6 +486,11 @@ const preparationMetadataBytes = (
 	return bytes;
 };
 const parsedResourcePayloads = new WeakMap<object, Map<string, PersistentResourcePayload>>();
+const PERSISTENT_SCOPES = new Set([
+	"content", "tree_content", "entries", "tree_entries", "stat",
+	"type", "entry", "exists", "names", "resolution",
+]);
+const PERSISTENT_ENTRY_TYPES = new Set(["file", "directory", "alias", "special", "missing"]);
 function parsePersistentResourcePayload(value: unknown, root: string): PersistentResourcePayload {
 	if (value && typeof value === "object") {
 		const cached = parsedResourcePayloads.get(value)?.get(root);
@@ -510,25 +516,13 @@ function parsePersistentResourcePayload(value: unknown, root: string): Persisten
 		payload.entries.length > speculativeConfig().subcomputation.maxStepObjectNodes
 	)
 		return invalid();
-	const scopes = new Set([
-		"content",
-		"tree_content",
-		"entries",
-		"tree_entries",
-		"stat",
-		"type",
-		"entry",
-		"exists",
-		"names",
-		"resolution",
-	]);
 	const keys = new Set<string>();
 	for (const observation of payload.observations) {
 		if (
 			!observation ||
 			!absolute(observation.path) ||
 			!containsFilesystemPath(root, observation.path) ||
-			!scopes.has(observation.scope) ||
+			!PERSISTENT_SCOPES.has(observation.scope) ||
 			typeof observation.fingerprint !== "string" ||
 			!/^[0-9a-f]{64}$/.test(observation.fingerprint) ||
 			(observation.stamp !== undefined && typeof observation.stamp !== "string")
@@ -562,7 +556,7 @@ function parsePersistentResourcePayload(value: unknown, root: string): Persisten
 			!containsFilesystemPath(root, target) ||
 			targets.has(target) ||
 			!entry ||
-			!["file", "directory", "alias", "special", "missing"].includes(entry.type) ||
+			!PERSISTENT_ENTRY_TYPES.has(entry.type) ||
 			!entry.dependency ||
 			!keys.has(entry.dependency) ||
 			(entry.realPath !== undefined &&
@@ -1377,7 +1371,7 @@ export class ResourceReadView {
 							resource = evaluation.output;
 							pending.computation = TimelineInterval.own(evaluation.computation);
 							pending.cancellation.signal.throwIfAborted();
-							computationBytes = serialize(TimelineInterval.serialize(pending.computation)).byteLength;
+							computationBytes = estimateStructuredBytes(TimelineInterval.serialize(pending.computation));
 							shareable = !frame.foreignInputs && resource.cacheable !== false;
 							if (!shareable) updatePreparedSharing(pending, { kind: "settled", shareable: false });
 							else if (frame.collectProofs?.size) retainProofs(frame.collectProofs.values());

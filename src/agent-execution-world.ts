@@ -1,5 +1,4 @@
 import { filesystemModeType } from "./filesystem-evidence.ts";
-import { serialize } from "node:v8";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { BigIntStats } from "node:fs";
@@ -37,7 +36,7 @@ import {
 	withFilesystemReadView,
 	withRetainedFilesystemReadView,
 } from "./filesystem-evidence.ts";
-import { containsFilesystemPath, relativeFilesystemPath, resourceBudgetError } from "./primitives.ts";
+import { containsFilesystemPath, estimateStructuredBytes, relativeFilesystemPath, resourceBudgetError } from "./primitives.ts";
 import {
 	captureResourceVersion,
 	collectResourceComputation,
@@ -1019,7 +1018,7 @@ export function bindResourceOperation(
 	const bytes = (owned: Capture, inputs = true) =>
 		resourceProofBytes(owned.versions) +
 		inputBytes(owned.versions) +
-		(inputs ? serialize([...owned.inputs]).byteLength : 0);
+		(inputs ? estimateStructuredBytes(owned.inputs) : 0);
 	return {
 		filesystem: execute,
 		filesystemRoot: root,

@@ -1,4 +1,3 @@
-import { serialize } from "node:v8";
 import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats, Stats } from "node:fs";
 import {
@@ -105,6 +104,7 @@ import {
 	containsFilesystemPath,
 	digestObject,
 	errorMessage,
+	estimateStructuredBytes,
 	execHostFile,
 	filesystemPathKey,
 	hasErrorCode,
@@ -2302,7 +2302,7 @@ export class WorkspaceSandboxService {
 						for (const { change, names: observed } of listed) {
 							if (!inputs) continue;
 							const names = observed ?? createdEntries.get(change.target);
-							const bytes = names ? serialize(names).byteLength : 0;
+							const bytes = names ? estimateStructuredBytes(names) : 0;
 							const retain = directoryBytes + bytes <= speculativeConfig().filesystem.maxTreeBytes;
 							if (retain) directoryBytes += bytes;
 							inputs.set(change.target, { names: retain ? names : undefined });
