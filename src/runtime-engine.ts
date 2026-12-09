@@ -903,9 +903,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const budget =
 						expectedMs > 0
 							? Math.min(maxWait, Math.max(floorWait, Math.round(expectedMs - headStartMs) + floorWait))
-							: headStartMs >= runtimeCfg.exclusiveJoinWaitBaseMs
-								? maxWait
-								: runtimeCfg.exclusiveJoinWaitBaseMs;
+							: Math.min(maxWait, Math.max(runtimeCfg.exclusiveJoinWaitBaseMs, Math.round(headStartMs)));
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();

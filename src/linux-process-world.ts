@@ -467,7 +467,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										sourceRoot,
 										invocation,
 										parent,
-										backend.bindingPreparationHints(operation),
+										backend.bindingPreparationHints(operation)?.cwd,
 									);
 									if (opPrep.kind === "observed") {
 										preparation = opPrep;
@@ -543,14 +543,13 @@ const PROCESS_PREP_POLICY = Object.freeze({
 	maxObservedRetries: 2,
 	oversizeObservedRetries: 4,
 	maxSeededDirectories: 24,
-	maxPathStatProbes: 32,
 });
-/** Seed cwd ancestors, pure-file parent checkpoints, and workspace paths referenced in command arguments for in-memory mode. */
+/** Seed cwd ancestors and pure-file parent checkpoints for observed-directory in-memory mode. */
 function initialProcessPreparation(
 	sourceRoot: string,
 	invocation: NonNullable<ToolInvocation["process"]> | ProcessExecutionBinding,
 	parent?: WorkspaceCheckpoint,
-	operationHints?: { readonly cwd: string; readonly args: readonly string[] },
+	cwdHint?: string,
 ): { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } {
 	const directories = new Map<string, "entries" | "subtree" | "bounded">([["", "entries"]]);
 	const excludes = speculativeConfig().filesystem.excludes as readonly string[];
@@ -587,50 +586,10 @@ function initialProcessPreparation(
 			}
 		}
 	}
-	const invocationCwd = "command" in invocation ? invocation.cwd : operationHints?.cwd;
-	const rawTokens = "command" in invocation ? invocation.command.split(/[\s;|&()<>]+/) : operationHints?.args;
-	if (!invocationCwd || !rawTokens) return { kind: "observed", directories };
-	const cwdRel = path.relative(sourceRoot, path.resolve(invocationCwd)).split(path.sep).join("/");
-	if (cwdRel && !cwdRel.startsWith("..")) seedAncestors(cwdRel);
-	let statBudget = PROCESS_PREP_POLICY.maxPathStatProbes;
-	for (const raw of rawTokens) {
-		if (directories.size >= PROCESS_PREP_POLICY.maxSeededDirectories || statBudget <= 0) break;
-		let token = raw.replace(/^['"`]+|['"`,;:]+$/g, "");
-		const eq = token.indexOf("=");
-		if (eq > 0 && eq < token.length - 1 && !token.includes("://"))
-			token = token.slice(eq + 1).replace(/^['"`]+|['"`]+$/g, "");
-		if (
-			!token ||
-			token.startsWith("-") ||
-			!/^[A-Za-z0-9_@.+/*?[\]-]+$/.test(token)
-		)
-			continue;
-		const rel = path
-			.relative(sourceRoot, path.resolve(path.isAbsolute(token) ? "" : invocationCwd, token))
-			.split(path.sep)
-			.join("/");
-		if (!rel || rel === "." || rel.startsWith("..") || rel.split("/").includes(".git")) continue;
-		for (let probe = rel; probe && probe !== "." && statBudget > 0; ) {
-			if (directories.has(probe)) break;
-			if (!/[*?[\]]/.test(probe)) {
-				statBudget--;
-				try {
-					const fullProbe = path.join(sourceRoot, probe);
-					if (lstatSync(fullProbe).isDirectory()) {
-						seedAncestors(probe);
-						break;
-					}
-					const parent = path.posix.dirname(probe);
-					if (parent && parent !== ".") seedAncestors(parent);
-					break;
-				} catch {
-					/* Missing path or glob suffix; check parent directory. */
-				}
-			}
-			const parent = path.posix.dirname(probe);
-			if (parent === probe) break;
-			probe = parent === "." ? "" : parent;
-		}
+	const invocationCwd = "command" in invocation ? invocation.cwd : cwdHint;
+	if (invocationCwd) {
+		const cwdRel = path.relative(sourceRoot, path.resolve(invocationCwd)).split(path.sep).join("/");
+		if (cwdRel && !cwdRel.startsWith("..")) seedAncestors(cwdRel);
 	}
 	return { kind: "observed", directories };
 }

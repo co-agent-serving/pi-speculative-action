@@ -1042,6 +1042,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					};
 				if (request.join === false) break;
 				// Each producer advances independently; readiness never grants transfer authority.
+				const joinWaitMaxMs = speculativeConfig().runtime.exclusiveJoinWaitMaxMs;
 				await Promise.allSettled([
 					...records
 						.filter(
@@ -1060,7 +1061,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 										() => true,
 										() => true,
 									) ?? new Promise<never>(() => {}));
-							const advanced = await waitForCompletion(ready, stop);
+							const advanced = await waitForCompletion(ready, stop, running && joinWaitMaxMs > 0 ? joinWaitMaxMs : undefined);
+							if (advanced.status === "deadline") return;
 							if (advanced.status === "completed" && !advanced.value) return;
 							waits.push({
 								handoff: record,

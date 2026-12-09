@@ -267,7 +267,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		preparedOperations: 128,
 		preparedCommands: 16,
 		exclusiveJoinWaitBaseMs: 250,
-		exclusiveJoinWaitMaxMs: 8000,
+		exclusiveJoinWaitMaxMs: 2500,
 		streamPreviewDeferMs: 350,
 		logCharacters: 120,
 		sourceFailureCharacters: 200,

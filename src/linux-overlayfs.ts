@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
@@ -307,6 +307,7 @@ async function startLinuxOverlayfs(
 	const backing = await Promise.all([lowerRoot, upperRoot, workRoot].map((directory) => lstat(directory)));
 	if (!backing.every((directory) => directory.isDirectory() && directory.dev === backing[0]!.dev))
 		throw new Error("OverlayFS lower, upper, and work roots must share one backing filesystem");
+	if ((backing[0]!.mode & 0o7777) !== (backing[1]!.mode & 0o7777)) await chmod(upperRoot, backing[0]!.mode & 0o7777);
 	const child = spawn(
 		binary,
 		[

@@ -134,7 +134,6 @@ const FORK_PROBING_POLICY = Object.freeze({
 	batchIdHashLength: 32,
 	prewarmWaitMaxMs: 3500,
 	maxRetryBackoffShift: 4,
-	externalDrafterInitialDivisor: 3,
 });
 interface PendingFork {
 	readonly schedule: ActorProbeSchedule;
@@ -431,7 +430,6 @@ export interface SelfSpeculationCoordinatorSnapshot extends ReturnType<
 export interface SelfSpeculationVerificationOutcome extends ReturnType<typeof parseVerificationOutcome> {}
 export interface SelfSpeculationCoordinatorOptions {
 	readonly settings: () => SelfSpeculationSettings;
-	readonly drafterActive?: () => boolean;
 	readonly fetch?: typeof globalThis.fetch;
 	readonly requestID?: () => string;
 	readonly actorForkPlanSource?: ActorForkPlanSource;
@@ -540,7 +538,6 @@ const COUNTERS = [
  */
 export class SelfSpeculationCoordinator {
 	private readonly settings: () => SelfSpeculationSettings;
-	private readonly drafterActive?: () => boolean;
 	private readonly fetch: typeof globalThis.fetch;
 	private readonly requestID: () => string;
 	readonly actorForkPlanSource: ActorForkPlanSource;
@@ -575,20 +572,15 @@ export class SelfSpeculationCoordinator {
 	private lastProfileResolutionSource?: string;
 	constructor(options: SelfSpeculationCoordinatorOptions) {
 		this.settings = options.settings;
-		this.drafterActive = options.drafterActive;
 		this.fetch = options.fetch ?? globalThis.fetch;
 		this.requestID = options.requestID ?? randomUUID;
 		this.actorForkPlanSource =
 			options.actorForkPlanSource ??
 			createActorForkPlanSource(() => {
 				const settings = this.active?.settings ?? this.settings();
-				// When an external Drafter already covers t=0, start the first CoT fork early enough for short-CoT turns.
-				const externalDrafter = settings.forkInitialStreamUpdates === 0 && Boolean(this.drafterActive?.());
 				return {
 					maxAttempts: settings.forkMaxAttempts,
-					initialStreamUpdates: externalDrafter
-						? Math.max(1, Math.floor(settings.forkRetryStreamUpdates / FORK_PROBING_POLICY.externalDrafterInitialDivisor))
-						: settings.forkInitialStreamUpdates,
+					initialStreamUpdates: settings.forkInitialStreamUpdates,
 					retryStreamUpdates: settings.forkRetryStreamUpdates,
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,
 				};
@@ -748,7 +740,6 @@ export class SelfSpeculationCoordinator {
 			!settings.forkEnabled ||
 			settings.forkTransport !== "sidecar" ||
 			settings.forkInitialStreamUpdates !== 0 ||
-			this.drafterActive?.() ||
 			!state.requestID ||
 			state.forkTask ||
 			this.active !== state

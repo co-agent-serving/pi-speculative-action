@@ -203,6 +203,7 @@ import {
 	projectFileMutation,
 	sandboxWorkspaceChanges,
 	snapshotDependency,
+	workspaceInputDigest,
 	workspaceInputVersion,
 	WorkspaceSandboxService,
 	WorkspaceStructureCapture,
@@ -3522,10 +3523,9 @@ async function captureDependencies(
 	const captureBefore = sharedWalk(async (relative: string) => {
 		const structure = snapshot.entries.get(relative);
 		if (!structure || structure.kind !== "file") return structure;
-		const content = await workspaceInputVersion(snapshot, relative);
-		if (!content || content.byteLength !== structure.size)
-			throw new Error(`transaction input version is unavailable: ${relative}`);
-		return { ...structure, digest: contentDigest(content) };
+		const digest = await workspaceInputDigest(snapshot, relative);
+		if (!digest) throw new Error(`transaction input version is unavailable: ${relative}`);
+		return { ...structure, digest };
 	});
 	const before = (physicalPath: string) => {
 		const relative = relativeFilesystemPath(snapshot.root, physicalPath);

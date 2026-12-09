@@ -50,6 +50,7 @@ import {
 	captureContent,
 	captureFileContent,
 	ChunkedContent,
+	contentDigest,
 	ContentChunkPool,
 	contentMemory,
 	ownContent,
@@ -74,6 +75,7 @@ import type { FilesystemObservationEvidence, FilesystemTypeEvidence } from "./fi
 import {
 	advanceFilesystemClock,
 	assertNoSymlinkPath,
+	cachedCapture,
 	captureFilesystemEntry,
 	fileIdentity,
 	FILESYSTEM_OBSERVATION_FIELDS,
@@ -88,6 +90,7 @@ import {
 	pinFilesystemObject,
 	pinFilesystemObjectSync,
 	readFilesystemDirectory,
+	rememberCapture,
 	sameFilesystemIdentity,
 	settledFilesystemStat,
 	settleFilesystem,
@@ -1331,9 +1334,16 @@ const workspaceVersions = new WeakMap<
 	WorkspaceStructureSnapshot,
 	(resource: string) => Promise<ContentVersion | undefined>
 >();
+const workspaceDigests = new WeakMap<
+	WorkspaceStructureSnapshot,
+	(resource: string) => Promise<Sha256Digest | undefined>
+>();
 /** The interval borrows its original version, including after a later writer replaces that name. */
 export const workspaceInputVersion = (snapshot: WorkspaceStructureSnapshot, resource: string) =>
 	workspaceVersions.get(snapshot)?.(resource);
+/** Content digest for a transaction input, reusing settled host file digests on live-lower overlays. */
+export const workspaceInputDigest = (snapshot: WorkspaceStructureSnapshot, resource: string) =>
+	workspaceDigests.get(snapshot)?.(resource);
 function createWorkspaceObservation(
 	data: SandboxWorkspaceObservation,
 	sourceChanges: () => ResourceChangeSet,
@@ -3798,7 +3808,13 @@ async function preserveLiveOverlayMetadata(
 	const overlayBlksizeStr = String(overlayBlksize);
 	const fileAtimePolicy = atimePolicy(sourceRoot, false);
 	const dirAtimePolicy = atimePolicy(sourceRoot, true);
-	const rootSource = original.get("")!;
+	const cachedRootSource = original.get("")!;
+	const currentRootSource = await lstat(sourceRoot, { bigint: true }).catch(() => undefined);
+	// Refresh relatime-only atime advances on the host root so metadata projection does not replay stale checkout atime.
+	const rootSource =
+		currentRootSource && sameFilesystemIdentity(cachedRootSource, currentRootSource)
+			? currentRootSource
+			: cachedRootSource;
 	const objects = new Map<string, string>();
 	objects.set(`${overlayDevStr}:${overlayRootStat.ino}`, `${rootSource.dev}:${rootSource.ino}`);
 	const extraMappings = new Map<string, [BigIntStats, BigIntStats, number]>();
@@ -4443,7 +4459,35 @@ async function createWorkspaceTransactionDriver(
 					throw new Error("workspace transaction input exceeds capture limit");
 				return (await readVersion(capture.versions!, resource))?.content;
 			};
-			if (capture.before) workspaceVersions.set(capture.before, input);
+			const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
+				if (capture.status === "contaminated" || !capture.before)
+					throw new Error("workspace transaction input is unavailable");
+				const entry = capture.before.entries.get(resource);
+				if (entry?.kind !== "file") return undefined;
+				const versions = capture.versions!;
+				const expected =
+					workspace.liveLower && !versions.files.has(resource) && !workspace.baselineFrontier.has(resource)
+						? workspace.liveOriginal?.get(resource)
+						: undefined;
+				if (expected?.isFile() && Number(expected.size) === entry.size) {
+					const fullPath = path.join(workspace.sourceRoot, resource);
+					const cached = cachedCapture(expected, fullPath);
+					if (cached) return `sha256:${cached.hash}`;
+					const takenAtMs = Date.now();
+					const state = await readVersion(versions, resource);
+					if (!state || state.content.byteLength !== entry.size) return undefined;
+					const digest = contentDigest(state.content);
+					if (state.identity && settledFilesystemStat(state.identity, takenAtMs, fullPath))
+						rememberCapture({ identity: fileIdentity(state.identity), hash: digest.slice(7) }, takenAtMs);
+					return digest;
+				}
+				const content = (await readVersion(versions, resource))?.content;
+				return content && content.byteLength === entry.size ? contentDigest(content) : undefined;
+			};
+			if (capture.before) {
+				workspaceVersions.set(capture.before, input);
+				workspaceDigests.set(capture.before, inputDigest);
+			}
 			active.add(capture);
 			return {
 				readBefore: (resource, maxBytes) =>

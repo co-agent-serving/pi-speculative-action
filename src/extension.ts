@@ -441,7 +441,6 @@ async function installController(
 			const configured = settings().selfSpeculation;
 			return settings().enabled ? configured : { ...configured, enabled: false };
 		},
-		drafterActive: () => settings().enabled && settings().drafterEnabled,
 		fetch: dependencies.selfSpeculationFetch,
 		// Without reasoning, the Drafter must answer with the calls the Actor's own reasoning is heading for.
 		draftFork: async ({ model, context: actorContext, reasoning, content, signal, temperature }) => {
