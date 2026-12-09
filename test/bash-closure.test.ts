@@ -1,7 +1,10 @@
 import { link, lstat, lutimes, mkdir, open, readFile, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createWriteTool } from "@earendil-works/pi-coding-agent";
 import { expect, vi } from "vitest";
+import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
+import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
 import { FILESYSTEM_OBSERVATION_FIELDS } from "../src/filesystem-evidence.ts";
 import { createCompletedProcessExecutionWorld } from "../src/linux-process-world.ts";
@@ -111,6 +114,24 @@ processTest("an oversized checkout seals only directories demanded by the proces
 	expect((await listing.validate!()).status).toBe("valid");
 	await f.write("src/nested/input", "modified\n");
 	expect((await branch.validate!()).status).toBe("stale");
+	// Chained bash after an in-place edit seeds ancestor directories and stays in observed partial capture on >512MB repos.
+	const writeTool = createWriteTool(f.workspace);
+	const writeArgs = { path: "src/nested/input", content: "chained\n" };
+	const writeAction = PI_ACTION_SEMANTICS.buildKey("write", writeArgs, f.workspace, "stock", {
+		fingerprint: "stock",
+		context: resolvePiToolInvocation("write", writeArgs, { cwd: f.workspace, environment: {} }),
+	})!;
+	const writeBranch = await f.workspaceSandbox.createExecutionWorld().speculation!.execute({
+		cwd: f.workspace, tool: writeTool, toolName: "write", args: writeArgs, action: writeAction,
+		callID: "chain-write", signal: new AbortController().signal,
+	});
+	await using _writeBranch = onExit(async () => { await writeBranch.dispose?.(); });
+	const chainedBash = await f.fork("cat src/nested/input", { parentCheckpoint: writeBranch.checkpoint });
+	await using _chainedBash = onExit(async () => { await chainedBash.dispose?.(); });
+	expect(textOutput(chainedBash.output.result)).toBe("chained\n");
+	await writeBranch.commit();
+	expect((await chainedBash.validate!()).status).toBe("valid");
+	expect(textOutput((await chainedBash.commit()).result)).toBe("chained\n");
 	await expect(f.fork("printf private > newly-created")).rejects.toThrow();
 	await expect(lstat(path.join(f.workspace, "newly-created"))).rejects.toMatchObject({ code: "ENOENT" });
 });

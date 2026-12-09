@@ -715,6 +715,8 @@ export interface ExecutionOperationBinding {
 	readonly semantics: Pick<ActionSemanticsDefinition, "effect" | "requirements" | "resourceScope">;
 	/** Live preparation hint only; true never replaces backend permission or dependency checks. */
 	readonly available?: boolean;
+	/** Latest observed execution duration (ms) for prioritizing expensive operations during preparation. */
+	readonly executionMs?: number;
 	/** Retrieval hint only. The issuing backend must check the current enclosing action's complete K(a). */
 	readonly permissionHash: string;
 	/** Whether a run now would redo it: no result of it the backend holds is still valid for the workspace. */

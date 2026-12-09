@@ -16,11 +16,11 @@ import {
 } from "./execution-world.ts";
 import type { LinuxProcessBackendOptions, LinuxProcessSession } from "./linux-process-backend.ts";
 import { LinuxProcessReuseBackend } from "./linux-process-backend.ts";
-import { isRecord } from "./primitives.ts";
+import { BoundedRecencyMap, isRecord } from "./primitives.ts";
 import type { ProcessExecutionBinding } from "./process-reuse.ts";
 import { spawnControlled } from "./process-startup.mjs";
 import { controlledRuntimeEnvironment } from "./subcompute.ts";
-import type { WorkspaceDirectoryReads, WorkspaceSandboxOptions } from "./workspace-sandbox.ts";
+import type { WorkspaceCheckpoint, WorkspaceDirectoryReads, WorkspaceSandboxOptions } from "./workspace-sandbox.ts";
 import { UnprovenWorkspaceRead, WorkspaceSandboxService } from "./workspace-sandbox.ts";
 let cachedProcessHelpers: Promise<[any, any]> | undefined;
 const loadProcessHelpers = () =>
@@ -203,6 +203,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				effect: "unbounded" as const,
 				requirements: UNRESTRICTED_PROCESS_EFFECTS,
 			}),
+			executionMs: binding.executionMs,
 			get available() {
 				return reference.deref()?.available ?? false;
 			},
@@ -227,6 +228,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		return binding;
 	};
 	const qualifiedDrivers = new Map<string, Awaited<ReturnType<WorkspaceSandboxService["qualify"]>>>();
+	// Remember workspace seed signatures that escalated observed -> full so repeated broad commands skip the wasted retry.
+	const fullCaptureSeeds = new BoundedRecencyMap<string, true>(PROCESS_PREP_POLICY.fullCaptureSeedCacheEntries);
 	let backendChecked = false;
 	const qualify = async (sourceRoot: string) => {
 		const root = path.resolve(sourceRoot);
@@ -335,12 +338,21 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					const sourceRoot = path.resolve(context.cwd);
 					const selected = (operation && qualifiedDrivers.get(sourceRoot)) || (await qualify(sourceRoot));
 					const parent = workspaceSandbox.checkpoint(context.parentCheckpoint, sourceRoot);
+					const initialPrep =
+						!operation && selected.driver === "in_memory"
+							? initialProcessPreparation(sourceRoot, invocation, parent)
+							: ({ kind: "full" } as const);
+					const seedKey =
+						!parent && !operation && initialPrep.kind === "observed"
+							? `${sourceRoot}\0${[...initialPrep.directories.keys()].sort().join("\0")}`
+							: undefined;
 					let preparation: { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } =
-						!parent && !operation && selected.driver === "in_memory"
-							? initialProcessPreparation(sourceRoot, invocation)
-							: { kind: "full" };
+						seedKey && fullCaptureSeeds.has(seedKey) ? { kind: "full" } : initialPrep;
 					let observedRetries = 0;
-					let lastObserved: WorkspaceDirectoryReads | undefined;
+					let lastObserved: WorkspaceDirectoryReads | undefined =
+						initialPrep.kind === "observed" ? initialPrep.directories : undefined;
+					let escalatedFromObserved = false;
+					let triedObservedOperation = false;
 					for (;;) {
 						context.onPreparationStart?.();
 						await using inputs = !parent ? backend.fileInputs(sourceRoot, context.signal, context.inputs) : undefined;
@@ -414,6 +426,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									directories,
 								),
 							);
+							if (seedKey && escalatedFromObserved && preparation.kind === "full") fullCaptureSeeds.set(seedKey, true);
 							const branch = workspaceSandbox.branch(
 								{
 									cwd: sourceRoot,
@@ -449,14 +462,28 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							context.signal.throwIfAborted();
 							if (
 								preparation.kind === "full" &&
-								lastObserved &&
-								observedRetries <= PROCESS_PREP_POLICY.oversizeObservedRetries &&
 								error instanceof Error &&
 								error.message.includes("workspace snapshot exceeds configured limits")
 							) {
-								preparation = { kind: "observed", directories: lastObserved };
-								lastObserved = undefined;
-								continue;
+								if (seedKey) fullCaptureSeeds.delete(seedKey);
+								if (lastObserved && observedRetries <= PROCESS_PREP_POLICY.oversizeObservedRetries) {
+									preparation = { kind: "observed", directories: lastObserved };
+									lastObserved = undefined;
+									continue;
+								}
+								if (operation && selected.driver === "in_memory" && !triedObservedOperation) {
+									triedObservedOperation = true;
+									const opPrep = initialProcessPreparation(
+										sourceRoot,
+										invocation,
+										parent,
+										backend.bindingPreparationHints(operation),
+									);
+									if (opPrep.kind === "observed") {
+										preparation = opPrep;
+										continue;
+									}
+								}
 							}
 							if (
 								preparation.kind === "full" ||
@@ -478,6 +505,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										newDirs >= PROCESS_PREP_POLICY.fullCaptureNewDirsThreshold ||
 										next.size >= PROCESS_PREP_POLICY.fullCaptureTotalDirsThreshold
 									) {
+										escalatedFromObserved = true;
 										preparation = { kind: "full" };
 									} else {
 										// Promote small shallow parents of newly discovered directories to subtrees to avoid multi-hop retries
@@ -496,10 +524,12 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										preparation = { kind: "observed", directories: next };
 									}
 								} else {
+									escalatedFromObserved = true;
 									preparation = { kind: "full" };
 								}
 							} else {
 								lastObserved = undefined;
+								escalatedFromObserved = true;
 								preparation = { kind: "full" };
 							}
 						}
@@ -508,6 +538,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			},
 			dispose: async () => {
 				qualifiedDrivers.clear();
+				fullCaptureSeeds.clear();
 				try {
 					await backend.dispose();
 				} finally {
@@ -550,6 +581,7 @@ function processInvocation(value: unknown): ToolInvocation["process"] | undefine
 const PROCESS_PREP_POLICY = Object.freeze({
 	maxObservedRetries: 2,
 	oversizeObservedRetries: 4,
+	fullCaptureSeedCacheEntries: 64,
 	fullCaptureNewDirsThreshold: 48,
 	fullCaptureTotalDirsThreshold: 192,
 	maxSeededDirectories: 24,
@@ -571,26 +603,51 @@ function canPromoteDirectorySubtree(fullPath: string): boolean {
 		return false;
 	}
 }
-/** Universally seed cwd ancestors and existing workspace paths referenced in command arguments. */
+/** Universally seed cwd ancestors, pure-file parent checkpoints, and workspace paths referenced in command arguments. */
 function initialProcessPreparation(
 	sourceRoot: string,
 	invocation: NonNullable<ToolInvocation["process"]> | ProcessExecutionBinding,
+	parent?: WorkspaceCheckpoint,
+	operationHints?: { readonly cwd: string; readonly args: readonly string[] },
 ): { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } {
 	const directories = new Map<string, "entries" | "subtree" | "bounded">([["", "entries"]]);
-	if (!("command" in invocation)) return { kind: "observed", directories };
-	const seedAncestors = (relativeDir: string) => {
+	const excludes = speculativeConfig().filesystem.excludes as readonly string[];
+	const isExcludedPath = (relative: string) => relative.split("/").some((segment) => excludes.includes(segment));
+	const seedAncestors = (relativeDir: string): boolean => {
 		for (let cur = relativeDir; cur && cur !== "." && !cur.startsWith("..") && !directories.has(cur); ) {
-			if (directories.size >= PROCESS_PREP_POLICY.maxSeededDirectories || cur.split("/").includes(".git")) return;
+			if (directories.size >= PROCESS_PREP_POLICY.maxSeededDirectories || isExcludedPath(cur)) return false;
 			directories.set(cur, "entries");
-			const parent = path.posix.dirname(cur);
-			if (parent === cur) break;
-			cur = parent === "." ? "" : parent;
+			const parentDir = path.posix.dirname(cur);
+			if (parentDir === cur) break;
+			cur = parentDir === "." ? "" : parentDir;
 		}
+		return true;
 	};
-	const cwdRel = path.relative(sourceRoot, path.resolve(invocation.cwd)).split(path.sep).join("/");
+	if (parent) {
+		for (let current: WorkspaceCheckpoint | undefined = parent; current; current = current.parent) {
+			for (const change of current.changes) {
+				if (change.kind === "directory" || change.aliases || change.object) return { kind: "full" };
+				const rel = path.relative(sourceRoot, path.resolve(change.target)).split(path.sep).join("/");
+				if (!rel || rel === "." || rel.startsWith("..") || isExcludedPath(rel)) return { kind: "full" };
+				const dir = path.posix.dirname(rel);
+				if (dir && dir !== ".") {
+					try {
+						if (!lstatSync(path.join(sourceRoot, dir)).isDirectory()) return { kind: "full" };
+					} catch {
+						return { kind: "full" };
+					}
+					if (!seedAncestors(dir)) return { kind: "full" };
+				}
+			}
+		}
+	}
+	const invocationCwd = "command" in invocation ? invocation.cwd : operationHints?.cwd;
+	const rawTokens = "command" in invocation ? invocation.command.split(/[\s;|&()<>]+/) : operationHints?.args;
+	if (!invocationCwd || !rawTokens) return { kind: "observed", directories };
+	const cwdRel = path.relative(sourceRoot, path.resolve(invocationCwd)).split(path.sep).join("/");
 	if (cwdRel && !cwdRel.startsWith("..")) seedAncestors(cwdRel);
 	let statBudget = PROCESS_PREP_POLICY.maxPathStatProbes;
-	for (const raw of invocation.command.split(/[\s;|&()<>]+/)) {
+	for (const raw of rawTokens) {
 		if (directories.size >= PROCESS_PREP_POLICY.maxSeededDirectories || statBudget <= 0) break;
 		let token = raw.replace(/^['"`]+|['"`,;:]+$/g, "");
 		const eq = token.indexOf("=");
@@ -604,7 +661,7 @@ function initialProcessPreparation(
 		)
 			continue;
 		const rel = path
-			.relative(sourceRoot, path.resolve(path.isAbsolute(token) ? "" : invocation.cwd, token))
+			.relative(sourceRoot, path.resolve(path.isAbsolute(token) ? "" : invocationCwd, token))
 			.split(path.sep)
 			.join("/");
 		if (!rel || rel === "." || rel.startsWith("..") || rel.split("/").includes(".git")) continue;

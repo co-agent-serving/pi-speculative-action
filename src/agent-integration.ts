@@ -1306,7 +1306,11 @@ function assembleAgentExecutionHost(
 							!changed.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))))
 				)
 					return;
-				for (const { key, binding } of remembered.values()) {
+				// Prepare expensive observed operations first (breaking ties by most recent) so builds/tests claim slots before tiny commands.
+				const prioritized = [...remembered.values()]
+					.reverse()
+					.sort((left, right) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0));
+				for (const { key, binding } of prioritized) {
 					const tool = tools.find((t) => t.name === key.tool);
 					if (
 						!tool ||

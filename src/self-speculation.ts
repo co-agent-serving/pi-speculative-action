@@ -133,7 +133,7 @@ export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 const REASONING_PARAGRAPH_BREAK = /\n[ \t]*\n/;
 const FORK_PROBING_POLICY = Object.freeze({
 	deferredStartMinUpdates: 16,
-	externalDrafterMaxAttempts: 4,
+	externalDrafterMaxAttempts: 5,
 	deferredBoundaryMinTextUpdates: 4,
 	minStructuralSpacingUpdates: 8,
 	paragraphBreakTailPadding: 4,
@@ -144,7 +144,7 @@ const FORK_PROBING_POLICY = Object.freeze({
 	structuralDirectMidAttempts: 5,
 	structuralDirectMidMultiplier: 2,
 	structuralDirectLateMultiplier: 3,
-	reserveLateMinMaxAttempts: 6,
+	reserveLateMinMaxAttempts: 5,
 	reserveLateTailAttempts: 2,
 	deferredLateBackoffMultiplier: 8,
 	directLateBackoffMultiplier: 16,

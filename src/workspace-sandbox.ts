@@ -1568,13 +1568,21 @@ const SANDBOX_STAGING_FILE_PREFIX = ".pi-speculative-";
 const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	maxWatchers: 8,
 	maxSourceBaselines: 4,
+	maxBaselinePoolChain: 6,
+	maxIncrementalDirtyEntries: 256,
 	maxSettledBaselineBytes: 128 * 1024 * 1024,
 	maxSettledFileBytes: 16 * 1024 * 1024,
 	maxSettledBaselineEntries: 16384,
 	abortCheckIntervalMask: 63,
+	syncYieldIntervalMask: 127,
 	syncMaterializeDirectMaxBytes: 524288,
 	syncMaterializeAsyncChunkMaxBytes: 65536,
 });
+const POSIX_FILE_TYPE_MASK = 0o170000n;
+const POSIX_MODE_MASK = 0o7777n;
+const POSIX_PERMISSION_MASK = 0o777n;
+const NS_PER_SECOND = 1e9;
+const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 type InMemoryFileOverlay = ReadonlyMap<string, { readonly content: ContentVersion; readonly mode: number }>;
 export interface WorkspaceCheckpoint {
 	readonly token: WorldCheckpoint;
@@ -3005,12 +3013,16 @@ export class WorkspaceSandboxService {
 				cachedBaseline.excludesKey === excludesKey &&
 				cachedBaseline.pools.every((pool) => !pool.closed);
 			const baselineScan = baselineUsable
-				? scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal)
+				? await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal)
 				: "full";
 			if (baselineUsable && baselineScan === "unchanged") {
 				for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 				captured = cachedBaseline.captured;
-			} else if (baselineUsable && typeof baselineScan === "object" && cachedBaseline.pools.length < 6) {
+			} else if (
+				baselineUsable &&
+				typeof baselineScan === "object" &&
+				cachedBaseline.pools.length < WORKSPACE_SANDBOX_CACHE_POLICY.maxBaselinePoolChain
+			) {
 				const settledBaseline = await this.retainSettledBaseline(configured.maxTreeBytes);
 				leases.defer(settledBaseline?.release);
 				if (driver !== "overlayfs") {
@@ -3485,7 +3497,8 @@ async function preserveSnapshotMetadata(
 	const runItems = async <T>(items: readonly T[], syncFn: (item: T) => void, asyncFn: (item: T) => Promise<void>) => {
 		if (linuxSync) {
 			for (let i = 0; i < items.length; i++) {
-				if ((i & 63) === 0) signal?.throwIfAborted();
+				if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
+				if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 				syncFn(items[i]!);
 			}
 			return;
@@ -3516,16 +3529,21 @@ async function preserveSnapshotMetadata(
 	const translated: [string, BigIntStats][] = [];
 	const objects = new Map<string, string>();
 	const reversed = [...names].reverse();
-	const currentStats = linuxSync
-		? reversed.map((resource, i) => {
-				if ((i & 63) === 0) signal?.throwIfAborted();
-				return lstatIfPresentSync(path.join(sandboxRoot, resource));
-			})
-		: await mapFilesystem(
-				reversed,
-				(resource) => lstat(path.join(sandboxRoot, resource), { bigint: true }).catch((e) => (isMissing(e) ? undefined : Promise.reject(e))),
-				signal,
-			);
+	let currentStats: (BigIntStats | undefined)[];
+	if (linuxSync) {
+		currentStats = new Array(reversed.length);
+		for (let i = 0; i < reversed.length; i++) {
+			if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
+			if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+			currentStats[i] = lstatIfPresentSync(path.join(sandboxRoot, reversed[i]!));
+		}
+	} else {
+		currentStats = await mapFilesystem(
+			reversed,
+			(resource) => lstat(path.join(sandboxRoot, resource), { bigint: true }).catch((e) => (isMissing(e) ? undefined : Promise.reject(e))),
+			signal,
+		);
+	}
 	const nonDirectories: [string, BigIntStats, BigIntStats][] = [];
 	const directoryModes = new Map<number, [string, BigIntStats, BigIntStats][]>();
 	for (const [index, resource] of reversed.entries()) {
@@ -3533,7 +3551,7 @@ async function preserveSnapshotMetadata(
 		if (!current) continue; // A warmup can predate this name; exact input validation still decides adoption.
 		if (objects.has(`${current.dev}:${current.ino}`)) continue;
 		const source = original.get(resource)!;
-		if ((source.mode & 61440n) !== (current.mode & 61440n))
+		if ((source.mode & POSIX_FILE_TYPE_MASK) !== (current.mode & POSIX_FILE_TYPE_MASK))
 			throw new Error(`snapshot object type changed: ${resource}`);
 		if (source.uid !== current.uid || source.gid !== current.gid)
 			throw new Error(`snapshot object ownership differs: ${resource}`);
@@ -3549,23 +3567,23 @@ async function preserveSnapshotMetadata(
 	}
 	const dirtyTimes: [string, bigint][] = [];
 	const applyMetaSync = ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
-		if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
-			chmodSync(target, Number(source.mode & 4095n));
+		if (!source.isSymbolicLink() && (current.mode & POSIX_MODE_MASK) !== (source.mode & POSIX_MODE_MASK))
+			chmodSync(target, Number(source.mode & POSIX_MODE_MASK));
 		if (current.atimeNs !== source.atimeNs || current.mtimeNs !== source.mtimeNs) {
 			(source.isSymbolicLink() ? lutimesSync : utimesSync)(
 				target,
-				Number(source.atimeNs) / 1e9,
-				Number(source.mtimeNs) / 1e9,
+				Number(source.atimeNs) / NS_PER_SECOND,
+				Number(source.mtimeNs) / NS_PER_SECOND,
 			);
 			dirtyTimes.push([target, source.mtimeNs]);
 		}
 	};
 	const applyMetaAsync = async ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
-		if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
-			await chmod(target, Number(source.mode & 4095n));
+		if (!source.isSymbolicLink() && (current.mode & POSIX_MODE_MASK) !== (source.mode & POSIX_MODE_MASK))
+			await chmod(target, Number(source.mode & POSIX_MODE_MASK));
 		if (current.atimeNs !== source.atimeNs || current.mtimeNs !== source.mtimeNs) {
 			if (!source.isSymbolicLink())
-				await utimes(target, Number(source.atimeNs) / 1e9, Number(source.mtimeNs) / 1e9);
+				await utimes(target, Number(source.atimeNs) / NS_PER_SECOND, Number(source.mtimeNs) / NS_PER_SECOND);
 			dirtyTimes.push([target, source.mtimeNs]);
 		}
 	};
@@ -3584,7 +3602,8 @@ async function preserveSnapshotMetadata(
 		rows = [];
 		const pinnedByPhysicalObj = new Map<string, BigIntStats>();
 		for (let i = 0; i < translated.length; i++) {
-			if ((i & 63) === 0) signal?.throwIfAborted();
+			if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
+			if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 			const [target, source] = translated[i]!;
 			if (!native && !source.isFile()) continue;
 			const physical = pinSync(target);
@@ -3651,24 +3670,25 @@ async function preserveSnapshotMetadata(
 		modes: new Map(
 			[...original].map(([name, stat]) => [
 				slash(name),
-				process.platform === "win32" ? 0 : Number(stat.mode & 511n),
+				process.platform === "win32" ? 0 : Number(stat.mode & POSIX_PERMISSION_MASK),
 			]),
 		),
 	};
 }
 type SourceBaselineScan = "unchanged" | "full" | { readonly dirtyDirs: readonly string[]; readonly dirtyFiles: readonly string[] };
 
-function scanSourceBaselineChanges(
+async function scanSourceBaselineChanges(
 	sourceRoot: string,
 	captured: WorkspaceCapturedVersions,
 	capturedAtMs: number,
 	signal?: AbortSignal,
-): SourceBaselineScan {
+): Promise<SourceBaselineScan> {
 	const dirtyDirs: string[] = [];
 	const dirtyFiles: string[] = [];
 	let i = 0;
 	for (const [relative, { captured: prior, entry }] of captured.entries) {
-		if ((i++ & 63) === 0) signal?.throwIfAborted();
+		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
+		if ((i++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 		const fullPath = relative ? path.join(sourceRoot, relative) : sourceRoot;
 		let current: BigIntStats | undefined;
 		try { current = lstatSync(fullPath, { bigint: true }); } catch {}
@@ -3680,7 +3700,7 @@ function scanSourceBaselineChanges(
 		if ((!relative && (!current || !current.isDirectory())) || entry.kind === "symlink" || entry.kind === "unsupported")
 			return "full";
 		(entry.kind === "directory" ? dirtyDirs : dirtyFiles).push(relative);
-		if (dirtyDirs.length + dirtyFiles.length > 256) return "full";
+		if (dirtyDirs.length + dirtyFiles.length > WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries) return "full";
 	}
 	return dirtyDirs.length || dirtyFiles.length ? { dirtyDirs, dirtyFiles } : "unchanged";
 }
@@ -4847,6 +4867,7 @@ async function materializeWorkspaceTree(
 		signal?.throwIfAborted();
 		if (process.platform === "linux") {
 			for (let i = 0; i < level.length; i++) {
+				if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
 				if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 				mkdirSync(level[i]!, { recursive: true });
 			}
@@ -4872,6 +4893,7 @@ async function materializeWorkspaceTree(
 	const asyncPrimaryFiles: typeof primaryFiles = [];
 	if (process.platform === "linux") {
 		for (let i = 0; i < primaryFiles.length; i++) {
+			if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
 			if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 			const item = primaryFiles[i]!;
 			const { target, mode, content } = item;

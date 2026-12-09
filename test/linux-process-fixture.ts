@@ -35,7 +35,7 @@ import {
 } from "../src/pattern-aware.ts";
 import type { SpeculativeActionEvent } from "../src/settlement.ts";
 import { testModel } from "./model.ts";
-import type { ExecutionScope } from "../src/execution-world.ts";
+import type { ExecutionScope, WorldCheckpoint } from "../src/execution-world.ts";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
 
 export const processFixtureConfig = resolveSpeculativeConfig({
@@ -346,6 +346,7 @@ export async function createLinuxProcessBenchmark(
 					readonly namespace?: string;
 					readonly executionScope?: ExecutionScope;
 					readonly signal?: AbortSignal;
+					readonly parentCheckpoint?: WorldCheckpoint;
 				} = {},
 			) => {
 				if (!executionFingerprint) throw new Error("Prepare the process fixture before forking");
@@ -369,6 +370,7 @@ export async function createLinuxProcessBenchmark(
 					action,
 					callID: `bench-${++calls}`,
 					signal: options.signal ?? new AbortController().signal,
+					parentCheckpoint: options.parentCheckpoint,
 					executionScope: options.executionScope ?? {
 						sessionID: "benchmark",
 						turnID: "benchmark",

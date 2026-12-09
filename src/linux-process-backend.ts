@@ -612,6 +612,11 @@ export class LinuxProcessReuseBackend {
 	bindingWorkspace(binding: ProcessExecutionBinding): string {
 		return this.boundInvocation(binding, binding.scope).sourceRoot;
 	}
+	/** Path-seeding hints for partial workspace preparation of a remembered operation on oversized repos. */
+	bindingPreparationHints(binding: ProcessExecutionBinding): { readonly cwd: string; readonly args: readonly string[] } {
+		const invocation = this.boundInvocation(binding, binding.scope);
+		return { cwd: invocation.cwd, args: invocation.args };
+	}
 	private boundInvocation(
 		binding: ProcessExecutionBinding,
 		scope: ExecutionScope | undefined,
