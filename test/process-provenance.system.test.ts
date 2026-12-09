@@ -21,17 +21,15 @@ import { afterEach, expect, test, vi } from "vitest";
 import * as processContext from "../src/process-context.mjs";
 
 afterEach(() => vi.restoreAllMocks());
-import {
-	resolveSpeculativeConfig,
-	withSpeculativeConfig,
-} from "../src/index.ts";
+import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/index.ts";
 import { LinuxProcessReuseBackend } from "../src/linux-process-backend.ts";
-import {
-	createLinuxProcessExecutionWorld,
-} from "../src/linux-process-world.ts";
+import { createLinuxProcessExecutionWorld } from "../src/linux-process-world.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { bindBashFixture, createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture.ts";
+
+const linux = test.skipIf(process.platform !== "linux");
+const BASE_TAINTS = ["clock", "random", "pid_observation", "descriptor_observation"] as const;
 
 test.skipIf(process.platform !== "linux").each([
 	["quota", "execution_record_limit"], ["orphan", "no matching entry"], ["truncated", "truncated execution record"],
@@ -69,177 +67,104 @@ test.skipIf(process.platform !== "linux").each([
 	});
 });
 
-test.skipIf(process.platform !== "linux")("an incomplete private output tree cannot certify its child", async () => {
-	const f = await createLinuxProcessBenchmark("pi-private-quota-", "in_memory", {}, os.homedir());
+linux("an incomplete private output tree cannot certify its child", async () => {
+	await using f = disposable(await createLinuxProcessBenchmark("pi-private-quota-", "in_memory", {}, os.homedir()));
 	const external = path.join(f.root, "external");
 	const settled = Promise.withResolvers<void>();
-	const host = systemHost(f.workspace, [f.tool], {
+	await using host = disposable(systemHost(f.workspace, [f.tool], {
 		executionWorlds: [f.world],
 		resolveInvocation: (_tool, input) => f.invocation(input as Record<string, unknown>),
 		onEvent(event) {
 			if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
 				settled.resolve();
 		},
-	}, { prepareObservedOperations: false });
+	}, { prepareObservedOperations: false }));
 	const capture = WorkspaceStructureCapture.prototype.captureVersions;
-	const refused = vi.spyOn(WorkspaceStructureCapture.prototype, "captureVersions").mockImplementation(async function (this: WorkspaceStructureCapture, ...args) {
+	vi.spyOn(WorkspaceStructureCapture.prototype, "captureVersions").mockImplementation(async function (this: WorkspaceStructureCapture, ...args) {
 		const result = await capture.apply(this, args);
 		return result.snapshot.root.endsWith("/private/writes/upper")
 			? { ...result, snapshot: { ...result.snapshot, complete: false } }
 			: result;
 	});
-	try {
-		await mkdir(external);
-		await f.compile("create-dir", { code: "#include <sys/stat.h>\nint main(int n, char **v) { return n != 2 || mkdir(v[1], 0700); }" });
-		await f.prepare();
-		await host.start();
-		const command = `./create-dir '${external}/done'; :`;
-		await host.preview("bash", { command });
-		await settled.promise;
-		expect(host.events).toContainEqual(expect.objectContaining({
-			type: "candidate", state: expect.objectContaining({
-				status: "failed", cause: expect.objectContaining({ detail: expect.stringContaining("external_effects:snapshot_limit") }),
-			}),
-		}));
-		expect(await readdir(external)).toEqual([]);
-		expect(f.backend.metrics().published).toBe(0);
-		await host.execute("bash", { command });
-		expect(await readdir(external)).toEqual(["done"]);
-		expect(f.backend.actorMetrics().hits).toBe(0);
-	} finally {
-		refused.mockRestore();
-		await host.dispose();
-		await f.dispose();
-	}
+	await mkdir(external);
+	await f.compile("create-dir", { code: "#include <sys/stat.h>\nint main(int n, char **v) { return n != 2 || mkdir(v[1], 0700); }" });
+	await f.prepare();
+	await host.start();
+	const command = `./create-dir '${external}/done'; :`;
+	await host.preview("bash", { command });
+	await settled.promise;
+	expect(host.events).toContainEqual(expect.objectContaining({
+		type: "candidate", state: expect.objectContaining({
+			status: "failed", cause: expect.objectContaining({ detail: expect.stringContaining("external_effects:snapshot_limit") }),
+		}),
+	}));
+	expect(await readdir(external)).toEqual([]);
+	expect(f.backend.metrics().published).toBe(0);
+	await host.execute("bash", { command });
+	expect(await readdir(external)).toEqual(["done"]);
+	expect(f.backend.actorMetrics().hits).toBe(0);
 }, 60000);
 
-test.skipIf(process.platform !== "linux")(
-	"captured external input images do not trigger snapshot_limit when a speculative command also writes externally",
-	async () => {
-		const f = await createLinuxProcessBenchmark("pi-private-input-links-", "in_memory", {}, os.homedir());
-		const external = path.join(f.root, "external");
-		const inputFile = path.join(external, "config.txt");
-		const outputFile = path.join(external, "result.txt");
-		const settled = Promise.withResolvers<string>();
-		const host = systemHost(
-			f.workspace,
-			[f.tool],
-			{
-				config: {
-					processReuse: {
-						replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"],
-					},
-				},
-				executionWorlds: [f.world],
-				resolveInvocation: (_tool, input) => f.invocation(input as Record<string, unknown>),
-				onEvent(event) {
-					if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
-						settled.resolve(event.state.status);
-				},
-			},
-			{ prepareObservedOperations: false },
-		);
-		try {
-			await mkdir(external);
-			await writeFile(inputFile, "hello-external\n");
-			await f.compile("copy-ext", {
-				code: `#include <fcntl.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-  if (argc != 3) return 2;
-  int in = open(argv[1], O_RDONLY);
-  int out = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (in < 0 || out < 0) return 3;
-  char buf[64];
-  ssize_t n = read(in, buf, sizeof(buf));
-  if (n <= 0) return 4;
-  if (write(out, buf, (size_t)n) != n || write(1, buf, (size_t)n) != n) return 5;
-  return close(in) || close(out);
-}`,
-			});
-			await f.prepare();
-			await host.start();
-			const command = `./copy-ext '${inputFile}' '${outputFile}'`;
-			await host.preview("bash", { command });
-			expect(await settled.promise).toBe("succeeded");
-			expect(textOutput(await host.execute("bash", { command }))).toBe("hello-external\n");
-			expect(await readFile(outputFile, "utf8")).toBe("hello-external\n");
-			expect(host.fallbacks).toEqual([]);
-		} finally {
-			await host.dispose();
-			await f.dispose();
-		}
-	},
-	60000,
-);
+linux("captured external input images do not trigger snapshot_limit when a speculative command also writes externally", async () => {
+	await using f = disposable(await createLinuxProcessBenchmark("pi-private-input-links-", "in_memory", {}, os.homedir()));
+	const external = path.join(f.root, "external");
+	const [inputFile, outputFile] = [path.join(external, "config.txt"), path.join(external, "result.txt")];
+	const settled = Promise.withResolvers<string>();
+	await using host = disposable(systemHost(f.workspace, [f.tool], {
+		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
+		executionWorlds: [f.world],
+		resolveInvocation: (_tool, input) => f.invocation(input as Record<string, unknown>),
+		onEvent(event) {
+			if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
+				settled.resolve(event.state.status);
+		},
+	}, { prepareObservedOperations: false }));
+	await mkdir(external);
+	await writeFile(inputFile, "hello-external\n");
+	await f.compile("copy-ext", {
+		code: `#include <fcntl.h>\n#include <unistd.h>\nint main(int c, char **v) {\n  if (c != 3) return 2;\n  int i = open(v[1], O_RDONLY), o = open(v[2], O_WRONLY|O_CREAT|O_TRUNC, 0600);\n  if (i < 0 || o < 0) return 3;\n  char b[64]; ssize_t n = read(i, b, sizeof(b));\n  if (n <= 0 || write(o, b, n) != n || write(1, b, n) != n) return 4;\n  return close(i) || close(o);\n}`,
+	});
+	await f.prepare();
+	await host.start();
+	const command = `./copy-ext '${inputFile}' '${outputFile}'`;
+	await host.preview("bash", { command });
+	expect(await settled.promise).toBe("succeeded");
+	expect(textOutput(await host.execute("bash", { command }))).toBe("hello-external\n");
+	expect(await readFile(outputFile, "utf8")).toBe("hello-external\n");
+	expect(host.fallbacks).toEqual([]);
+}, 60000);
 
-test
-	.skipIf(process.platform !== "linux")
-	.for(
-		(["none", "provenance"] as const).flatMap((actorObservationMode) =>
-			(["bytes", "metadata", "alias"] as const).map((mode) => ({ actorObservationMode, mode })),
-		),
-	)(
-	"public process replay projects stdout only when the program observes bytes ($actorObservationMode, $mode)",
-	{ timeout: 60000 },
-	async ({ mode, actorObservationMode }) => {
-		await using fixture = disposable(await createLinuxProcessBenchmark("pi-stream-contract-", "in_memory", {}, os.homedir()));
-		await fixture.write("input.txt", "first\nsecond\n");
-		await fixture.compile("emit", {
-			code: `#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <string.h>
-int main(int argc, char **argv) {
-  if (argc != 3) return 2;
-  struct stat state;
-  if (!strcmp(argv[2], "metadata") && fstat(1, &state)) return 3;
-  if (!strcmp(argv[2], "alias")) {
-    int alias = dup(1);
-    if (alias < 0 || fstat(alias, &state)) return 4;
-    close(alias);
-  }
-  int input = open(argv[1], O_RDONLY);
-  if (input < 0) return 5;
-  char bytes[256];
-  ssize_t length = read(input, bytes, sizeof(bytes));
-  close(input);
-  if (length < 0 || write(1, bytes, length) != length) return 6;
-  return 0;
-}
-`,
-		});
-		await using host = disposable(systemHost(
-			fixture.workspace,
-			[fixture.tool],
-			{
-				executionWorlds: [fixture.world],
-				resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
-				config: {
-					processReuse: {
-						actorObservationMode,
-						environmentMode: "allowlist",
-						environmentKeys: ["PATH", "HOME", "LANG", "PWD", "SHELL"],
-						replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"],
-					},
-				},
+linux.for(
+	(["none", "provenance"] as const).flatMap((actorObservationMode) =>
+		(["bytes", "metadata", "alias"] as const).map((mode) => ({ actorObservationMode, mode })),
+	),
+)("public process replay projects stdout only when the program observes bytes ($actorObservationMode, $mode)", { timeout: 60000 }, async ({ mode, actorObservationMode }) => {
+	await using fixture = disposable(await createLinuxProcessBenchmark("pi-stream-contract-", "in_memory", {}, os.homedir()));
+	await fixture.write("input.txt", "first\nsecond\n");
+	await fixture.compile("emit", {
+		code: `#include <fcntl.h>\n#include <unistd.h>\n#include <sys/stat.h>\n#include <string.h>\nint main(int c, char **v) {\n  if (c != 3) return 2;\n  struct stat s;\n  if (!strcmp(v[2], "metadata") && fstat(1, &s)) return 3;\n  if (!strcmp(v[2], "alias")) { int a = dup(1); if (a < 0 || fstat(a, &s)) return 4; close(a); }\n  int i = open(v[1], O_RDONLY); if (i < 0) return 5;\n  char b[256]; ssize_t n = read(i, b, sizeof(b)); close(i);\n  return (n < 0 || write(1, b, n) != n) ? 6 : 0;\n}`,
+	});
+	await using host = disposable(systemHost(fixture.workspace, [fixture.tool], {
+		executionWorlds: [fixture.world],
+		resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
+		config: {
+			processReuse: {
+				actorObservationMode, environmentMode: "allowlist",
+				environmentKeys: ["PATH", "HOME", "LANG", "PWD", "SHELL"], replayAcceptedTaints: [...BASE_TAINTS],
 			},
-			{ prepareObservedOperations: false },
-		));
-		await fixture.prepare();
-		await host.start();
-		const command = `./emit input.txt ${mode}`;
-		await host.preview("bash", { command });
-		await host.ready();
-		expect(textOutput(await host.execute("bash", { command }))).toBe("first\nsecond\n");
-		const before = fixture.backend.actorMetrics().hits;
-		expect(textOutput(await host.execute("bash", { command: `${command} | head -n 1` }))).toBe("first\n");
-		expect(fixture.backend.actorMetrics().hits - before, fixture.backend.actorMetrics().lastError).toBe(
-			mode === "bytes" ? 1 : 0,
-		);
-		if (mode === "bytes") expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
-	},
-);
+		},
+	}, { prepareObservedOperations: false }));
+	await fixture.prepare();
+	await host.start();
+	const command = `./emit input.txt ${mode}`;
+	await host.preview("bash", { command });
+	await host.ready();
+	expect(textOutput(await host.execute("bash", { command }))).toBe("first\nsecond\n");
+	const before = fixture.backend.actorMetrics().hits;
+	expect(textOutput(await host.execute("bash", { command: `${command} | head -n 1` }))).toBe("first\n");
+	expect(fixture.backend.actorMetrics().hits - before, fixture.backend.actorMetrics().lastError).toBe(mode === "bytes" ? 1 : 0);
+	if (mode === "bytes") expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
+});
 
 test.skipIf(process.platform !== "linux")(
 	"attributes unsupported calls across fork and detects inherited fd writes",
@@ -594,211 +519,134 @@ test.skipIf(process.platform !== "linux")("a Bash write preserves independent fi
 	expect(fixture.backend.metrics().fileInputHits).toBeGreaterThan(previous);
 });
 
-test.skipIf(process.platform !== "linux").for([false, true])(
-	"public Actor persists and replays provenance (exact environment with subcompute=%s)",
-	{ timeout: 60000 },
-	async (exposeToControlledProcesses) => {
-		const root = await mkdtemp(path.join(os.homedir(), "pi-provenance-public-"));
-		const cwd = path.join(root, "workspace");
-		const storeRoot = path.join(root, "cache");
-		await mkdir(cwd);
-		await writeFile(path.join(cwd, "input.txt"), "first\n");
-		if (exposeToControlledProcesses)
-			execFileSync("cc", [
-				fileURLToPath(new URL("./subcompute-process.c", import.meta.url)),
-				"-o",
-				path.join(cwd, "subcompute-process"),
-			]);
-		let environment = {
-			PATH: "/usr/bin:/bin",
-			HOME: os.homedir(),
-			LANG: "C",
-			DECLARED: "one",
-			UNOBSERVED: "initial",
-		};
-		const open = (configField?: "debug" | "release") => {
-			const backend = new LinuxProcessReuseBackend({ storeRoot });
-			const { coordinator, tool } = bindBashFixture(backend, cwd, () => environment);
-			const world = createLinuxProcessExecutionWorld({
-				backend,
-				coordinator,
-				storeRoot,
-				tools: ["bash"],
-			});
-			const host = systemHost(
-				cwd,
-				[tool],
-				{
-					executionWorlds: [world],
-					trustedSteps: configField ? [{
-						namespace: "config.parse", implementation: configField,
-						build: async ({ input }) => Buffer.from(JSON.parse((await input()).toString())[configField] + "\n"),
-					}] : [],
-					resolveInvocation: (_tool, input) =>
-						resolvePiToolInvocation("bash", input, {
-							cwd,
-							shellPath: "/bin/bash",
-							environment,
-						}),
-					config: {
-						storage: { root: storeRoot },
-						processReuse: {
-							actorObservationMode: "provenance",
-							environmentMode: exposeToControlledProcesses ? "exact" : "allowlist",
-							environmentKeys: ["PATH", "HOME", "LANG", "DECLARED"],
-							replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"],
-						},
-						runtime: { resourceCacheMaxEntries: configField ? 8 : 0 },
-						subcomputation: { exposeToControlledProcesses },
-					},
+linux.for([false, true])("public Actor persists and replays provenance (exact environment with subcompute=%s)", { timeout: 60000 }, async (exposeToControlledProcesses) => {
+	const root = await mkdtemp(path.join(os.homedir(), "pi-provenance-public-"));
+	const [cwd, storeRoot] = [path.join(root, "workspace"), path.join(root, "cache")];
+	await mkdir(cwd);
+	await writeFile(path.join(cwd, "input.txt"), "first\n");
+	if (exposeToControlledProcesses)
+		execFileSync("cc", [fileURLToPath(new URL("./subcompute-process.c", import.meta.url)), "-o", path.join(cwd, "subcompute-process")]);
+	let environment = { PATH: "/usr/bin:/bin", HOME: os.homedir(), LANG: "C", DECLARED: "one", UNOBSERVED: "initial" };
+	const open = (configField?: "debug" | "release") => {
+		const backend = new LinuxProcessReuseBackend({ storeRoot });
+		const { coordinator, tool } = bindBashFixture(backend, cwd, () => environment);
+		const world = createLinuxProcessExecutionWorld({ backend, coordinator, storeRoot, tools: ["bash"] });
+		const host = systemHost(cwd, [tool], {
+			executionWorlds: [world],
+			trustedSteps: configField ? [{
+				namespace: "config.parse", implementation: configField,
+				build: async ({ input }) => Buffer.from(JSON.parse((await input()).toString())[configField] + "\n"),
+			}] : [],
+			resolveInvocation: (_tool, input) => resolvePiToolInvocation("bash", input, { cwd, shellPath: "/bin/bash", environment }),
+			config: {
+				storage: { root: storeRoot },
+				processReuse: {
+					actorObservationMode: "provenance",
+					environmentMode: exposeToControlledProcesses ? "exact" : "allowlist",
+					environmentKeys: ["PATH", "HOME", "LANG", "DECLARED"], replayAcceptedTaints: [...BASE_TAINTS],
 				},
-				{
-					enabled: false,
-					prepareObservedOperations: false,
-					resourceCacheMaxEntries: configField ? 8 : 0,
-				},
-			);
-			return Object.assign(host, { backend });
-		};
-		let host = open();
+				runtime: { resourceCacheMaxEntries: configField ? 8 : 0 },
+				subcomputation: { exposeToControlledProcesses },
+			},
+		}, { enabled: false, prepareObservedOperations: false, resourceCacheMaxEntries: configField ? 8 : 0 });
+		return Object.assign(host, { backend });
+	};
+	let host = open();
+	try {
+		const ready = await host.backend.check(true, cwd);
+		expect(ready.state, ready.detail).toBe("ready");
+		await host.start();
+		const command = exposeToControlledProcesses ? "./subcompute-process" : "cat input.txt";
+		expect(textOutput(await host.execute("bash", { command }))).toBe("first\n");
+		expect(textOutput(await host.execute("bash", { command }))).toBe("first\n");
+		expect(host.backend.actorMetrics().wholeCommandPublished, host.backend.actorMetrics().lastError).toBeGreaterThan(0);
+		const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), { readOnly: true });
 		try {
-			const ready = await host.backend.check(true, cwd);
-			expect(ready.state, ready.detail).toBe("ready");
-			await host.start();
-			const command = exposeToControlledProcesses ? "./subcompute-process" : "cat input.txt";
-			expect(textOutput(await host.execute("bash", { command }))).toBe("first\n");
-			// The first read changes the freshly created file's observed atime. The next actual run sees a stable version.
-			expect(textOutput(await host.execute("bash", { command }))).toBe("first\n");
-			expect(
-				host.backend.actorMetrics().wholeCommandPublished,
-				host.backend.actorMetrics().lastError,
-			).toBeGreaterThan(0);
-			const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), { readOnly: true });
-			try {
-				expect(
-					Number(database.prepare("SELECT COUNT(*) AS count FROM certificates").get()!.count),
-				).toBeGreaterThan(0);
-			} finally {
-				database.close();
-			}
-			await host.dispose();
-			if (!exposeToControlledProcesses) environment = { ...environment, UNOBSERVED: "changed" };
-			host = open();
-			await host.start();
-			for (let index = 0; index < 2; index++)
-				expect(textOutput(await host.execute("bash", { command }))).toBe("first\n");
-			expect(host.backend.actorMetrics().wholeCommandHits, host.backend.actorMetrics().lastError).toBe(2);
-			expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
-			await writeFile(path.join(cwd, "input.txt"), "changed\n");
-			expect(textOutput(await host.execute("bash", { command }))).toBe("changed\n");
-			expect(host.backend.actorMetrics().wholeCommandHits).toBe(2);
-			environment = { ...environment, DECLARED: "two" };
-			expect(textOutput(await host.execute("bash", { command }))).toBe("changed\n");
-			expect(host.backend.actorMetrics().wholeCommandHits).toBe(2);
-			if (exposeToControlledProcesses) {
-				const run = (suffix: string) => host.execute("bash", { command: "./subcompute-process --trusted; printf " + suffix }).then(textOutput);
-				for (const [index, field] of (["debug", "debug", "release"] as const).entries()) {
-					await host.dispose();
-					host = open(field);
-					await host.start();
-					const expected = field === "debug" ? "first" : "second";
-					expect(await run("A")).toBe(expected + "\nA");
-					expect(await run("B")).toBe(expected + "\nB");
-					if (index === 1) expect(host.backend.actorMetrics().wholeCommandHits).toBeGreaterThan(0);
-					if (field === "release") expect(host.backend.actorMetrics().wholeCommandHits).toBe(0);
-				}
-			}
+			expect(Number(database.prepare("SELECT COUNT(*) AS count FROM certificates").get()!.count)).toBeGreaterThan(0);
 		} finally {
-			await host.dispose();
-			await rm(root, { recursive: true, force: true });
+			database.close();
 		}
-	},
-);
+		await host.dispose();
+		if (!exposeToControlledProcesses) environment = { ...environment, UNOBSERVED: "changed" };
+		host = open();
+		await host.start();
+		for (let i = 0; i < 2; i++) expect(textOutput(await host.execute("bash", { command }))).toBe("first\n");
+		expect(host.backend.actorMetrics().wholeCommandHits, host.backend.actorMetrics().lastError).toBe(2);
+		expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
+		await writeFile(path.join(cwd, "input.txt"), "changed\n");
+		expect(textOutput(await host.execute("bash", { command }))).toBe("changed\n");
+		expect(host.backend.actorMetrics().wholeCommandHits).toBe(2);
+		environment = { ...environment, DECLARED: "two" };
+		expect(textOutput(await host.execute("bash", { command }))).toBe("changed\n");
+		expect(host.backend.actorMetrics().wholeCommandHits).toBe(2);
+		if (exposeToControlledProcesses) {
+			const run = (suffix: string) => host.execute("bash", { command: "./subcompute-process --trusted; printf " + suffix }).then(textOutput);
+			for (const [index, field] of (["debug", "debug", "release"] as const).entries()) {
+				await host.dispose();
+				host = open(field);
+				await host.start();
+				const expected = field === "debug" ? "first" : "second";
+				expect(await run("A")).toBe(expected + "\nA");
+				expect(await run("B")).toBe(expected + "\nB");
+				if (index === 1) expect(host.backend.actorMetrics().wholeCommandHits).toBeGreaterThan(0);
+				if (field === "release") expect(host.backend.actorMetrics().wholeCommandHits).toBe(0);
+			}
+		}
+	} finally {
+		await host.dispose();
+		await rm(root, { recursive: true, force: true });
+	}
+});
 
-test.skipIf(process.platform !== "linux").for([false, true])(
-	"public speculative execution survives memory eviction and replays SQLite L2 (subcompute=%s)",
-	{ timeout: 60000 },
-	async (exposeToControlledProcesses) => {
-		const root = await mkdtemp(path.join(os.homedir(), "pi-speculative-l2-"));
-		const cwd = path.join(root, "workspace");
-		const storeRoot = path.join(root, "cache");
-		await mkdir(cwd);
-		await writeFile(path.join(cwd, "input.txt"), "published by speculation\n");
-		if (exposeToControlledProcesses)
-			execFileSync("cc", [
-				fileURLToPath(new URL("./subcompute-process.c", import.meta.url)),
-				"-o",
-				path.join(cwd, "subcompute-process"),
-			]);
-		const environment = {
-			PATH: "/usr/bin:/bin",
-			HOME: os.homedir(),
-			LANG: "C",
-			PWD: cwd,
-		};
-		const config = resolveSpeculativeConfig({
-			storage: { root: storeRoot },
-			runtime: { completedProcesses: 1, resourceCacheMaxEntries: 1 },
-			subcomputation: { exposeToControlledProcesses },
-			processReuse: {
-				replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"],
-			},
-		});
-		const backend = withSpeculativeConfig(config, () => new LinuxProcessReuseBackend({ storeRoot }));
-		const invocation = (command: string) =>
-			resolvePiToolInvocation("bash", { command }, { cwd, environment, shellPath: "/bin/bash" })!;
-		const { coordinator, tool } = bindBashFixture(backend, cwd, () => environment,
-			(request) => invocation(request.command).process);
-		const world = createLinuxProcessExecutionWorld({
-			backend,
-			coordinator,
-			storeRoot,
-			tools: ["bash"],
-		});
-		const host = systemHost(
-			cwd,
-			[tool],
-			{
-				config,
-				executionWorlds: [world],
-				resolveInvocation: (_tool, input) => invocation((input as { command: string }).command),
-			},
-			{ resourceCacheMaxEntries: 1, prepareObservedOperations: false },
-		);
+linux.for([false, true])("public speculative execution survives memory eviction and replays SQLite L2 (subcompute=%s)", { timeout: 60000 }, async (exposeToControlledProcesses) => {
+	const root = await mkdtemp(path.join(os.homedir(), "pi-speculative-l2-"));
+	const [cwd, storeRoot] = [path.join(root, "workspace"), path.join(root, "cache")];
+	await mkdir(cwd);
+	await writeFile(path.join(cwd, "input.txt"), "published by speculation\n");
+	if (exposeToControlledProcesses)
+		execFileSync("cc", [fileURLToPath(new URL("./subcompute-process.c", import.meta.url)), "-o", path.join(cwd, "subcompute-process")]);
+	const environment = { PATH: "/usr/bin:/bin", HOME: os.homedir(), LANG: "C", PWD: cwd };
+	const config = resolveSpeculativeConfig({
+		storage: { root: storeRoot }, runtime: { completedProcesses: 1, resourceCacheMaxEntries: 1 },
+		subcomputation: { exposeToControlledProcesses }, processReuse: { replayAcceptedTaints: [...BASE_TAINTS] },
+	});
+	const backend = withSpeculativeConfig(config, () => new LinuxProcessReuseBackend({ storeRoot }));
+	const invocation = (command: string) => resolvePiToolInvocation("bash", { command }, { cwd, environment, shellPath: "/bin/bash" })!;
+	const { coordinator, tool } = bindBashFixture(backend, cwd, () => environment, (req) => invocation(req.command).process);
+	const world = createLinuxProcessExecutionWorld({ backend, coordinator, storeRoot, tools: ["bash"] });
+	const host = systemHost(cwd, [tool], {
+		config, executionWorlds: [world], resolveInvocation: (_tool, input) => invocation((input as { command: string }).command),
+	}, { resourceCacheMaxEntries: 1, prepareObservedOperations: false });
+	try {
+		await host.start();
+		const command = exposeToControlledProcesses ? "./subcompute-process" : "cat input.txt";
+		expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
+		const nativeCalls = host.fallbacks.length;
+		await host.preview("bash", { command });
+		await host.ready();
+		expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
+		expect(host.fallbacks.length, JSON.stringify(host.events)).toBe(nativeCalls);
+		await host.preview("bash", { command: "printf second" });
+		await host.ready(2);
+		expect(textOutput(await host.execute("bash", { command: "printf second" }))).toBe("second");
+		await world.storage!.maintain("gc");
+		const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), { readOnly: true });
 		try {
-			await host.start();
-			const command = exposeToControlledProcesses ? "./subcompute-process" : "cat input.txt";
-			expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
-			const nativeCalls = host.fallbacks.length;
-			await host.preview("bash", { command });
-			await host.ready();
-			expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
-			expect(host.fallbacks.length, JSON.stringify(host.events)).toBe(nativeCalls);
-			await host.preview("bash", { command: "printf second" });
-			await host.ready(2);
-			expect(textOutput(await host.execute("bash", { command: "printf second" }))).toBe("second");
-			// Public storage maintenance retires completed memory owners while retaining valid SQLite certificates.
-			await world.storage!.maintain("gc");
-			const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), { readOnly: true });
-			try {
-				const rows = database.prepare("SELECT value FROM certificates").all();
-				expect(rows.length).toBeGreaterThan(0);
-				expect(
-					rows.some((row) => JSON.parse(String(row.value)).producer.execution.authority === "speculative"),
-				).toBe(true);
-			} finally {
-				database.close();
-			}
-			const before = backend.actorMetrics().wholeCommandHits;
-			expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
-			expect(backend.actorMetrics().wholeCommandHits, backend.actorMetrics().lastError).toBe(before + 1);
-			expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
+			const rows = database.prepare("SELECT value FROM certificates").all();
+			expect(rows.length).toBeGreaterThan(0);
+			expect(rows.some((row) => JSON.parse(String(row.value)).producer.execution.authority === "speculative")).toBe(true);
 		} finally {
-			await host.dispose();
-			await rm(root, { recursive: true, force: true });
+			database.close();
 		}
-	},
-);
+		const before = backend.actorMetrics().wholeCommandHits;
+		expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
+		expect(backend.actorMetrics().wholeCommandHits, backend.actorMetrics().lastError).toBe(before + 1);
+		expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
+	} finally {
+		await host.dispose();
+		await rm(root, { recursive: true, force: true });
+	}
+});
 
 test.skipIf(process.platform !== "linux")(
 	"samples mutable self memory nodes, isolates concurrent child scheduling probes, and matches kernel SCHED_BATCH reset-on-fork inheritance",

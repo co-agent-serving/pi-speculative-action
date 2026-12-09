@@ -4737,17 +4737,27 @@ async function materializeWorkspaceTree(
 ): Promise<void> {
 	signal?.throwIfAborted();
 	await mkdir(root);
+	const absRoot = path.resolve(root);
+	const rootPrefix = absRoot.endsWith(path.sep) ? absRoot : absRoot + path.sep;
 	const directories = new Map<number, string[]>();
 	const objects = new Map<string, string>();
 	const primaryFiles: { target: string; mode: number; content: FileContentVersion["content"] }[] = [];
 	const linkedFiles: { source: string; target: string }[] = [];
 	const symlinks: { relative: string; linkTarget: string; target: string }[] = [];
-	for (const [relative, entry] of [...tree.snapshot.entries].sort(([a], [b]) => a.length - b.length)) {
+	for (const [relative, entry] of tree.snapshot.entries) {
 		if (!relative) continue;
-		const target = path.resolve(root, relative);
-		if (!containsFilesystemPath(root, target)) throw new Error("snapshot entry escapes workspace");
+		const target =
+			!path.isAbsolute(relative) && !relative.includes("..")
+				? path.join(absRoot, relative)
+				: path.resolve(absRoot, relative);
+		if (!target.startsWith(rootPrefix) || (relative.includes("..") && !containsFilesystemPath(absRoot, target)))
+			throw new Error("snapshot entry escapes workspace");
 		if (entry.kind === "directory") {
-			const depth = slash(relative).split("/").length;
+			let depth = 1;
+			for (let i = 0; i < relative.length; i++) {
+				const ch = relative.charCodeAt(i);
+				if (ch === 47 || ch === 92) depth++;
+			}
 			const group = directories.get(depth);
 			if (group) group.push(target);
 			else directories.set(depth, [target]);
@@ -4801,7 +4811,7 @@ async function materializeWorkspaceTree(
 			if ((i & 63) === 0) signal?.throwIfAborted();
 			const item = primaryFiles[i]!;
 			const { target, mode, content } = item;
-			if (content.byteLength <= 65536) {
+			if (content.byteLength <= 524288) {
 				const direct =
 					content.byteLength === 0
 						? undefined
