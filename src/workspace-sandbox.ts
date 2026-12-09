@@ -2444,7 +2444,7 @@ export class WorkspaceSandboxService {
 						const plan = workspace.processCoverage.plan();
 						if (plan)
 							throw new UnprovenWorkspaceRead("workspace observation requires another private capture", plan);
-						if (options.adoptable !== false) {
+						if (!parent && options.adoptable !== false) {
 							const result = await options.validate?.();
 							if (result?.status !== "valid")
 								throw new UnprovenWorkspaceRead(

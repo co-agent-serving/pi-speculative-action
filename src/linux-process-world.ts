@@ -626,10 +626,14 @@ function initialProcessPreparation(
 	if (parent) {
 		for (let current: WorkspaceCheckpoint | undefined = parent; current; current = current.parent) {
 			for (const change of current.changes) {
-				if (change.kind === "directory" || change.aliases || change.object) return { kind: "full" };
+				if (
+					(change.kind === "directory" && !change.validationOnly) ||
+					(change.kind !== "directory" && (change.aliases || change.object))
+				)
+					return { kind: "full" };
 				const rel = path.relative(sourceRoot, path.resolve(change.target)).split(path.sep).join("/");
-				if (!rel || rel === "." || rel.startsWith("..") || isExcludedPath(rel)) return { kind: "full" };
-				const dir = path.posix.dirname(rel);
+				if (rel.startsWith("..") || isExcludedPath(rel)) return { kind: "full" };
+				const dir = change.kind === "directory" ? rel : path.posix.dirname(rel);
 				if (dir && dir !== ".") {
 					try {
 						if (!lstatSync(path.join(sourceRoot, dir)).isDirectory()) return { kind: "full" };

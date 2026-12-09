@@ -126,11 +126,14 @@ processTest("an oversized checkout seals only directories demanded by the proces
 		callID: "chain-write", signal: new AbortController().signal,
 	});
 	await using _writeBranch = onExit(async () => { await writeBranch.dispose?.(); });
-	const chainedBash = await f.fork("cat src/nested/input", { parentCheckpoint: writeBranch.checkpoint });
+	const chainedBash = await f.fork('IFS= read -r line < src/nested/input; printf "%s\\n" "$line"', {
+		parentCheckpoint: writeBranch.checkpoint,
+	});
 	await using _chainedBash = onExit(async () => { await chainedBash.dispose?.(); });
 	expect(textOutput(chainedBash.output.result)).toBe("chained\n");
 	await writeBranch.commit();
-	expect((await chainedBash.validate!()).status).toBe("valid");
+	const chainedValidation = await chainedBash.validate!();
+	expect(chainedValidation.status, JSON.stringify(chainedValidation)).toBe("valid");
 	expect(textOutput((await chainedBash.commit()).result)).toBe("chained\n");
 	await expect(f.fork("printf private > newly-created")).rejects.toThrow();
 	await expect(lstat(path.join(f.workspace, "newly-created"))).rejects.toMatchObject({ code: "ENOENT" });
