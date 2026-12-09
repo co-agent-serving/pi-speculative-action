@@ -1085,4 +1085,11 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 	for (let i = 0; i < 2; i++)
 		store.settled(cand!.patternID, { prediction: { id: "m" + i, source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: i + 4, turnID: "t" }, match: { matched: false } }, false);
 	expect(store.predict("s1")[0]?.background).toBeUndefined();
+	const fork = createActorForkPlanSource({ initialStreamUpdates: 24, retryStreamUpdates: 12, maxAttempts: 4 });
+	fork.startTurn("t-defer");
+	fork.bindActorRequest("t-defer");
+	let probes = 0;
+	for (let i = 0; i < 20; i++)
+		if (fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: i % 5 === 4 ? "a\n\nb" : "x", partial: {} as never })) probes++;
+	expect(probes).toBe(0);
 });

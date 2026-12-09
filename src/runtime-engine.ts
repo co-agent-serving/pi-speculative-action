@@ -900,18 +900,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
 					const expectedMs =
 						this.observedDurations.get(key.hash) ?? this.observedDurations.get("tool:" + call.tool) ?? 0;
-					const canExtend = runtimeCfg.exclusiveJoinWaitMaxMs >= 1000;
-					const headStartCap = canExtend && headStartMs >= 400 ? Math.min(5000, Math.round(headStartMs * 4)) : 0;
-					const observedCap =
-						canExtend && headStartMs >= 200 && expectedMs > runtimeCfg.exclusiveJoinWaitMaxMs
-							? Math.min(8000, Math.round(expectedMs * 1.25))
-							: 0;
-					const maxWaitMs = Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, headStartCap, observedCap);
-					const desired =
-						headStartMs >= 200 && canExtend
-							? Math.max(scaled, Math.round(expectedMs))
-							: scaled;
-					const budget = maxWaitMs > 0 ? Math.min(maxWaitMs, desired) : desired;
+					const canExtend = runtimeCfg.exclusiveJoinWaitMaxMs >= 1000 && headStartMs >= 200;
+					const extended = canExtend
+						? Math.max(
+								Math.min(5000, Math.round(headStartMs * 9)),
+								expectedMs > runtimeCfg.exclusiveJoinWaitMaxMs ? Math.min(8000, Math.round(expectedMs * 1.25)) : 0,
+							)
+						: 0;
+					const maxWaitMs = Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, extended);
+					const budget = maxWaitMs > 0 ? Math.min(maxWaitMs, Math.max(scaled, extended)) : scaled;
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();

@@ -67,6 +67,11 @@ export function createPatternPlanSource({
 	const turns = new Map<string, Map<number, PatternAwareEventInput>>();
 	const generators = new WeakMap<AgentStartInput, GeneratorTurn>();
 	const emittedByTurn = new WeakMap<GeneratorTurn, Set<string>>();
+	const peerSignaturesByTurn = new WeakMap<GeneratorTurn, Set<string>>();
+	const beamByTurn = new WeakMap<
+		GeneratorTurn,
+		Map<string, { issued: number; settled: number; hit: boolean; missed: boolean; lastMiss?: Parameters<PatternAwareStore["settled"]>[1] }>
+	>();
 	let analysisTail: Promise<void> = Promise.resolve();
 	const sourceSettings = (settings: SpeculativeActionSettings): PatternAwareSettings => {
 		const pattern = patternAwareSettings(settings.sourceConfig?.patternAware);
@@ -217,20 +222,24 @@ export function createPatternPlanSource({
 	) => {
 		let emitted = emittedByTurn.get(turn);
 		if (!emitted) emittedByTurn.set(turn, (emitted = new Set()));
+		const peerEmit = group.startsWith("pattern:peer:");
 		const foreground = candidates.filter((c) => {
 			if (c.background) return false;
-			const dedupKey = `${c.actionIdentity}\0${c.horizon}\0${after ?? ""}`;
+			const peerObs = peerEmit && actionSemantics.definition(c.tool)?.effect === "observation";
+			const dedupKey = `${c.actionIdentity}\0${c.horizon}\0${peerObs ? "peer" : (after ?? "")}`;
 			if (emitted!.has(dedupKey)) return false;
 			emitted!.add(dedupKey);
 			return true;
 		});
 		if (!foreground.length) return;
-		// Aggregate multi-variant beam feedback per (patternID, group) so one turn's beam siblings
-		// count as one miss when all siblings miss rather than penalizing every unchosen sibling.
-		const beamState = new Map<string, { issued: number; settled: number; hit: boolean; lastMiss?: Parameters<PatternAwareStore["settled"]>[1] }>();
-		const beamFor = (support: string) => {
-			let state = beamState.get(support);
-			if (!state) beamState.set(support, (state = { issued: 0, settled: 0, hit: false }));
+		// Aggregate multi-variant beam feedback per (turn, patternID, horizon) so siblings
+		// or repeated peer predictions within one turn penalize a pattern at most once per horizon.
+		let beamState = beamByTurn.get(turn);
+		if (!beamState) beamByTurn.set(turn, (beamState = new Map()));
+		const beamFor = (support: string, horizon: number) => {
+			const key = `${support}\0${horizon}`;
+			let state = beamState!.get(key);
+			if (!state) beamState!.set(key, (state = { issued: 0, settled: 0, hit: false, missed: false }));
 			return state;
 		};
 		await Promise.all(
@@ -245,7 +254,7 @@ export function createPatternPlanSource({
 						mode: c.presetID,
 						onIssued: () => {
 							for (const support of c.supportingPatternIDs) {
-								const state = beamFor(support);
+								const state = beamFor(support, c.horizon);
 								if (state.issued++ === 0) store.issued(support);
 							}
 						},
@@ -254,21 +263,22 @@ export function createPatternPlanSource({
 								served === true ||
 								(settlement.observation === "observed" && settlement.match.matched);
 							for (const support of c.supportingPatternIDs) {
-								const state = beamState.get(support);
-								if (!state || state.issued <= 1) {
+								const state = beamState!.get(`${support}\0${c.horizon}`);
+								if (!state) {
 									store.settled(support, settlement, served);
 									continue;
 								}
 								state.settled++;
 								if (settlement.observation === "unobserved") {
-									store.settled(support, settlement, served);
+									if (!state.hit && !state.missed) store.settled(support, settlement, served);
 								} else if (hit) {
 									state.hit = true;
 									store.settled(support, settlement, served);
 								} else {
 									state.lastMiss = settlement;
 								}
-								if (state.settled >= state.issued && !state.hit && state.lastMiss) {
+								if (state.settled >= state.issued && !state.hit && !state.missed && state.lastMiss) {
+									state.missed = true;
 									store.settled(support, state.lastMiss, false);
 									state.lastMiss = undefined;
 								}
@@ -343,18 +353,24 @@ export function createPatternPlanSource({
 				return;
 			const store = await predictionStore(policy, turn.signal);
 			if (!store) return;
+			let peerSeen = peerSignaturesByTurn.get(turn);
+			if (!peerSeen) peerSignaturesByTurn.set(turn, (peerSeen = new Set()));
+			if (peerSeen.size >= 2) return;
+			const events = calls.map((p) =>
+				predictedEvent(turn.startInput, p.key, p.output, 0, turn.data.patternIdentities),
+			);
+			const sig = stableValueHash(
+				events.map((e, i) => [
+					e.tool, e.patternIdentity, e.outcome, e.operation, e.errorClass,
+					e.outputPaths, e.outputLocations, calls[i]!.key.resources,
+				]),
+			);
+			if (peerSeen.has(sig)) return;
+			peerSeen.add(sig);
 			const group = "pattern:peer:" + calls.map((p) => p.run.runID).join(",");
 			const next = await store.predictAfterBatch(
 				sessionID,
-				calls.map((p) =>
-					predictedEvent(
-						turn.startInput,
-						p.key,
-						p.output,
-						0,
-						turn.data.patternIdentities,
-					),
-				),
+				events,
 				turn.data.schemaHashes,
 				policy,
 				{ visitedPatternIDs: [group], pathProbability: 0.5, baseHorizon: 1 },

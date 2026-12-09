@@ -30,8 +30,29 @@ import { bindBashFixture, createLinuxProcessBenchmark, textOutput } from "./linu
 
 const linux = test.skipIf(process.platform !== "linux");
 const BASE_TAINTS = ["clock", "random", "pid_observation", "descriptor_observation"] as const;
+const openBench = async (
+	prefix: string,
+	opts: Omit<NonNullable<Parameters<typeof systemHost>[2]>, "executionWorlds" | "resolveInvocation"> & {
+		extraTools?: Parameters<typeof systemHost>[1];
+		extraWorlds?: NonNullable<Parameters<typeof systemHost>[2]>["executionWorlds"];
+		resolveInvocation?: NonNullable<Parameters<typeof systemHost>[2]>["resolveInvocation"];
+	} = {},
+	settings?: Parameters<typeof systemHost>[3],
+) => {
+	const fixture = await createLinuxProcessBenchmark(prefix, "in_memory", {}, os.homedir());
+	const host = systemHost(fixture.workspace, [fixture.tool, ...(opts.extraTools ?? [])], {
+		...opts,
+		executionWorlds: [fixture.world, ...(opts.extraWorlds ?? [])],
+		resolveInvocation: opts.resolveInvocation ?? ((_t, input) => fixture.invocation(input as Record<string, unknown>)),
+	}, settings);
+	return {
+		fixture, host,
+		run: (command: string) => host.execute("bash", { command }).then(textOutput),
+		async [Symbol.asyncDispose]() { await host.dispose(); await fixture.dispose(); },
+	};
+};
 
-test.skipIf(process.platform !== "linux").each([
+linux.each([
 	["quota", "execution_record_limit"], ["orphan", "no matching entry"], ["truncated", "truncated execution record"],
 ])("%s trace failure returns native Actor output without publishing partial evidence", async (fault, diagnostic) => {
 	const decode = observer.executionRecords;
@@ -48,123 +69,103 @@ test.skipIf(process.platform !== "linux").each([
 			yield orphan;
 		}
 	}, upper));
-	await using f = disposable(await createLinuxProcessBenchmark("pi-actor-trace-budget-", "in_memory", {}, os.homedir()));
-	await using host = disposable(systemHost(f.workspace, [f.tool], {
+	await using b = await openBench("pi-actor-trace-budget-", {
 		config: fault === "quota" ? { processReuse: { maxTraceRecords: 2 } } : {},
-		executionWorlds: [f.world],
-		resolveInvocation: (_tool, input) => f.invocation(input as Record<string, unknown>),
-	}, { enabled: false, prepareObservedOperations: false }));
-	await f.write("input", "original");
-	await f.prepare();
-	await host.start();
-	const run = (command: string) => host.execute("bash", { command }).then(textOutput);
-	for (let i = 0; i < 2; i++) expect(await run("cat input; printf :done")).toBe("original:done");
-	expect(await run("printf x >> marker; cat input")).toBe("original");
-	expect(await readFile(path.join(f.workspace, "marker"), "utf8")).toBe("x");
-	expect(f.backend.actorMetrics()).toMatchObject({
+	}, { enabled: false, prepareObservedOperations: false });
+	await b.fixture.write("input", "original");
+	await b.fixture.prepare();
+	await b.host.start();
+	for (let i = 0; i < 2; i++) expect(await b.run("cat input; printf :done")).toBe("original:done");
+	expect(await b.run("printf x >> marker; cat input")).toBe("original");
+	expect(await readFile(path.join(b.fixture.workspace, "marker"), "utf8")).toBe("x");
+	expect(b.fixture.backend.actorMetrics()).toMatchObject({
 		hits: 0, wholeCommandHits: 0, published: 0, wholeCommandPublished: 0,
 		lastError: expect.stringContaining(diagnostic!),
 	});
 });
 
 linux("an incomplete private output tree cannot certify its child", async () => {
-	await using f = disposable(await createLinuxProcessBenchmark("pi-private-quota-", "in_memory", {}, os.homedir()));
-	const external = path.join(f.root, "external");
 	const settled = Promise.withResolvers<void>();
-	await using host = disposable(systemHost(f.workspace, [f.tool], {
-		executionWorlds: [f.world],
-		resolveInvocation: (_tool, input) => f.invocation(input as Record<string, unknown>),
+	await using b = await openBench("pi-private-quota-", {
 		onEvent(event) {
 			if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
 				settled.resolve();
 		},
-	}, { prepareObservedOperations: false }));
+	}, { prepareObservedOperations: false });
+	const external = path.join(b.fixture.root, "external");
 	const capture = WorkspaceStructureCapture.prototype.captureVersions;
 	vi.spyOn(WorkspaceStructureCapture.prototype, "captureVersions").mockImplementation(async function (this: WorkspaceStructureCapture, ...args) {
 		const result = await capture.apply(this, args);
-		return result.snapshot.root.endsWith("/private/writes/upper")
-			? { ...result, snapshot: { ...result.snapshot, complete: false } }
-			: result;
+		return result.snapshot.root.endsWith("/private/writes/upper") ? { ...result, snapshot: { ...result.snapshot, complete: false } } : result;
 	});
 	await mkdir(external);
-	await f.compile("create-dir", { code: "#include <sys/stat.h>\nint main(int n, char **v) { return n != 2 || mkdir(v[1], 0700); }" });
-	await f.prepare();
-	await host.start();
+	await b.fixture.compile("create-dir", { code: "#include <sys/stat.h>\nint main(int n, char **v) { return n != 2 || mkdir(v[1], 0700); }" });
+	await b.fixture.prepare();
+	await b.host.start();
 	const command = `./create-dir '${external}/done'; :`;
-	await host.preview("bash", { command });
+	await b.host.preview("bash", { command });
 	await settled.promise;
-	expect(host.events).toContainEqual(expect.objectContaining({
+	expect(b.host.events).toContainEqual(expect.objectContaining({
 		type: "candidate", state: expect.objectContaining({
 			status: "failed", cause: expect.objectContaining({ detail: expect.stringContaining("external_effects:snapshot_limit") }),
 		}),
 	}));
 	expect(await readdir(external)).toEqual([]);
-	expect(f.backend.metrics().published).toBe(0);
-	await host.execute("bash", { command });
+	expect(b.fixture.backend.metrics().published).toBe(0);
+	await b.host.execute("bash", { command });
 	expect(await readdir(external)).toEqual(["done"]);
-	expect(f.backend.actorMetrics().hits).toBe(0);
+	expect(b.fixture.backend.actorMetrics().hits).toBe(0);
 }, 60000);
 
 linux("captured external input images do not trigger snapshot_limit when a speculative command also writes externally", async () => {
-	await using f = disposable(await createLinuxProcessBenchmark("pi-private-input-links-", "in_memory", {}, os.homedir()));
-	const external = path.join(f.root, "external");
-	const [inputFile, outputFile] = [path.join(external, "config.txt"), path.join(external, "result.txt")];
 	const settled = Promise.withResolvers<string>();
-	await using host = disposable(systemHost(f.workspace, [f.tool], {
+	await using b = await openBench("pi-private-input-links-", {
 		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
-		executionWorlds: [f.world],
-		resolveInvocation: (_tool, input) => f.invocation(input as Record<string, unknown>),
 		onEvent(event) {
 			if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
 				settled.resolve(event.state.status);
 		},
-	}, { prepareObservedOperations: false }));
+	}, { prepareObservedOperations: false });
+	const external = path.join(b.fixture.root, "external");
+	const [inputFile, outputFile] = [path.join(external, "config.txt"), path.join(external, "result.txt")];
 	await mkdir(external);
 	await writeFile(inputFile, "hello-external\n");
-	await f.compile("copy-ext", {
+	await b.fixture.compile("copy-ext", {
 		code: `#include <fcntl.h>\n#include <unistd.h>\nint main(int c, char **v) {\n  if (c != 3) return 2;\n  int i = open(v[1], O_RDONLY), o = open(v[2], O_WRONLY|O_CREAT|O_TRUNC, 0600);\n  if (i < 0 || o < 0) return 3;\n  char b[64]; ssize_t n = read(i, b, sizeof(b));\n  if (n <= 0 || write(o, b, n) != n || write(1, b, n) != n) return 4;\n  return close(i) || close(o);\n}`,
 	});
-	await f.prepare();
-	await host.start();
+	await b.fixture.prepare();
+	await b.host.start();
 	const command = `./copy-ext '${inputFile}' '${outputFile}'`;
-	await host.preview("bash", { command });
+	await b.host.preview("bash", { command });
 	expect(await settled.promise).toBe("succeeded");
-	expect(textOutput(await host.execute("bash", { command }))).toBe("hello-external\n");
+	expect(await b.run(command)).toBe("hello-external\n");
 	expect(await readFile(outputFile, "utf8")).toBe("hello-external\n");
-	expect(host.fallbacks).toEqual([]);
+	expect(b.host.fallbacks).toEqual([]);
 }, 60000);
 
-linux.for(
-	(["none", "provenance"] as const).flatMap((actorObservationMode) =>
-		(["bytes", "metadata", "alias"] as const).map((mode) => ({ actorObservationMode, mode })),
-	),
-)("public process replay projects stdout only when the program observes bytes ($actorObservationMode, $mode)", { timeout: 60000 }, async ({ mode, actorObservationMode }) => {
-	await using fixture = disposable(await createLinuxProcessBenchmark("pi-stream-contract-", "in_memory", {}, os.homedir()));
-	await fixture.write("input.txt", "first\nsecond\n");
-	await fixture.compile("emit", {
-		code: `#include <fcntl.h>\n#include <unistd.h>\n#include <sys/stat.h>\n#include <string.h>\nint main(int c, char **v) {\n  if (c != 3) return 2;\n  struct stat s;\n  if (!strcmp(v[2], "metadata") && fstat(1, &s)) return 3;\n  if (!strcmp(v[2], "alias")) { int a = dup(1); if (a < 0 || fstat(a, &s)) return 4; close(a); }\n  int i = open(v[1], O_RDONLY); if (i < 0) return 5;\n  char b[256]; ssize_t n = read(i, b, sizeof(b)); close(i);\n  return (n < 0 || write(1, b, n) != n) ? 6 : 0;\n}`,
-	});
-	await using host = disposable(systemHost(fixture.workspace, [fixture.tool], {
-		executionWorlds: [fixture.world],
-		resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
-		config: {
-			processReuse: {
-				actorObservationMode, environmentMode: "allowlist",
-				environmentKeys: ["PATH", "HOME", "LANG", "PWD", "SHELL"], replayAcceptedTaints: [...BASE_TAINTS],
-			},
-		},
-	}, { prepareObservedOperations: false }));
-	await fixture.prepare();
-	await host.start();
-	const command = `./emit input.txt ${mode}`;
-	await host.preview("bash", { command });
-	await host.ready();
-	expect(textOutput(await host.execute("bash", { command }))).toBe("first\nsecond\n");
-	const before = fixture.backend.actorMetrics().hits;
-	expect(textOutput(await host.execute("bash", { command: `${command} | head -n 1` }))).toBe("first\n");
-	expect(fixture.backend.actorMetrics().hits - before, fixture.backend.actorMetrics().lastError).toBe(mode === "bytes" ? 1 : 0);
-	if (mode === "bytes") expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
-});
+linux.for((["none", "provenance"] as const).flatMap((actorObservationMode) => (["bytes", "metadata", "alias"] as const).map((mode) => ({ actorObservationMode, mode }))))(
+	"public process replay projects stdout only when the program observes bytes ($actorObservationMode, $mode)",
+	{ timeout: 60000 },
+	async ({ mode, actorObservationMode }) => {
+		await using b = await openBench("pi-stream-contract-", {
+			config: { processReuse: { actorObservationMode, environmentMode: "allowlist", environmentKeys: ["PATH", "HOME", "LANG", "PWD", "SHELL"], replayAcceptedTaints: [...BASE_TAINTS] } },
+		}, { prepareObservedOperations: false });
+		await b.fixture.write("input.txt", "first\nsecond\n");
+		await b.fixture.compile("emit", {
+			code: `#include <fcntl.h>\n#include <unistd.h>\n#include <sys/stat.h>\n#include <string.h>\nint main(int c, char **v) {\n  if (c != 3) return 2;\n  struct stat s;\n  if (!strcmp(v[2], "metadata") && fstat(1, &s)) return 3;\n  if (!strcmp(v[2], "alias")) { int a = dup(1); if (a < 0 || fstat(a, &s)) return 4; close(a); }\n  int i = open(v[1], O_RDONLY); if (i < 0) return 5;\n  char b[256]; ssize_t n = read(i, b, sizeof(b)); close(i);\n  return (n < 0 || write(1, b, n) != n) ? 6 : 0;\n}`,
+		});
+		await b.fixture.prepare();
+		await b.host.start();
+		const command = `./emit input.txt ${mode}`;
+		await b.host.preview("bash", { command });
+		await b.host.ready();
+		expect(await b.run(command)).toBe("first\nsecond\n");
+		const before = b.fixture.backend.actorMetrics().hits;
+		expect(await b.run(`${command} | head -n 1`)).toBe("first\n");
+		expect(b.fixture.backend.actorMetrics().hits - before, b.fixture.backend.actorMetrics().lastError).toBe(mode === "bytes" ? 1 : 0);
+		if (mode === "bytes") expect(b.host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
+	},
+);
 
 test.skipIf(process.platform !== "linux")(
 	"attributes unsupported calls across fork and detects inherited fd writes",
@@ -333,159 +334,109 @@ test.skipIf(process.platform !== "linux")("native Actor children feed later Bash
 	expect(fixture.backend.actorMetrics().hits).toBe(second.hits);
 });
 
-test.skipIf(process.platform !== "linux")(
-	"Actor provenance reuses execve chains, /dev/null redirects, subtrees, and 2>&1 streams without cross-stream aliasing",
-	{ timeout: 60000 },
-	async () => {
-		await using fixture = disposable(await createLinuxProcessBenchmark("pi-actor-expanded-", "in_memory", {}, os.homedir()));
-		const external = path.join(fixture.root, "external.txt");
-		await using host = disposable(systemHost(
-			fixture.workspace,
-			[fixture.tool],
-			{
-				executionWorlds: [fixture.world],
-				resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
-				config: {
-					processReuse: {
-						environmentMode: "allowlist",
-						environmentKeys: ["PATH", "LANG", "HOME"],
-						stableDevices: ["/dev/null", "/dev/tty", "/dev/zero", "/dev/full", external],
-						replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"],
-					},
-				},
-			},
-			{ enabled: false, prepareObservedOperations: false },
-		));
-		await fixture.write("source.txt", "hello\n");
-		await fixture.write("check.sh", "cat source.txt | wc -c\n");
-		execFileSync("cc", ["-x", "c", "-", "-o", path.join(fixture.workspace, "emit")], {
-			input: '#include <unistd.h>\nint main(void) { return write(1, "hello\\n", 6) != 6; }\n',
-		});
-		await symlink("/bin/sh", path.join(fixture.workspace, "script-shell"));
-		// Establish stable link metadata before the first exec (Linux relatime includes ctime).
-		await lutimes(path.join(fixture.workspace, "script-shell"), new Date(Date.now() + 60_000), new Date(0));
-		await readFile(path.join(fixture.workspace, "emit"));
-		await fixture.read("source.txt");
-		await fixture.read("check.sh");
-		await fixture.prepare();
-		await host.start();
-		const run = (command: string) => host.execute("bash", { command }).then(textOutput);
-
-		const plans = vi.spyOn(fixture.backend.planner, "plan");
-		const expectChild = async (command: string, executable: string) => {
-			plans.mockClear();
-			const before = fixture.backend.actorMetrics().hits;
-			const output = await run(command);
-			const lookups = await Promise.all(plans.mock.results.map((call) => call.value));
-			const served = lookups.flatMap((plan) => plan.kind === "completed_replay" ? [plan.certificate.prototype.executablePath] : []);
-			expect(served).toEqual([await realpath(executable)]);
-			expect(fixture.backend.actorMetrics().hits).toBe(before + 1);
-			return output;
-		};
-
-		// 1. Whole-command and child /dev/null discard writes + execve chains across pipe -> socket
-		expect(await run("cat source.txt 2>/dev/null")).toBe("hello\n");
-		const afterWholeNull = fixture.backend.actorMetrics();
-		expect(afterWholeNull.wholeCommandPublished, afterWholeNull.lastError).toBeGreaterThan(0);
-		expect(await run("cat source.txt 2>/dev/null")).toBe("hello\n");
-		expect(fixture.backend.actorMetrics().wholeCommandHits).toBeGreaterThan(afterWholeNull.wholeCommandHits);
-
-		// This child only writes bytes. GNU cat can stat stdout, which requires the exact descriptor type.
-		expect(await run('out=$(/usr/bin/env ./emit 2>/dev/null); printf "%s:A" "$out"')).toBe("hello:A");
-		expect(await expectChild("/usr/bin/env ./emit 2>/dev/null; printf B", "/usr/bin/env")).toBe("hello\nB");
-
-		// 2. Multi-process shell subtree (script with internal pipeline) + dependency invalidation
-		const beforeSubtree = fixture.backend.actorMetrics();
-		expect((await run("./script-shell check.sh; printf A")).replace(/\s+/g, "")).toBe("6A");
-		expect(fixture.backend.actorMetrics().published).toBeGreaterThan(beforeSubtree.published);
-		expect((await expectChild("./script-shell check.sh; printf B", "/bin/sh")).replace(/\s+/g, "")).toBe("6B");
-		await fixture.write("source.txt", "updated-text\n");
-		const afterMutate = fixture.backend.actorMetrics();
-		expect((await run("./script-shell check.sh; printf C")).replace(/\s+/g, "")).toBe("13C");
-		expect(fixture.backend.actorMetrics().hits).toBe(afterMutate.hits);
-
-		// 3. Merged 2>&1 stream reuse and non-aliasing against 2>/dev/null
-		const beforeMerged = fixture.backend.actorMetrics();
-		expect(await run("sh -c 'printf out; printf err >&2' 2>&1; printf A")).toBe("outerrA");
-		const afterMergedPublish = fixture.backend.actorMetrics();
-		expect(afterMergedPublish.published, afterMergedPublish.lastError).toBeGreaterThan(beforeMerged.published);
-		expect(await run("sh -c 'printf out; printf err >&2' 2>&1; printf B")).toBe("outerrB");
-		expect(fixture.backend.actorMetrics().hits, fixture.backend.actorMetrics().lastError).toBeGreaterThan(
-			afterMergedPublish.hits,
-		);
-		expect(await run("sh -c 'printf out; printf err >&2' 2>/dev/null; printf C")).toBe("outC");
-
-		expect(await run('out=$(sh -c \'printf out; printf err >&2\'); printf "<%s>" "$out"')).toBe("err<out>");
-
-		// 4. Symlinked Python interpreter child sub-command reuse across Bash commands
-		await fixture.read("source.txt");
-		expect(await run("python3 -B -c 'print(open(\"source.txt\").read(), end=\"\")'; printf A")).toBe(
-			"updated-text\nA",
-		);
-		const afterPythonPublish = fixture.backend.actorMetrics();
-		expect(await run("python3 -B -c 'print(open(\"source.txt\").read(), end=\"\")'; printf B")).toBe(
-			"updated-text\nB",
-		);
-		expect(fixture.backend.actorMetrics().hits, fixture.backend.actorMetrics().lastError).toBeGreaterThan(
-			afterPythonPublish.hits,
-		);
-
-		const redirect = "printf written > ../external.txt";
-		await writeFile(external, "first");
-		await run(redirect);
-		await writeFile(external, "reset");
-		await run(redirect);
-		expect(await readFile(external, "utf8")).toBe("written");
-	},
-);
-
-test.skipIf(process.platform !== "linux")("ordinary Python Bash calls consume compilation across producers with default taints", { timeout: 60000 }, async () => {
-	await using fixture = disposable(await createLinuxProcessBenchmark("pi-python-input-", "in_memory", {}, os.homedir()));
+linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and 2>&1 streams without cross-stream aliasing", { timeout: 60000 }, async () => {
+	const fixture = await createLinuxProcessBenchmark("pi-actor-expanded-", "in_memory", {}, os.homedir());
+	const external = path.join(fixture.root, "external.txt");
+	await using _f = disposable(fixture);
 	await using host = disposable(systemHost(fixture.workspace, [fixture.tool], {
 		executionWorlds: [fixture.world],
-		resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
-		config: { processReuse: { replayAcceptedTaints: [] } },
-	}));
-	const counts = () => host.events.reduce((sum, event) => {
+		resolveInvocation: (_t, input) => fixture.invocation(input as Record<string, unknown>),
+		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], stableDevices: ["/dev/null", "/dev/tty", "/dev/zero", "/dev/full", external], replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, { enabled: false, prepareObservedOperations: false }));
+	await fixture.write("source.txt", "hello\n");
+	await fixture.write("check.sh", "cat source.txt | wc -c\n");
+	execFileSync("cc", ["-x", "c", "-", "-o", path.join(fixture.workspace, "emit")], { input: '#include <unistd.h>\nint main(void) { return write(1, "hello\\n", 6) != 6; }\n' });
+	await symlink("/bin/sh", path.join(fixture.workspace, "script-shell"));
+	await lutimes(path.join(fixture.workspace, "script-shell"), new Date(Date.now() + 60_000), new Date(0));
+	await readFile(path.join(fixture.workspace, "emit"));
+	await fixture.read("source.txt");
+	await fixture.read("check.sh");
+	await fixture.prepare();
+	await host.start();
+	const run = (command: string) => host.execute("bash", { command }).then(textOutput);
+	const plans = vi.spyOn(fixture.backend.planner, "plan");
+	const expectChild = async (command: string, executable: string) => {
+		plans.mockClear();
+		const before = fixture.backend.actorMetrics().hits;
+		const output = await run(command);
+		const served = (await Promise.all(plans.mock.results.map((c) => c.value))).flatMap((p) => p.kind === "completed_replay" ? [p.certificate.prototype.executablePath] : []);
+		expect(served).toEqual([await realpath(executable)]);
+		expect(fixture.backend.actorMetrics().hits).toBe(before + 1);
+		return output;
+	};
+	expect(await run("cat source.txt 2>/dev/null")).toBe("hello\n");
+	const afterWholeNull = fixture.backend.actorMetrics();
+	expect(afterWholeNull.wholeCommandPublished, afterWholeNull.lastError).toBeGreaterThan(0);
+	expect(await run("cat source.txt 2>/dev/null")).toBe("hello\n");
+	expect(fixture.backend.actorMetrics().wholeCommandHits).toBeGreaterThan(afterWholeNull.wholeCommandHits);
+	expect(await run('out=$(/usr/bin/env ./emit 2>/dev/null); printf "%s:A" "$out"')).toBe("hello:A");
+	expect(await expectChild("/usr/bin/env ./emit 2>/dev/null; printf B", "/usr/bin/env")).toBe("hello\nB");
+	const beforeSubtree = fixture.backend.actorMetrics();
+	expect((await run("./script-shell check.sh; printf A")).replace(/\s+/g, "")).toBe("6A");
+	expect(fixture.backend.actorMetrics().published).toBeGreaterThan(beforeSubtree.published);
+	expect((await expectChild("./script-shell check.sh; printf B", "/bin/sh")).replace(/\s+/g, "")).toBe("6B");
+	await fixture.write("source.txt", "updated-text\n");
+	const afterMutate = fixture.backend.actorMetrics();
+	expect((await run("./script-shell check.sh; printf C")).replace(/\s+/g, "")).toBe("13C");
+	expect(fixture.backend.actorMetrics().hits).toBe(afterMutate.hits);
+	const beforeMerged = fixture.backend.actorMetrics();
+	expect(await run("sh -c 'printf out; printf err >&2' 2>&1; printf A")).toBe("outerrA");
+	const afterMergedPublish = fixture.backend.actorMetrics();
+	expect(afterMergedPublish.published, afterMergedPublish.lastError).toBeGreaterThan(beforeMerged.published);
+	expect(await run("sh -c 'printf out; printf err >&2' 2>&1; printf B")).toBe("outerrB");
+	expect(fixture.backend.actorMetrics().hits, fixture.backend.actorMetrics().lastError).toBeGreaterThan(afterMergedPublish.hits);
+	expect(await run("sh -c 'printf out; printf err >&2' 2>/dev/null; printf C")).toBe("outC");
+	expect(await run('out=$(sh -c \'printf out; printf err >&2\'); printf "<%s>" "$out"')).toBe("err<out>");
+	await fixture.read("source.txt");
+	expect(await run("python3 -B -c 'print(open(\"source.txt\").read(), end=\"\")'; printf A")).toBe("updated-text\nA");
+	const afterPythonPublish = fixture.backend.actorMetrics();
+	expect(await run("python3 -B -c 'print(open(\"source.txt\").read(), end=\"\")'; printf B")).toBe("updated-text\nB");
+	expect(fixture.backend.actorMetrics().hits, fixture.backend.actorMetrics().lastError).toBeGreaterThan(afterPythonPublish.hits);
+	const redirect = "printf written > ../external.txt";
+	await writeFile(external, "first");
+	await run(redirect);
+	await writeFile(external, "reset");
+	await run(redirect);
+	expect(await readFile(external, "utf8")).toBe("written");
+});
+
+linux("ordinary Python Bash calls consume compilation across producers with default taints", { timeout: 60000 }, async () => {
+	await using b = await openBench("pi-python-input-", { config: { processReuse: { replayAcceptedTaints: [] } } });
+	const counts = () => b.host.events.reduce((sum, event) => {
 		const steps = event.subcomputations?.["python.source_to_code"];
 		return { hits: sum.hits + (steps?.hits ?? 0), misses: sum.misses + (steps?.misses ?? 0) };
 	}, { hits: 0, misses: 0 });
 	const command = (suffix: string) => ({ command: `python3 -B -c 'import feature, sys; print(feature.result, sys.argv[1])' ${suffix}` });
-	await fixture.write("feature.py", "result = 123\n");
-	await fixture.prepare();
-	await host.start();
-	await host.preview("bash", command("preview"));
-	await host.ready();
+	await b.fixture.write("feature.py", "result = 123\n");
+	await b.fixture.prepare();
+	await b.host.start();
+	await b.host.preview("bash", command("preview"));
+	await b.host.ready();
 	expect(counts().misses).toBeGreaterThan(0);
 	const before = counts();
-	expect(textOutput(await host.execute("bash", command("first")))).toBe("123 first\n");
+	expect(textOutput(await b.host.execute("bash", command("first")))).toBe("123 first\n");
 	expect(counts().hits).toBeGreaterThan(before.hits);
-	expect(host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
+	expect(b.host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
 	const first = counts();
-	expect(textOutput(await host.execute("bash", command("second")))).toBe("123 second\n");
+	expect(textOutput(await b.host.execute("bash", command("second")))).toBe("123 second\n");
 	expect(counts().hits).toBeGreaterThan(first.hits);
-	await fixture.write("feature.py", "result = 456\n");
+	await b.fixture.write("feature.py", "result = 456\n");
 	const previous = counts();
-	expect(textOutput(await host.execute("bash", command("changed")))).toBe("456 changed\n");
+	expect(textOutput(await b.host.execute("bash", command("changed")))).toBe("456 changed\n");
 	expect(counts().misses).toBeGreaterThan(previous.misses);
 	const changed = counts();
-	await host.preview("bash", command("later-preview"));
-	await host.ready(2);
+	await b.host.preview("bash", command("later-preview"));
+	await b.host.ready(2);
 	expect(counts().hits).toBeGreaterThan(changed.hits);
-	expect(fixture.backend.actorMetrics().wholeCommandHits).toBe(0);
+	expect(b.fixture.backend.actorMetrics().wholeCommandHits).toBe(0);
 });
 
-test.skipIf(process.platform !== "linux")("a Bash write preserves independent file inputs for other tools", { timeout: 60000 }, async () => {
+linux("a Bash write preserves independent file inputs for other tools", { timeout: 60000 }, async () => {
 	await using fixture = disposable(await createLinuxProcessBenchmark("pi-actor-input-", "in_memory", {}, os.homedir()));
-	const reader = createResourceSnapshotExecutionWorld(PI_ACTION_SEMANTICS, {
-		maxBytes: () => 1024 * 1024,
-		persistentInputs: { store: fixture.backend.store, internalCache: true },
-	});
+	const reader = createResourceSnapshotExecutionWorld(PI_ACTION_SEMANTICS, { maxBytes: () => 1024 * 1024, persistentInputs: { store: fixture.backend.store, internalCache: true } });
 	await using host = disposable(systemHost(fixture.workspace, [fixture.tool, createReadTool(fixture.workspace)], {
 		executionWorlds: [fixture.world, reader],
-		resolveInvocation: (tool, input) => tool === "bash"
-			? fixture.invocation(input as Record<string, unknown>)
-			: resolvePiToolInvocation(tool, input, { cwd: fixture.workspace, environment: {} }),
+		resolveInvocation: (tool, input) => tool === "bash" ? fixture.invocation(input as Record<string, unknown>) : resolvePiToolInvocation(tool, input, { cwd: fixture.workspace, environment: {} }),
 		config: { processReuse: { replayAcceptedTaints: [] } },
 	}));
 	await using session = disposable(new ResourceInputSession({ store: fixture.backend.store, internalCache: true }, 1024 * 1024));
@@ -507,7 +458,6 @@ test.skipIf(process.platform !== "linux")("a Bash write preserves independent fi
 	expect(textOutput(await host.execute("bash", { command: "printf next-; cat header.h" }))).toBe("next-original\n");
 	expect(fixture.backend.actorMetrics().fileInputHits).toBeGreaterThan(first.fileInputHits);
 	expect(fixture.backend.actorMetrics().hits).toBe(0);
-
 	await host.preview("read", { path: "from-tool.h" });
 	await host.ready();
 	const before = fixture.backend.actorMetrics().fileInputHits;
@@ -648,95 +598,55 @@ linux.for([false, true])("public speculative execution survives memory eviction 
 	}
 });
 
-test.skipIf(process.platform !== "linux")(
-	"samples mutable self memory nodes, isolates concurrent child scheduling probes, and matches kernel SCHED_BATCH reset-on-fork inheritance",
-	async () => {
-		const realReadFileSync = fs.readFileSync.bind(fs);
-		let simulatedMems = "0";
-		vi.spyOn(fs, "readFileSync").mockImplementation(((target: unknown, ...rest: unknown[]) => {
-			if (target === "/proc/self/status" || target === `/proc/${process.pid}/status`) {
-				return String(realReadFileSync(target as string, "utf8")).replace(
-					/^Mems_allowed_list:\s*.*$/m,
-					`Mems_allowed_list:\t${simulatedMems}`,
-				);
-			}
-			return (realReadFileSync as (...args: unknown[]) => unknown)(target, ...rest);
-		}) as typeof fs.readFileSync);
-
-		const firstSelf = await processContext.captureProcessScheduling(process.pid);
-		simulatedMems = "1";
-		const secondSelf = await processContext.captureProcessScheduling(process.pid);
-		expect(firstSelf.memoryNodes).toBe("0");
-		expect(secondSelf.memoryNodes).toBe("1");
-		vi.restoreAllMocks();
-
-		const baseNice = (await processContext.captureProcessScheduling(process.pid)).nice;
-		const forkProbe = [
-			"import json, os, sys",
-			"os.nice(int(sys.argv[1]))",
-			"os.sched_setscheduler(0, os.SCHED_BATCH | os.SCHED_RESET_ON_FORK, os.sched_param(0))",
-			"pid = os.fork()",
-			"if pid == 0:",
-			"    print(json.dumps({'policy': os.sched_getscheduler(0), 'nice': os.getpriority(os.PRIO_PROCESS, 0)}), flush=True)",
-			"    os._exit(0)",
-			"os.close(1)",
-			"os.waitpid(pid, 0)",
-			"sys.stdin.buffer.read()",
-		].join("\n");
-		const parents = [2, 9].map((delta) => {
-			const child = spawn("python3", ["-c", forkProbe, String(delta)], { stdio: ["pipe", "pipe", "inherit"] });
-			return { child, closed: once(child, "close") };
-		});
-		try {
-			const forks = await Promise.all(parents.map(({ child }) => json(child.stdout)));
-			const sampleParent = ({ child }: (typeof parents)[number]) => processContext.captureProcessScheduling(child.pid!);
-			const serial = [];
-			for (const parent of parents) serial.push(await sampleParent(parent));
-			const concurrent = await Promise.all(parents.map(sampleParent));
-			expect(serial.map((sample) => sample.nice)).toEqual([baseNice + 2, baseNice + 9]);
-			expect(concurrent.map((sample) => sample.nice)).toEqual([baseNice + 2, baseNice + 9]);
-			for (const [index, parent] of serial.entries()) {
-				expect(parent.policy).toBe(3 | 0x40000000);
-				expect(forks[index]).toEqual({ policy: 3, nice: parent.nice });
-				const { policy, nice } = processContext.forkedProcessScheduling(parent);
-				expect({ policy, nice }).toEqual(forks[index]);
-			}
-		} finally {
-			for (const { child } of parents) child.stdin.end();
-			await Promise.all(parents.map(({ closed }) => closed));
-		}
-
-	},
-);
-
-test.skipIf(process.platform !== "linux")("replays adjacent stdout writes with a one-event budget", async () => {
-	await using fixture = disposable(await createLinuxProcessBenchmark("pi-coalesce-events-", "in_memory", {}, os.homedir()));
-	await using host = disposable(systemHost(
-		fixture.workspace,
-		[fixture.tool],
-		{
-			config: {
-				processReuse: {
-					maxOutputEvents: 1,
-					replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"],
-				},
-			},
-			executionWorlds: [fixture.world],
-			resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
-		},
-		{ enabled: false, prepareObservedOperations: false },
-	));
-	await fixture.compile("emit-pair", {
-		arguments: ["-static"],
-		code: '#include <unistd.h>\nint main(void) { return write(1, "A", 1) != 1 || usleep(20000) || write(1, "B", 1) != 1; }',
+linux("samples mutable self memory nodes, isolates concurrent child scheduling probes, and matches kernel SCHED_BATCH reset-on-fork inheritance", async () => {
+	const realReadFileSync = fs.readFileSync.bind(fs);
+	let simulatedMems = "0";
+	vi.spyOn(fs, "readFileSync").mockImplementation(((target: unknown, ...rest: unknown[]) =>
+		target === "/proc/self/status" || target === `/proc/${process.pid}/status`
+			? String(realReadFileSync(target as string, "utf8")).replace(/^Mems_allowed_list:\s*.*$/m, `Mems_allowed_list:\t${simulatedMems}`)
+			: (realReadFileSync as (...args: unknown[]) => unknown)(target, ...rest)
+	) as typeof fs.readFileSync);
+	expect((await processContext.captureProcessScheduling(process.pid)).memoryNodes).toBe("0");
+	simulatedMems = "1";
+	expect((await processContext.captureProcessScheduling(process.pid)).memoryNodes).toBe("1");
+	vi.restoreAllMocks();
+	const baseNice = (await processContext.captureProcessScheduling(process.pid)).nice;
+	const forkProbe = "import json, os, sys\nos.nice(int(sys.argv[1]))\nos.sched_setscheduler(0, os.SCHED_BATCH | os.SCHED_RESET_ON_FORK, os.sched_param(0))\npid = os.fork()\nif pid == 0:\n print(json.dumps({'policy': os.sched_getscheduler(0), 'nice': os.getpriority(os.PRIO_PROCESS, 0)}), flush=True)\n os._exit(0)\nos.close(1)\nos.waitpid(pid, 0)\nsys.stdin.buffer.read()";
+	const parents = [2, 9].map((delta) => {
+		const child = spawn("python3", ["-c", forkProbe, String(delta)], { stdio: ["pipe", "pipe", "inherit"] });
+		return { child, closed: once(child, "close") };
 	});
-	await fixture.read("emit-pair");
-	await fixture.prepare();
-	await host.start();
-	const run = () => host.execute("bash", { command: "./emit-pair" }).then(textOutput);
-	expect(await run()).toBe("AB");
-	const first = fixture.backend.actorMetrics();
+	try {
+		const forks = await Promise.all(parents.map(({ child }) => json(child.stdout)));
+		const sampleParent = ({ child }: (typeof parents)[number]) => processContext.captureProcessScheduling(child.pid!);
+		const serial = [];
+		for (const parent of parents) serial.push(await sampleParent(parent));
+		const concurrent = await Promise.all(parents.map(sampleParent));
+		expect(serial.map((s) => s.nice)).toEqual([baseNice + 2, baseNice + 9]);
+		expect(concurrent.map((s) => s.nice)).toEqual([baseNice + 2, baseNice + 9]);
+		for (const [index, parent] of serial.entries()) {
+			expect(parent.policy).toBe(3 | 0x40000000);
+			expect(forks[index]).toEqual({ policy: 3, nice: parent.nice });
+			const { policy, nice } = processContext.forkedProcessScheduling(parent);
+			expect({ policy, nice }).toEqual(forks[index]);
+		}
+	} finally {
+		for (const { child } of parents) child.stdin.end();
+		await Promise.all(parents.map(({ closed }) => closed));
+	}
+});
+
+linux("replays adjacent stdout writes with a one-event budget", async () => {
+	await using b = await openBench("pi-coalesce-events-", {
+		config: { processReuse: { maxOutputEvents: 1, replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, { enabled: false, prepareObservedOperations: false });
+	await b.fixture.compile("emit-pair", { arguments: ["-static"], code: '#include <unistd.h>\nint main(void) { return write(1, "A", 1) != 1 || usleep(20000) || write(1, "B", 1) != 1; }' });
+	await b.fixture.read("emit-pair");
+	await b.fixture.prepare();
+	await b.host.start();
+	expect(await b.run("./emit-pair")).toBe("AB");
+	const first = b.fixture.backend.actorMetrics();
 	expect(first.wholeCommandPublished, first.lastError).toBeGreaterThan(0);
-	expect(await run()).toBe("AB");
-	expect(fixture.backend.actorMetrics().wholeCommandHits).toBe(first.wholeCommandHits + 1);
+	expect(await b.run("./emit-pair")).toBe("AB");
+	expect(b.fixture.backend.actorMetrics().wholeCommandHits).toBe(first.wholeCommandHits + 1);
 });

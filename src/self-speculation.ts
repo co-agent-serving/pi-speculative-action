@@ -304,11 +304,14 @@ export class ActorForkPlanSource {
 			if (
 				event.type === "thinking_delta" &&
 				!pending.boundaryProbed &&
+				pending.outputChunks >= (pending.schedule.initialStreamUpdates ?? 0) &&
 				event.delta.includes("\n") &&
 				REASONING_PARAGRAPH_BREAK.test(pending.reasoning.slice(-Math.max(4, event.delta.length + 2)))
 			) {
+				const deferredStart = (pending.schedule.initialStreamUpdates ?? 0) >= 16;
 				const structuralSpacing =
-					pending.schedule.retryStreamUpdates * (pending.attempts < 3 ? 1 : pending.attempts < 5 ? 2 : 3);
+					pending.schedule.retryStreamUpdates *
+					(deferredStart ? (pending.attempts < 2 ? 2 : 4) : pending.attempts < 3 ? 1 : pending.attempts < 5 ? 2 : 3);
 				if (
 					pending.outputChunks - pending.lastProbeOutputChunks >= Math.max(8, structuralSpacing) &&
 					pending.outputChunks - pending.lastStructuralProbeChunks >= Math.max(8, structuralSpacing)
@@ -629,14 +632,13 @@ export class SelfSpeculationCoordinator {
 			options.actorForkPlanSource ??
 			createActorForkPlanSource(() => {
 				const settings = this.active?.settings ?? this.settings();
-				// When an external Drafter already covers t=0, defer first fork past opening preamble into active CoT.
-				const initialStreamUpdates =
-					settings.forkInitialStreamUpdates === 0 && this.drafterActive?.()
-						? Math.max(16, settings.forkRetryStreamUpdates)
-						: settings.forkInitialStreamUpdates;
+				// When an external Drafter already covers t=0, defer and pace CoT forks to avoid GPU contention.
+				const externalDrafter = settings.forkInitialStreamUpdates === 0 && Boolean(this.drafterActive?.());
 				return {
-					maxAttempts: settings.forkMaxAttempts,
-					initialStreamUpdates,
+					maxAttempts: externalDrafter ? Math.min(settings.forkMaxAttempts, 4) : settings.forkMaxAttempts,
+					initialStreamUpdates: externalDrafter
+						? Math.max(24, settings.forkRetryStreamUpdates * 2)
+						: settings.forkInitialStreamUpdates,
 					retryStreamUpdates: settings.forkRetryStreamUpdates,
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,
 				};
