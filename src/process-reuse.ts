@@ -4,7 +4,7 @@ import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
 import type { ExecutionOperationAdoption, ExecutionScope } from "./execution-world.ts";
 import { EffectCommitFailure, effectCommitFailure, snapshotExecutionScope } from "./execution-world.ts";
-import type { FilesystemObservationField } from "./filesystem-evidence.ts";
+import type { FilesystemObservationEvidence, FilesystemObservationField } from "./filesystem-evidence.ts";
 import {
 	captureFileDigest,
 	captureFilesystemEntry,
@@ -61,6 +61,10 @@ export interface ProvenanceValidationContext {
 	readonly maxFileBytes?: number;
 	/** Borrow only a view owned by the current execution world; other paths use this validation's source view. */
 	readonly readView?: FilesystemReadView | ((physicalPath: string) => FilesystemReadView | undefined);
+	/** Project sandbox stat evidence to match what sandlock --metadata-image presents inside the execution world. */
+	readonly projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence;
+	/** Map an unmodified live-overlay stat back to its host lower-inode stat for sound digest-cache lookup. */
+	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
 	readonly acceptedTaints?: readonly ProvenanceTaint[];
 }
@@ -181,6 +185,7 @@ export async function validateDynamicDependencyCertificate(
 									maxFileBytes: context.maxFileBytes,
 									aliases: expected.aliases,
 									resolvePath: context.resolvePath,
+									liveSourceIdentity: context.liveSourceIdentity,
 									signal: context.signal,
 									view,
 								});
@@ -216,6 +221,8 @@ export async function validateDynamicDependencyCertificate(
 									expected.followSymlinks,
 									expected.fields,
 									view,
+									undefined,
+									context.projectMetadata,
 								);
 							case "lock":
 								return await probeLock(physicalPath, expected.path, expected.exclusive, view);
@@ -279,23 +286,26 @@ export async function captureMetadataDependency(
 	fields?: readonly FilesystemObservationField[],
 	view?: FilesystemReadView,
 	knownStat?: BigIntStats,
+	projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence,
 ): Promise<DependencyOf<"metadata">> {
 	if (knownStat) {
+		const projected = projectMetadata ? projectMetadata(physicalPath, knownStat) : knownStat;
 		return {
 			kind: "metadata",
 			path: logicalPath,
 			followSymlinks,
-			digest: filesystemObservationDigest(knownStat, fields),
+			digest: filesystemObservationDigest(projected, fields),
 			...(fields ? { fields } : {}),
 		};
 	}
 	return withFilesystemReadView(view, async (view) => {
 		const observed = await view.stat(physicalPath, followSymlinks);
+		const projected = projectMetadata ? projectMetadata(physicalPath, observed) : observed;
 		return {
 			kind: "metadata",
 			path: logicalPath,
 			followSymlinks,
-			digest: filesystemObservationDigest(observed, fields),
+			digest: filesystemObservationDigest(projected, fields),
 			...(fields ? { fields } : {}),
 		};
 	});
@@ -310,6 +320,7 @@ export async function captureFileDependency(
 		readonly aliases?: readonly string[];
 		readonly signal?: AbortSignal;
 		readonly resolvePath?: ProvenanceValidationContext["resolvePath"];
+		readonly liveSourceIdentity?: ProvenanceValidationContext["liveSourceIdentity"];
 		readonly view?: FilesystemReadView;
 		readonly knownStat?: BigIntStats;
 	} = {},
@@ -321,7 +332,17 @@ export async function captureFileDependency(
 	return withFilesystemReadView(options.view, async (view) => {
 		const limit = options.maxFileBytes ?? Infinity;
 		const maxBytes = Number.isFinite(limit) ? Math.max(0, limit) : Infinity;
-		const content = await captureFileDigest(physicalPath, maxBytes, options.signal, true, view, options.knownStat);
+		const stat = options.knownStat ?? (await view.stat(physicalPath, false));
+		const sourceIdentity = options.liveSourceIdentity?.(physicalPath, stat);
+		const content = await captureFileDigest(
+			physicalPath,
+			maxBytes,
+			options.signal,
+			true,
+			view,
+			stat,
+			sourceIdentity ? { stat: sourceIdentity, path: logicalPath } : undefined,
+		);
 		let aliases = options.aliases;
 		if (aliases) {
 			const states = await mapFilesystem(

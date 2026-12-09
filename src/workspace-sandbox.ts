@@ -1281,6 +1281,8 @@ export interface SandboxWorkspaceContext {
 	readonly metadataMounts?: string;
 	readonly metadataObjects?: ReadonlyMap<string, string>;
 	readonly projectMetadata?: (stat: FilesystemObservationEvidence) => FilesystemObservationEvidence;
+	/** Map an unmodified live-overlay regular-file stat back to its host lower-inode stat. */
+	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
 	/** Root entry names owned by the isolation substrate and invisible to effect observation. */
 	readonly observationExcludes: readonly string[];
 	/** Driver-native content-free structure view shared by outer and nested process observers. */
@@ -1436,20 +1438,38 @@ function createWorkspaceObservation(
 						source.atimeNs > source.ctimeNs &&
 						stat.atimeNs / 1000000000n - source.atimeNs / 1000000000n < 86400n));
 			return {
-				...Object.fromEntries(
-					FILESYSTEM_OBSERVATION_FIELDS.map((field) => [
-						field,
-						(stat[field] === physical[field] && (field !== "blocks" || unchanged)) ||
-						(field === "atimeNs" && copiedAccess)
-							? source[field]
-							: stat[field],
-					]),
-				),
 				dev: data.sourceDevice,
 				ino: source.ino,
+				mode: stat.mode === physical.mode ? source.mode : stat.mode,
 				nlink: links < 0n ? 0n : links,
-			} as FilesystemObservationEvidence;
+				uid: stat.uid === physical.uid ? source.uid : stat.uid,
+				gid: stat.gid === physical.gid ? source.gid : stat.gid,
+				rdev: stat.rdev === physical.rdev ? source.rdev : stat.rdev,
+				size: stat.size === physical.size ? source.size : stat.size,
+				blksize: stat.blksize === physical.blksize ? source.blksize : stat.blksize,
+				blocks: stat.blocks === physical.blocks && unchanged ? source.blocks : stat.blocks,
+				atimeNs: stat.atimeNs === physical.atimeNs || copiedAccess ? source.atimeNs : stat.atimeNs,
+				mtimeNs: stat.mtimeNs === physical.mtimeNs ? source.mtimeNs : stat.mtimeNs,
+				ctimeNs: stat.ctimeNs === physical.ctimeNs ? source.ctimeNs : stat.ctimeNs,
+			};
 		},
+		liveSourceIdentity: data.liveLower
+			? (stat: BigIntStats): BigIntStats | undefined => {
+					if (!stat.isFile()) return undefined;
+					const row =
+						data.metadata && "lookupMapping" in data.metadata
+							? data.metadata.lookupMapping(stat)
+							: data.metadata?.mappings.get(`${stat.dev}:${stat.ino}`);
+					if (!row) return undefined;
+					const [physical, source] = row;
+					return stat.size === physical.size &&
+						stat.mtimeNs === physical.mtimeNs &&
+						stat.ctimeNs === physical.ctimeNs &&
+						source.isFile()
+						? source
+						: undefined;
+				}
+			: undefined,
 		captureChanges: (frontier: readonly string[]) => collectSandboxChanges(workspace, frontier),
 		readBase: async (
 			resource: string,
@@ -4560,6 +4580,14 @@ async function createWorkspaceTransactionDriver(
 					const digest = contentDigest(state.content);
 					if (state.identity && settledFilesystemStat(state.identity, takenAtMs, fullPath))
 						rememberCapture({ identity: fileIdentity(state.identity), hash: digest.slice(7) }, takenAtMs);
+					if (
+						state.identity &&
+						state.identity.size === expected.size &&
+						state.identity.mtimeNs === expected.mtimeNs &&
+						state.identity.ctimeNs === expected.ctimeNs &&
+						settledFilesystemStat(expected, takenAtMs, fullPath)
+					)
+						rememberCapture({ identity: fileIdentity(expected), hash: digest.slice(7) }, takenAtMs);
 					return digest;
 				}
 				const content = (await readVersion(versions, resource))?.content;
@@ -4639,32 +4667,49 @@ async function createWorkspaceTransactionDriver(
 			after,
 		});
 		if (!owned) return incomplete("overlapping_workspace_transaction");
+		const hasOwnedWrites = owned.written.size > 0;
 		// A writer owns the objects it named at either endpoint, including every alias and moved descendant.
-		const named = (resource: string) =>
-			workspaceAncestors(resource).some((name) => owned.written.has(name) || owned.written.has(slash(name)));
+		const named = hasOwnedWrites
+			? (resource: string) =>
+					workspaceAncestors(resource).some((name) => owned.written.has(name) || owned.written.has(slash(name)))
+			: () => false;
 		const objects = new Set<string>();
-		for (const snapshot of [before, after])
-			for (const [name, entry] of snapshot.entries)
-				if (entry.kind === "file" && entry.object && named(name)) objects.add(entry.object);
-		const mine = (resource: string) =>
-			named(resource) ||
-			[before, after].some((snapshot) => {
-				const entry = snapshot.entries.get(resource);
-				return entry?.kind === "file" && !!entry.object && objects.has(entry.object);
-			});
-		const own = paths.filter(mine);
+		if (hasOwnedWrites) {
+			for (const snapshot of [before, after])
+				for (const [name, entry] of snapshot.entries)
+					if (entry.kind === "file" && entry.object && named(name)) objects.add(entry.object);
+		}
+		const mine = hasOwnedWrites
+			? (resource: string) =>
+					named(resource) ||
+					[before, after].some((snapshot) => {
+						const entry = snapshot.entries.get(resource);
+						return entry?.kind === "file" && !!entry.object && objects.has(entry.object);
+					})
+			: () => false;
+		const own = hasOwnedWrites ? paths.filter(mine) : [];
 		const ownNames = new Set(own);
 		const racing = new Set(capture.racing);
 		// A foreign change reaches what it saw only if it came no later than its last look at the name or at the directory holding it.
-		const seen = (resource: string) =>
-			Math.max(
-				owned.observed.get(resource) ?? -Infinity,
-				owned.observed.get(path.dirname(resource).replace(/^\.$/, "")) ?? -Infinity,
-			);
-		for (const foreign of new Set([...racing, ...paths.filter((resource) => !ownNames.has(resource))])) {
-			const changed = racing.has(foreign) ? undefined : after.entries.get(foreign)?.changeTimeMs;
-			if (seen(foreign) > -Infinity && (changed === undefined || Math.floor(changed) <= seen(foreign)))
-				return incomplete(`overlapping_workspace_input:${foreign}`);
+		if (racing.size || paths.length > ownNames.size) {
+			const seen = (resource: string) =>
+				Math.max(
+					owned.observed.get(resource) ?? -Infinity,
+					owned.observed.get(path.dirname(resource).replace(/^\.$/, "")) ?? -Infinity,
+				);
+			for (const foreign of new Set([...racing, ...paths.filter((resource) => !ownNames.has(resource))])) {
+				const changed = racing.has(foreign) ? undefined : after.entries.get(foreign)?.changeTimeMs;
+				if (seen(foreign) > -Infinity && (changed === undefined || Math.floor(changed) <= seen(foreign)))
+					return incomplete(`overlapping_workspace_input:${foreign}`);
+			}
+		}
+		if (!hasOwnedWrites) {
+			return {
+				complete: true,
+				changes: [],
+				before,
+				after: capture.status === "overlapping" ? before : after,
+			};
 		}
 		const late = own.find(
 			(resource) => Math.floor(after.entries.get(resource)?.changeTimeMs ?? -Infinity) > owned.endedAt,
@@ -4674,7 +4719,6 @@ async function createWorkspaceTransactionDriver(
 		if (targets.size && (await owned.interfered(targets, capturedAt)))
 			return incomplete("overlapping_workspace_write");
 		let changes: WorkspaceRegularDelta[];
-		const entries = new Map(before.entries);
 		try {
 			let beforeBytes = 0;
 			let afterBytes = 0;
@@ -4713,22 +4757,24 @@ async function createWorkspaceTransactionDriver(
 		} catch (error) {
 			return incomplete(`workspace_transaction_capture:${errorMessage(error)}`);
 		}
-		// Both object names and their owned directories advance together; everything else stays as it began.
-		for (const name of new Set([...before.entries.keys(), ...after.entries.keys()])) {
-			const entry = after.entries.get(name);
-			const previous = before.entries.get(name);
-			if (!ownNames.has(name) && ((entry ?? previous)?.kind !== "directory" || !mine(name))) continue;
-			if (entry) entries.set(name, entry);
-			else entries.delete(name);
+		let nextAfter = after;
+		if (capture.status === "overlapping") {
+			const entries = new Map(before.entries);
+			// Both object names and their owned directories advance together; everything else stays as it began.
+			for (const name of new Set([...before.entries.keys(), ...after.entries.keys()])) {
+				const entry = after.entries.get(name);
+				const previous = before.entries.get(name);
+				if (!ownNames.has(name) && ((entry ?? previous)?.kind !== "directory" || !mine(name))) continue;
+				if (entry) entries.set(name, entry);
+				else entries.delete(name);
+			}
+			nextAfter = workspaceStructureSnapshot(after.root, entries, after.complete);
 		}
 		return {
 			complete: true,
 			changes,
 			before,
-			after:
-				capture.status === "overlapping"
-					? workspaceStructureSnapshot(after.root, entries, after.complete)
-					: after,
+			after: nextAfter,
 		};
 	}
 	async function captureBefore(overlapped = false): Promise<{

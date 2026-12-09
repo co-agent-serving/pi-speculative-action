@@ -21,7 +21,7 @@ import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { getSystemErrorName } from "node:util";
 import { speculativeConfig } from "./config-schema.ts";
-import { containsFilesystemPath, digestObject, slash, type Sha256Digest } from "./primitives.ts";
+import { containsFilesystemPath, digestObject, sha256Digest, slash, type Sha256Digest } from "./primitives.ts";
 import { ensureNativeFilesystem, nativeFilesystem } from "./process-startup.mjs";
 import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
@@ -220,19 +220,26 @@ export function filesystemModeType(mode: number | bigint) {
 	}
 }
 export function filesystemMetadataDigest(stat: FilesystemMetadataEvidence): Sha256Digest {
-	const type = Number(stat.mode) & 0o170000;
-	return digestObject({
-		mode: Number(stat.mode),
-		uid: Number(stat.uid),
-		gid: Number(stat.gid),
-		...(type === 0o100000 ? { size: Number(stat.size), links: Number(stat.nlink) } : {}),
-		type: filesystemModeType(stat.mode),
-	});
+	const mode = Number(stat.mode);
+	const type = mode & 0o170000;
+	const gid = Number(stat.gid);
+	const uid = Number(stat.uid);
+	if (type === 0o100000) {
+		return sha256Digest(
+			`{"gid":${gid},"links":${Number(stat.nlink)},"mode":${mode},"size":${Number(stat.size)},"type":"file","uid":${uid}}`,
+		);
+	}
+	return sha256Digest(`{"gid":${gid},"mode":${mode},"type":"${filesystemModeType(mode)}","uid":${uid}}`);
 }
 export function filesystemObservationDigest(
 	stat: Partial<FilesystemObservationEvidence>,
 	fields: readonly FilesystemObservationField[] = FILESYSTEM_OBSERVATION_FIELDS,
 ): Sha256Digest {
+	if (fields === FILESYSTEM_OBSERVATION_FIELDS) {
+		return sha256Digest(
+			`{"atimeNs":"${String(stat.atimeNs)}","blksize":"${String(stat.blksize)}","blocks":"${String(stat.blocks)}","ctimeNs":"${String(stat.ctimeNs)}","dev":"${String(stat.dev)}","gid":"${String(stat.gid)}","ino":"${String(stat.ino)}","mode":"${String(stat.mode)}","mtimeNs":"${String(stat.mtimeNs)}","nlink":"${String(stat.nlink)}","rdev":"${String(stat.rdev)}","size":"${String(stat.size)}","uid":"${String(stat.uid)}"}`,
+		);
+	}
 	return digestObject(Object.fromEntries(fields.map((field) => [field, String(stat[field])])));
 }
 const IDENTITY_FIELDS = [
@@ -1059,14 +1066,33 @@ export async function captureFileDigest(
 	verifyPath = true,
 	view?: FilesystemReadView,
 	knownStat?: BigIntStats,
+	identityStat?: { readonly stat: BigIntStats; readonly path: string },
 ): Promise<StableFilesystemCapture> {
 	view ??= FilesystemReadView.ambient();
 	signal?.throwIfAborted();
 	const stat = knownStat ?? (await view.stat(target, !verifyPath));
-	const cached = Number(stat.size) <= maxBytes ? cachedCapture(stat, target) : undefined;
+	const cached =
+		Number(stat.size) <= maxBytes
+			? (cachedCapture(stat, target) ??
+				(identityStat && Number(identityStat.stat.size) === Number(stat.size)
+					? cachedCapture(identityStat.stat, identityStat.path)
+					: undefined))
+			: undefined;
 	signal?.throwIfAborted();
-	if (cached) return cached;
-	return captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
+	if (cached) return cached.stat === stat ? cached : { ...cached, stat, realPath: target };
+	const takenAtMs = Date.now();
+	const captured = await captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
+	if (
+		identityStat &&
+		identityStat.stat.isFile() &&
+		identityStat.stat.size === captured.stat.size &&
+		identityStat.stat.mtimeNs === captured.stat.mtimeNs &&
+		identityStat.stat.ctimeNs === captured.stat.ctimeNs &&
+		settledFilesystemStat(identityStat.stat, takenAtMs, identityStat.path)
+	) {
+		rememberCapture({ identity: fileIdentity(identityStat.stat), hash: captured.hash }, takenAtMs);
+	}
+	return captured;
 }
 function directoryImage(
 	content: Buffer,

@@ -2955,6 +2955,22 @@ export class LinuxProcessReuseBackend {
 								? {
 										readView: (physical: string) =>
 											projection.isWorkspacePhysical(physical) ? privateReads : undefined,
+										...(session.workspace.projectMetadata
+											? {
+													projectMetadata: (physical: string, stat: BigIntStats) =>
+														projection.isWorkspacePhysical(physical)
+															? session.workspace.projectMetadata!(stat)
+															: stat,
+												}
+											: {}),
+										...(session.workspace.liveSourceIdentity
+											? {
+													liveSourceIdentity: (physical: string, stat: BigIntStats) =>
+														projection.isWorkspacePhysical(physical)
+															? session.workspace.liveSourceIdentity!(stat)
+															: undefined,
+												}
+											: {}),
 									}
 								: {}),
 						},
