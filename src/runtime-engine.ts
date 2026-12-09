@@ -62,7 +62,6 @@ const inputPartition = (resource: string, descendants = false) =>
 const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
 	minJoinWaitMs: 30,
-	headStartBreakevenMultiplier: 4,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -904,13 +903,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const budget =
 						expectedMs > 0
 							? Math.min(maxWait, Math.max(floorWait, Math.round(expectedMs - headStartMs) + floorWait))
-							: Math.min(
-									maxWait,
-									Math.max(
-										runtimeCfg.exclusiveJoinWaitBaseMs,
-										Math.round(headStartMs * JOIN_WAIT_POLICY.headStartBreakevenMultiplier),
-									),
-								);
+							: Math.min(maxWait, Math.max(runtimeCfg.exclusiveJoinWaitBaseMs, Math.round(headStartMs)));
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();

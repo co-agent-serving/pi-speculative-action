@@ -1762,6 +1762,12 @@ export class LinuxProcessReuseBackend {
 				privateSince: undefined as number | undefined,
 			},
 			hostReads: undefined as Promise<FilesystemReadView> | undefined,
+			hostWalk: undefined as
+				| {
+						readonly entry: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>;
+						readonly input: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>> | undefined>;
+				  }
+				| undefined,
 			inputProofs: sharedWalk((key: string) =>
 				captureInputProof(path.join(processRoot, "private", "writes", "inputs", key)),
 			),
@@ -2538,6 +2544,8 @@ export class LinuxProcessReuseBackend {
 										.filter((taint) => !accepted.includes(taint)),
 								),
 							];
+							if (session.invocation && earlyBlockingTaints.length > 0)
+								markSessionUnadoptable(session, `taint:${earlyBlockingTaints.join(",")}`);
 							if (
 								outlet &&
 								!session.adoptable &&
@@ -2709,8 +2717,9 @@ export class LinuxProcessReuseBackend {
 									own.observation = observation;
 								else {
 									own.evidence = dependencyCertificate;
-									for (const file of tail.records)
-										for (const line of file.lines)
+									const journals = tail.index ? tail.index.byPid.values() : tail.records.map((file) => file.lines);
+									for (const lines of journals)
+										for (const line of lines)
 											if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
 								}
 								if (taints.size) {
@@ -2744,7 +2753,7 @@ export class LinuxProcessReuseBackend {
 								const replayedDescendant =
 									Boolean(domain) && (own.descendants?.some((child) => child.replayed) ?? false);
 								if (!replayedDescendant) {
-									if (speculativeConfig().processReuse.persistCompletedCertificates)
+									if (transferable && speculativeConfig().processReuse.persistCompletedCertificates)
 										await this.publishCompletedCertificate(input);
 									stage = "handoff_registration";
 									if (await this.handoffs.publish(weakKey, work, input, computation))
@@ -3497,25 +3506,31 @@ async function captureDependencies(
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
 	const hostReads = await (session.hostReads ??= FilesystemReadView.open());
-	const hostEntry = sharedWalk((target) => captureFilesystemEntry(target, undefined, hostReads));
-	// The pathname walk resolves links once. Qualified prefixes are shared by every terminal input in this cut.
-	const hostInput = sharedWalk(
-		async (target: string): Promise<Awaited<ReturnType<typeof hostEntry>> | undefined> => {
-			if (speculativeConfig().processReuse.volatilePaths.some((root) => pathContains(root, target))) return;
-			const captured = await hostEntry(target).catch(ignoreMissing);
-			if (
-				!captured ||
-				(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
-				captured.link !== undefined ||
-				(captured.info.mode & 18n) !== 0n ||
-				(!captured.info.isFile() && !captured.info.isDirectory())
-			)
-				return;
-			return target === path.dirname(target) || (await hostInput(path.dirname(target)))
-				? captured
-				: undefined;
-		},
-	);
+	let hostWalk = session.hostWalk;
+	if (!hostWalk) {
+		const entry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, hostReads));
+		// The pathname walk resolves links once. Qualified prefixes are shared by every terminal input in this cut.
+		const input = sharedWalk(
+			async (target: string): Promise<Awaited<ReturnType<typeof entry>> | undefined> => {
+				if (speculativeConfig().processReuse.volatilePaths.some((root) => pathContains(root, target))) return;
+				const captured = await entry(target).catch(ignoreMissing);
+				if (
+					!captured ||
+					(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
+					captured.link !== undefined ||
+					(captured.info.mode & 18n) !== 0n ||
+					(!captured.info.isFile() && !captured.info.isDirectory())
+				)
+					return;
+				return target === path.dirname(target) || (await input(path.dirname(target)))
+					? captured
+					: undefined;
+			},
+		);
+		hostWalk = session.hostWalk = { entry, input };
+	}
+	const hostEntry = hostWalk.entry;
+	const hostInput = hostWalk.input;
 	const observed = observations.flatMap((part) => part.paths);
 	const locks = observations.flatMap((part) => part.locks ?? []);
 	const written = observations.flatMap((part) => part.written ?? []);

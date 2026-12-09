@@ -52,6 +52,7 @@ import { TimelineInterval } from "./task-timing.ts";
 import { directoryEntriesDigest } from "./workspace-sandbox.ts";
 const HANDOFF_JOIN_POLICY = Object.freeze({
 	headStartBreakevenMultiplier: 4,
+	maxWaitMultiplier: 4,
 });
 export interface ProvenanceValidationContext {
 	readonly signal?: AbortSignal;
@@ -1052,7 +1053,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					if (exclusiveJoinWaitMaxMs <= 0) return undefined;
 					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
 					return Math.min(
-						exclusiveJoinWaitMaxMs,
+						exclusiveJoinWaitMaxMs * HANDOFF_JOIN_POLICY.maxWaitMultiplier,
 						Math.max(
 							exclusiveJoinWaitBaseMs,
 							Math.round(headStartMs * HANDOFF_JOIN_POLICY.headStartBreakevenMultiplier),
