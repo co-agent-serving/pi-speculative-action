@@ -63,6 +63,7 @@ const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
 	safetyFactor: 1.25,
 	minJoinWaitMs: 30,
+	headStartWaitMultiplier: 2,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -899,17 +900,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						continue;
 					}
 					const headStartMs = Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
-					const minHeadStart = effect === "workspace_mutation" ? 0 : runtimeCfg.exclusiveJoinWaitMinHeadStartMs;
-					if (minHeadStart > 0 && headStartMs < minHeadStart) {
-						rejectRunning(cause("control", "join_budget_exceeded"));
-						continue;
-					}
 					const maxWait = runtimeCfg.exclusiveJoinWaitMaxMs > 0 ? runtimeCfg.exclusiveJoinWaitMaxMs : runtimeCfg.exclusiveJoinWaitBaseMs;
 					const floorWait = effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : JOIN_WAIT_POLICY.minJoinWaitMs;
 					const budget =
 						expectedMs > 0
 							? Math.min(maxWait, Math.max(floorWait, Math.round(expectedMs * JOIN_WAIT_POLICY.safetyFactor - headStartMs)))
-							: maxWait;
+							: Math.min(maxWait, Math.max(runtimeCfg.exclusiveJoinWaitBaseMs, Math.round(headStartMs * JOIN_WAIT_POLICY.headStartWaitMultiplier)));
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();
@@ -1206,9 +1202,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const opening = this.capturing.get(key.key);
 				const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 				const skipAdmission =
-					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) <
-						speculativeConfig().runtime.exclusiveJoinWaitMinHeadStartMs ||
-					(effect === "unbounded" && speculativeConfig().runtime.exclusiveJoinWaitMinHeadStartMs > 0);
+					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) < JOIN_WAIT_POLICY.minJoinWaitMs ||
+					effect === "unbounded";
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
 					if (item.abortUnadoptable) item.abortUnadoptable();

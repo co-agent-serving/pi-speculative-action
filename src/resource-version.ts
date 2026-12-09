@@ -3610,6 +3610,11 @@ async function fingerprintDependencies(
 	};
 	const entries = new Map<string, ReturnType<typeof captureFilesystemEntry>>();
 	const recordTiming = Boolean(view);
+	const batchGroup = view ? {} : undefined;
+	const groupComputation = <T extends TimelineInterval | undefined>(computation: T): T => {
+		if (batchGroup && computation) TimelineInterval.group(computation, batchGroup);
+		return computation;
+	};
 	const metaIO = filesystem.isNativeFastStat
 		? <Value>(task: () => Promise<Value>) => task()
 		: fingerprintIO;
@@ -3619,6 +3624,7 @@ async function fingerprintDependencies(
 		if (previous) return previous;
 		const pending = metaIO(() => captureFilesystemEntry(target, undefined, filesystem, recordTiming))
 			.then((entry) => {
+				groupComputation(entry.computation);
 				recordBinding(target, entry);
 				return entry;
 			});
@@ -3694,7 +3700,7 @@ async function fingerprintDependencies(
 				type: "missing",
 				realPath: nearest.realPath,
 				dependency,
-				computation: TimelineInterval.own(new TimelineInterval(startedAt, performance.now())),
+				computation: groupComputation(TimelineInterval.own(new TimelineInterval(startedAt, performance.now()))),
 			});
 			return {
 				value: {
@@ -3873,7 +3879,10 @@ async function fingerprintDependencies(
 							}),
 						),
 					));
-				if (streamed) rememberCapture(streamed.capture, takenAtMs);
+				if (streamed) {
+					groupComputation(streamed.capture.computation);
+					rememberCapture(streamed.capture, takenAtMs);
+				}
 				const content: StableFilesystemCapture = streamed
 					? streamed.capture
 					: bytes
@@ -3893,7 +3902,10 @@ async function fingerprintDependencies(
 									retainObject: retain && view!.canRetainObject,
 									view: filesystem,
 								}),
-							));
+							).then((fresh) => {
+								groupComputation(fresh.computation);
+								return fresh;
+							}));
 				assertInside(realRoot, content.realPath);
 				retainEntry(
 					{
@@ -4000,7 +4012,7 @@ async function fingerprintDependencies(
 		retainEntry({
 			type: "directory",
 			entries: names,
-			computation: directory.computation,
+			computation: groupComputation(directory.computation),
 			...directoryObjectSlot(names, view),
 		});
 		return {

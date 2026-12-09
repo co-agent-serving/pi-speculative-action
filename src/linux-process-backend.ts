@@ -15,6 +15,7 @@ import {
 	readFile,
 	readlink,
 	rm,
+	stat,
 	writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -47,6 +48,7 @@ import {
 } from "./execution-world.ts";
 import {
 	assertNoSymlinkPath,
+	cachedCapture,
 	captureFileDigest,
 	captureFilesystemEntry,
 	captureStableFile,
@@ -409,11 +411,11 @@ type ReadyProcessPlan = Exclude<
 };
 type ActorImageRecorder = (
 	pid: number,
-	prototype: ExecPrototype,
+	prototype: ExecPrototype | (() => Promise<ExecPrototype | undefined>),
 	image: Awaited<ReturnType<typeof inspectHeldExecProcess>>,
 	installed: { dev: bigint; ino: bigint },
 	clock: HeldExecClock,
-) => Promise<void>;
+) => void | Promise<void>;
 const orderedBindings = (bindings: ReadonlyMap<number, ProcessExecutionBinding>) =>
 	Object.freeze([...bindings].sort(([left], [right]) => left - right).map(([, binding]) => binding));
 interface NativeObservation {
@@ -954,73 +956,18 @@ export class LinuxProcessReuseBackend {
 				const shellExecutable = safeRealpath(invocation.shell);
 				let rootPid: number | undefined;
 				let rootShellContinued = false;
-				// The installed child, its exit and all evidence come from this one execution domain.
+				const recordedChildren: Array<{
+					readonly pid: number;
+					readonly prototype: ExecPrototype | (() => Promise<ExecPrototype | undefined>);
+					readonly image: Awaited<ReturnType<typeof inspectHeldExecProcess>>;
+					readonly installed: { dev: bigint; ino: bigint };
+					readonly clock: HeldExecClock;
+				}> = [];
+				// Defer child BPF/file analysis until the command exits so held-exec decisions never stall concurrent children.
 				const record: ActorImageRecorder | undefined = canAdopt
-					? async (pid, child, image, installed, clock) => {
+					? (pid, child, image, installed, clock) => {
 							if (pid === rootPid && image.executable === shellExecutable) return;
-							try {
-								const events = (await trace.read()).journal(pid);
-								const endpoints = image.context.outputEndpoints;
-								if (!events || !endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name)))
-									return;
-								const start = installedImageStart(events, installed);
-								const terminal = events.at(-1);
-								if (
-									start < 0 ||
-									terminal?.name !== "terminated" ||
-									terminal.result === undefined ||
-									(terminal.result & 127) !== 0 ||
-									events.slice(0, start).some((event) => event.name === "terminated")
-								) return;
-								let observed = await observeExecution(trace, image.executable, image.cwd, {
-									execution: { pid, start },
-									captureOutput: true,
-									outputEndpoints: endpoints,
-									outputFlags: image.outputFlags ?? [0, 0],
-									platformFingerprint: child.platformFingerprint,
-									scheduling: image.context.scheduling,
-									controlledSocket: channel?.socket,
-									guardFilesystemSemanticsWithin: [options.sourceRoot],
-								});
-								if (observed.pids?.some((member) => replayed.has(member))) return;
-								if (channel) observed = await channel.observe(observed);
-								const childExit = { kind: "code" as const, code: terminal.result >> 8 };
-								const childInterval = new TimelineInterval(clock.startedAt, clock.completedAt);
-								if (canPublishActorObservation(observed)) {
-									await withActorReadView(async (view, cache) => {
-										const hasChildWorkspaceInputs =
-											Boolean(files) &&
-											observed.paths.some(
-												(input) =>
-													input.role !== "metadata" &&
-													!input.lookupFailure &&
-													pathContains(options.sourceRoot, input.path),
-											);
-										const childFiles = hasChildWorkspaceInputs
-											? await this.captureActorFiles(
-													observed,
-													options.sourceRoot,
-													files!,
-													proof!,
-													true,
-													view,
-													actorWorkspaceFiles,
-													false,
-												)
-											: undefined;
-										await this.publishActorProcess(
-											child, observed, childExit, childInterval, proof!, request.signal, channel,
-											childFiles, false, view, cache,
-										);
-									});
-								} else {
-									await this.publishActorProcess(
-										child, observed, childExit, childInterval, proof!, request.signal, channel,
-									);
-								}
-							} catch (error) {
-								this.setError(undefined, `actor_child:${errorMessage(error)}`);
-							}
+							recordedChildren.push({ pid, prototype: child, image, installed, clock });
 						}
 					: undefined;
 				output = await boundary.trace(
@@ -1066,6 +1013,78 @@ export class LinuxProcessReuseBackend {
 						});
 					},
 				);
+				if (recordedChildren.length && !request.signal?.aborted) {
+					const snapshotTrace = await trace.read();
+					await withActorReadView(async (view, cache) => {
+						for (const entry of recordedChildren) {
+							if (request.signal?.aborted) break;
+							try {
+								const events = snapshotTrace.journal(entry.pid);
+								const endpoints = entry.image.context.outputEndpoints;
+								if (!events || !endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name)))
+									continue;
+								const start = installedImageStart(events, entry.installed);
+								const terminal = events.at(-1);
+								if (
+									start < 0 ||
+									terminal?.name !== "terminated" ||
+									terminal.result === undefined ||
+									(terminal.result & 127) !== 0 ||
+									events.slice(0, start).some((event) => event.name === "terminated")
+								) continue;
+								let observed = await observeExecution(trace, entry.image.executable, entry.image.cwd, {
+									execution: { pid: entry.pid, start },
+									captureOutput: true,
+									outputEndpoints: endpoints,
+									outputFlags: entry.image.outputFlags ?? [0, 0],
+									platformFingerprint: prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint()),
+									scheduling: entry.image.context.scheduling,
+									controlledSocket: channel?.socket,
+									guardFilesystemSemanticsWithin: [options.sourceRoot],
+								});
+								if (observed.pids?.some((member) => replayed.has(member))) continue;
+								if (channel) observed = await channel.observe(observed);
+								if (!canPublishActorObservation(observed)) {
+									if (speculativeConfig().processReuse.persistCompletedCertificates) {
+										const reasons = actorUnpublishedReasons(observed);
+										this.setError(undefined, `actor_child_unpublished:${reasons.join(",")}`, "tainted");
+									}
+									continue;
+								}
+								const child = typeof entry.prototype === "function" ? await entry.prototype() : entry.prototype;
+								if (!child) continue;
+								const childExit = { kind: "code" as const, code: terminal.result >> 8 };
+								const childInterval = new TimelineInterval(entry.clock.startedAt, entry.clock.completedAt);
+								const hasChildWorkspaceInputs =
+									Boolean(files) &&
+									observed.paths.some(
+										(input) =>
+											input.role !== "metadata" &&
+											!input.lookupFailure &&
+											pathContains(options.sourceRoot, input.path),
+									);
+								const childFiles = hasChildWorkspaceInputs
+									? await this.captureActorFiles(
+											observed,
+											options.sourceRoot,
+											files!,
+											proof!,
+											true,
+											view,
+											actorWorkspaceFiles,
+											false,
+										)
+									: undefined;
+								await this.publishActorProcess(
+									child, observed, childExit, childInterval, proof!, request.signal, channel,
+									childFiles, false, view, cache,
+								);
+							} catch (error) {
+								this.setError(undefined, `actor_child:${errorMessage(error)}`);
+							}
+						}
+					});
+				}
 			} else {
 				output = await LinuxHeldExecBoundary.command(() => {
 					started = true;
@@ -3033,6 +3052,34 @@ export class LinuxProcessReuseBackend {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
 			}
+			const platformFingerprint = await this.resolvePlatformFingerprint();
+			const stepContext = controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps;
+			if (!learning && !available) {
+				this.add(undefined, "misses");
+				const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
+				const buildDeferredPrototype = async (): Promise<ExecPrototype | undefined> => {
+					let digest: `sha256:${string}`;
+					if (cachedExe) {
+						digest = `sha256:${cachedExe.hash}`;
+					} else {
+						if (!installedStat.nlink) return undefined;
+						const currentStat = await stat(executable, { bigint: true }).catch(() => undefined);
+						if (!currentStat || !sameFilesystemIdentity(installedStat, currentStat)) return undefined;
+						digest = (await TimelineInterval.collect(() => hashExecutableFile(executable, process.signal))).output;
+					}
+					return bufferedProcessPrototype(snapshot, projection, digest, platformFingerprint, stepContext);
+				};
+				return measured({
+					kind: "continue",
+					observeCompletion: record
+						? async (durationMs, clock) => {
+								if (durationMs === undefined || process.signal?.aborted) return;
+								if (clock && snapshot.outputRoute)
+									await record(process.pid, buildDeferredPrototype, snapshot, installedStat, clock);
+							}
+						: undefined,
+				});
+			}
 			const digest = (
 				await TimelineInterval.collect(() => hashExecutableFile(`/proc/${process.pid}/exe`, process.signal))
 			).output;
@@ -3040,8 +3087,8 @@ export class LinuxProcessReuseBackend {
 				snapshot,
 				projection,
 				digest,
-				await this.resolvePlatformFingerprint(),
-				controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps,
+				platformFingerprint,
+				stepContext,
 			);
 			const weakKey = processWeakKey(prototype);
 			const continued = () => measured({

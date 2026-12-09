@@ -885,7 +885,6 @@ test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, a
 	};
 	const cfg = new SpeculativeConfiguration({
 		runtime: {
-			exclusiveJoinWaitMinHeadStartMs: 0,
 			exclusiveJoinWaitBaseMs: 250,
 			exclusiveJoinWaitMaxMs: 400,
 		},

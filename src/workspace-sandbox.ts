@@ -1644,6 +1644,7 @@ export class WorkspaceSandboxService {
 			readonly captured: WorkspaceCapturedVersions;
 			readonly original: ReadonlyMap<string, BigIntStats>;
 			liveOverlayCache?: LiveOverlayBaselineCache;
+			readonly baselineCursor?: ResourceVersionToken;
 			readonly pools: readonly ContentChunkPool[];
 			readonly release: () => Promise<void>;
 		}
@@ -2514,17 +2515,24 @@ export class WorkspaceSandboxService {
 			readonly captured: WorkspaceCapturedVersions;
 			readonly original: ReadonlyMap<string, BigIntStats>;
 			readonly liveOverlayCache?: LiveOverlayBaselineCache;
+			readonly baselineCursor?: ResourceVersionToken;
 			readonly pools: readonly ContentChunkPool[];
 		},
 	): void {
-		if (this.lifetime.sealed) return;
+		if (this.lifetime.sealed) {
+			if (entry.baselineCursor) void Promise.resolve(entry.baselineCursor.release()).catch(() => {});
+			return;
+		}
 		const releases = entry.pools.map((pool) => pool.retain());
 		const priorCached = this.sourceBaselines.get(watchKey);
 		if (priorCached) void priorCached.release().catch(() => {});
 		this.sourceBaselines.set(watchKey, {
 			...entry,
 			release: async () => {
-				await Promise.allSettled(releases.map((fn) => fn()));
+				await Promise.allSettled([
+					...releases.map((fn) => fn()),
+					...(entry.baselineCursor ? [Promise.resolve(entry.baselineCursor.release())] : []),
+				]);
 			},
 		});
 		if (this.sourceBaselines.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxSourceBaselines) {
@@ -2545,10 +2553,19 @@ export class WorkspaceSandboxService {
 			return Promise.resolve();
 		const task = (async () => {
 			signal?.throwIfAborted();
+			let baselineCursor: ResourceVersionToken | undefined;
+			if (process.platform === "linux") {
+				const token = await this.getWatcher(sourceRoot).observeChanges().catch(() => undefined);
+				if (token?.watching) baselineCursor = token;
+				else if (token) await Promise.resolve(token.release()).catch(() => {});
+			}
 			const capturedAtMs = Date.now();
 			const captured = await new WorkspaceStructureCapture(sourceRoot, { signal }).captureVersions();
 			signal?.throwIfAborted();
-			if (!captured.snapshot.complete || this.lifetime.sealed) return;
+			if (!captured.snapshot.complete || this.lifetime.sealed) {
+				if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
+				return;
+			}
 			const original = new Map([...captured.entries].map(([name, item]) => [name, item.captured.info]));
 			this.storeSourceBaseline(watchKey, {
 				capturedAtMs,
@@ -2558,6 +2575,7 @@ export class WorkspaceSandboxService {
 				captured,
 				original,
 				liveOverlayCache: buildLiveOverlayCache(original, captured.snapshot),
+				baselineCursor,
 				pools: [],
 			});
 		})()
@@ -3120,9 +3138,61 @@ export class WorkspaceSandboxService {
 				cachedBaseline.maxTreeBytes === configured.maxTreeBytes &&
 				cachedBaseline.excludesKey === excludesKey &&
 				cachedBaseline.pools.every((pool) => !pool.closed);
-			const baselineScan = baselineUsable
-				? await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal)
-				: "full";
+			let baselineScan: SourceBaselineScan = "full";
+			if (baselineUsable) {
+				if (cachedBaseline.baselineCursor?.watching && cachedBaseline.baselineCursor.manager === versions) {
+					const watched = versions.changesSince(cachedBaseline.baselineCursor);
+					if (!watched.uncertain && watched.paths.length === 0) {
+						baselineScan = "unchanged";
+					} else if (!watched.uncertain && watched.paths.length <= WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries) {
+						const dirtyDirSet = new Set<string>();
+						const dirtyFileSet = new Set<string>();
+						let fallbackFull = false;
+						for (const changedPath of watched.paths) {
+							const rel = relativeFilesystemPath(sourceRoot, changedPath);
+							if (rel === undefined) continue;
+							if (rel && rel.split(path.sep).some((seg) => configured.excludes.includes(seg))) continue;
+							const prior = cachedBaseline.captured.entries.get(rel);
+							if (!prior) {
+								const parentRel = rel ? path.dirname(rel) : "";
+								const normalizedParent = parentRel === "." ? "" : parentRel;
+								if (cachedBaseline.captured.entries.get(normalizedParent)?.entry.kind === "directory") {
+									dirtyDirSet.add(normalizedParent);
+								} else {
+									fallbackFull = true;
+									break;
+								}
+							} else if (prior.entry.kind === "symlink" || prior.entry.kind === "unsupported") {
+								fallbackFull = true;
+								break;
+							} else if (prior.entry.kind === "directory") {
+								dirtyDirSet.add(rel);
+							} else {
+								dirtyFileSet.add(rel);
+							}
+						}
+						if (!fallbackFull && dirtyDirSet.size + dirtyFileSet.size <= WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries) {
+							baselineScan = dirtyDirSet.size || dirtyFileSet.size
+								? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
+								: "unchanged";
+						} else {
+							baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
+						}
+					} else {
+						baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
+					}
+				} else {
+					baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
+				}
+			}
+			let nextBaselineCursor: ResourceVersionToken | undefined;
+			leases.defer(() => (nextBaselineCursor ? Promise.resolve(nextBaselineCursor.release()).catch(() => {}) : undefined));
+			const acquireNextBaselineCursor = async () => {
+				if (!reuseWatcher || nextDirectories || nextBaselineCursor) return;
+				const token = await versions.observeChanges().catch(() => undefined);
+				if (token?.watching) nextBaselineCursor = token;
+				else if (token) await Promise.resolve(token.release()).catch(() => {});
+			};
 			if (baselineUsable && baselineScan === "unchanged") {
 				for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 				captured = cachedBaseline.captured;
@@ -3135,6 +3205,7 @@ export class WorkspaceSandboxService {
 				typeof baselineScan === "object" &&
 				cachedBaseline.pools.length < WORKSPACE_SANDBOX_CACHE_POLICY.maxBaselinePoolChain
 			) {
+				await acquireNextBaselineCursor();
 				const captureContent = !live;
 				const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
 				leases.defer(settledBaseline?.release);
@@ -3171,6 +3242,7 @@ export class WorkspaceSandboxService {
 				}
 			}
 			if (!captured) {
+				await acquireNextBaselineCursor();
 				if (cachedBaseline && (!live || !cachedBaseline.hasContent)) {
 					this.sourceBaselines.delete(watchKey);
 					void cachedBaseline.release().catch(() => {});
@@ -3231,6 +3303,8 @@ export class WorkspaceSandboxService {
 			original ??= new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info]));
 			if (live) liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot);
 			if (baselinePools && baselineCapturedAtMs !== undefined && !nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
+				const baselineCursor = nextBaselineCursor;
+				nextBaselineCursor = undefined;
 				this.storeSourceBaseline(watchKey, {
 					capturedAtMs: baselineCapturedAtMs,
 					maxTreeBytes: configured.maxTreeBytes,
@@ -3239,8 +3313,14 @@ export class WorkspaceSandboxService {
 					captured,
 					original,
 					liveOverlayCache,
+					baselineCursor,
 					pools: baselinePools,
 				});
+			}
+			if (nextBaselineCursor) {
+				const orphan = nextBaselineCursor;
+				nextBaselineCursor = undefined;
+				void Promise.resolve(orphan.release()).catch(() => {});
 			}
 			options.signal?.throwIfAborted();
 			await mkdir(processRoot);

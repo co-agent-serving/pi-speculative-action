@@ -1067,6 +1067,29 @@ export async function observeExecution(
 					const stat = sinks.get(target);
 					if (stat?.isCharacterDevice() && stat.rdev === linuxDevice(1n, minor) && sameKernelFile(sink, stat)) continue;
 				}
+				// Reopening /dev/fd/N or /proc/*/fd/N writes to the referenced kernel object (e.g. a jobserver pipe), not a host path.
+				if (sink && /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target)) {
+					const kind = sink.mode & 0xf000;
+					if (kind === 0x1000 || kind === 0xc000) {
+						const ep = endpoint(sink);
+						if (!ep || (!privateChannels.has(ep) && !(options.outputEndpoints?.includes(ep) ?? false)))
+							taints.add(kind === 0xc000 ? "network" : "ipc");
+						continue;
+					}
+					if (kind === 0x2000) {
+						let matchedDiscard = false;
+						for (const [devPath, devMinor] of discardDevices) {
+							if (!speculativeConfig().processReuse.stableDevices.includes(devPath)) continue;
+							if (!sinks.has(devPath)) sinks.set(devPath, await lstat(devPath, { bigint: true }).catch(() => undefined));
+							const stat = sinks.get(devPath);
+							if (stat?.isCharacterDevice() && stat.rdev === linuxDevice(1n, devMinor) && sameKernelFile(sink, stat)) {
+								matchedDiscard = true;
+								break;
+							}
+						}
+						if (matchedDiscard) continue;
+					}
+				}
 				mutation(target);
 			}
 		}

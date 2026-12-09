@@ -191,17 +191,21 @@ export function createDrafterPlanSource(
 				typeof patternConfig === "object" &&
 				patternConfig !== null &&
 				(patternConfig as { enabled?: unknown }).enabled === false;
-			const hints = patternDisabled
-				? []
-				: await input
-						.patternHints?.({
-							sessionID: startInput.sessionID,
-							startInput,
-							schemaHashes: data.schemaHashes,
-							patternIdentities: data.patternIdentities,
-							settings,
-						})
-						.catch(() => []);
+			const hasPriorToolHistory = startInput.context.messages.some(
+				(message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall"),
+			);
+			const hints =
+				patternDisabled || (!drafter.drafterPatternHints && !hasPriorToolHistory)
+					? []
+					: await input
+							.patternHints?.({
+								sessionID: startInput.sessionID,
+								startInput,
+								schemaHashes: data.schemaHashes,
+								patternIdentities: data.patternIdentities,
+								settings,
+							})
+							.catch(() => []);
 			if (signal.aborted) return undefined;
 			const selected: Context = settings.tools
 				? {
