@@ -65,7 +65,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		forkMaxCalls: 1,
 		forkMaxTokens: 512,
 		forkInitialStreamUpdates: 0,
-		forkRetryStreamUpdates: 12,
+		forkRetryStreamUpdates: 48,
 		forkBoundaryStreamUpdates: 1,
 		forkDecoder: "auto",
 		forkForcedPrefix: "auto",
@@ -226,7 +226,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		lsLimit: 500,
 	},
 	prediction: {
-		concurrentProposalPolicy: "all" as "first_produced" | "all",
 		sessions: 64,
 		calibrationBuckets: 128,
 		calibrationWindow: 32,
@@ -240,13 +239,11 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		bindingConstantMinimum: 2,
 		bindingSupportMultiplier: 1,
 		sampleMultiplier: 4,
-		outputDiscriminants: [] as string[],
 		maxHints: 4,
 		maxBindingVariants: 32,
 		persistIntervalMs: 30000,
 		maxValueCharacters: 4096,
 		maxValueItems: 256,
-		structuralDepth: 4,
 	},
 	runtime: {
 		strictHostVersionCheck: false,
@@ -296,7 +293,6 @@ export const PROVENANCE_TAINTS = Object.freeze([
 const choices: Readonly<Record<string, readonly string[]>> = {
 	"processReuse.actorObservationMode": ["none", "provenance"],
 	"processReuse.environmentMode": ["exact", "allowlist", "denylist", "isolated"],
-	"prediction.concurrentProposalPolicy": ["all", "first_produced"],
 	"selfSpeculation.forkTransport": ["provider", "sidecar", "drafter"],
 	"filesystem.sandboxDriver": ["in_memory", "overlayfs", "git"],
 };

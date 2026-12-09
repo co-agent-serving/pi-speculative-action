@@ -1333,53 +1333,66 @@ function assembleAgentExecutionHost(
 							!changed.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))))
 				)
 					return;
-				// Prepare expensive observed operations first (breaking ties by most recent) so builds/tests claim slots before tiny commands.
-				const prioritized = [...remembered.entries()]
+				// Check staleness first so expensive observed operations claim slots in descending executionMs order.
+				const candidates = [...remembered.entries()]
 					.reverse()
-					.sort(([, left], [, right]) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0));
-				for (const [id, { key, binding }] of prioritized) {
+					.sort(([, left], [, right]) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0))
+					.filter(([, { key, binding }]) => {
+						const tool = tools.find((t) => t.name === key.tool);
+						return Boolean(
+							tool &&
+								stableValueHash(tool.parameters ?? null) === key.schemaHash &&
+								binding.available !== false &&
+								!binding.fed,
+						);
+					});
+				const checked = await Promise.all(
+					candidates.map(async (entry) => ({
+						entry,
+						stale: !closed && (await entry[1].binding.stale?.().catch(() => false)) === true,
+					})),
+				);
+				if (closed) return;
+				const slotBudget = Math.max(1, Math.floor((settings.maxConcurrentActions ?? 1) / 2));
+				let launched = 0;
+				for (const {
+					entry: [id, { key, binding }],
+					stale,
+				} of checked) {
+					if (!stale || closed || launched >= slotBudget) continue;
 					const tool = tools.find((t) => t.name === key.tool);
-					if (
-						!tool ||
-						stableValueHash(tool.parameters ?? null) !== key.schemaHash ||
-						binding.available === false ||
-						binding.fed
-					)
-						continue;
+					if (!tool) continue;
+					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
+					const definition = permission && actionSemantics.definition(permission);
+					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
+					launched++;
+					const epoch = definition.epoch + ":operation:" + binding.backend;
+					const op = buildActionKey({
+						...permission,
+						input: { operation: binding.identity },
+						semanticsEpoch: epoch,
+						semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
+						executionContext: {
+							...(permission.executionContext as ToolInvocation),
+							operation: { binding, permission },
+						},
+					});
+					const call: ExecutionCall = { tool: tool.name, input: key.input };
+					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
+					const run = measured(call, () => local.speculate(call));
+					unreleased.add(run.runID);
 					void pending
 						.track(
-							(async () => {
-								if ((await binding.stale?.()) !== true || closed) return;
-								const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
-								const definition = permission && actionSemantics.definition(permission);
-								if (!permission || permission.hash !== binding.permissionHash || !definition) return;
-								const epoch = definition.epoch + ":operation:" + binding.backend;
-								const op = buildActionKey({
-									...permission,
-									input: { operation: binding.identity },
-									semanticsEpoch: epoch,
-									semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
-									executionContext: {
-										...(permission.executionContext as ToolInvocation),
-										operation: { binding, permission },
-									},
-								});
-								const call: ExecutionCall = { tool: tool.name, input: key.input };
-								calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
-								if (closed) return;
-								const run = measured(call, () => local.speculate(call));
-								unreleased.add(run.runID);
-								void run.completion.then(
-									(completion) => {
-										if (completion.status !== "completed" && !closed) remembered.delete(id);
-										return releaseRun(run.runID);
-									},
-									() => {
-										if (!closed) remembered.delete(id);
-										return releaseRun(run.runID);
-									},
-								);
-							})(),
+							run.completion.then(
+								(completion) => {
+									if (completion.status !== "completed" && !closed) remembered.delete(id);
+									return releaseRun(run.runID);
+								},
+								() => {
+									if (!closed) remembered.delete(id);
+									return releaseRun(run.runID);
+								},
+							),
 						)
 						.catch(() => {});
 				}
@@ -1560,7 +1573,26 @@ function assembleAgentExecutionHost(
 					(knownActions || !turn || (previews.get(turn)?.size ?? 0) <= 1)
 				)
 					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action], true);
-				const result = await measured(call, () => session.execute(call, { signal }));
+				const lookaheadTimer =
+					turn && action && !turn.continuationSignal?.aborted && generators.some((g) => g.inflight)
+						? setTimeout(() => {
+								if (closed || turn.continuationSignal?.aborted) return;
+								const actions = (knownActions?.length ? knownActions : [action]).map((k) => ({
+									key: k,
+									effect: actionSemantics.effect(k) ?? "unbounded",
+								}));
+								for (const generator of generators)
+									if (generator.inflight)
+										void pending.track(Promise.resolve(generator.inflight(turn, actions))).catch(() => {});
+							}, speculativeConfig().runtime.exclusiveJoinWaitBaseMs)
+						: undefined;
+				lookaheadTimer?.unref?.();
+				let result: Awaited<ReturnType<typeof session.execute>>;
+				try {
+					result = await measured(call, () => session.execute(call, { signal }));
+				} finally {
+					if (lookaheadTimer) clearTimeout(lookaheadTimer);
+				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());

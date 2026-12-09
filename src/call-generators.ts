@@ -55,7 +55,12 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 		produce: (signal: AbortSignal, report: (tokens: number) => void) => Promise<number>,
 	): Promise<void>;
 }
+export interface InflightCall {
+	readonly key: ActionKey;
+	readonly effect: ActionEffect;
+}
 export interface CallGenerator {
 	start(turn: GeneratorTurn): void | Promise<void>;
 	peers?(turn: GeneratorTurn, source: string, calls: readonly CompletedCall[]): void | Promise<void>;
+	inflight?(turn: GeneratorTurn, calls: readonly InflightCall[]): void | Promise<void>;
 }

@@ -257,7 +257,6 @@ export type PatternAwareEventSignature = {
 export type PatternAwareEventInput = {
 	/** Stable, publisher-declared identity used only to learn and route predictions. */
 	readonly patternIdentity?: string;
-	readonly textLines?: readonly string[];
 	readonly sessionID: string;
 	readonly turnID: string;
 	readonly tool: string;
@@ -278,7 +277,6 @@ export type PatternAwareEventInput = {
 export type PatternAwareActionSemantics = {
 	/** Equal namespaces promise the same canonicalization contract, including captured inputs. */
 	readonly namespace: string;
-	readonly acceptsTextCandidate?: (tool: string, action: ActionKey | undefined) => boolean;
 	/** Deterministic K(a) for one namespace; repeated inputs may be memoized. */
 	readonly actionKey: (
 		tool: string,
@@ -301,10 +299,6 @@ export function patternAwareActionSemantics(
 			cwd,
 			[...registry.toolNames()].sort().map((tool) => [tool, registry.definition(tool)!.epoch]),
 		]),
-		acceptsTextCandidate: (tool: string, action: ActionKey | undefined) => {
-			const definition = registry.definition(tool);
-			return !definition || (!!action && definition.effect !== "unbounded");
-		},
 		actionKey: (tool: string, input: Readonly<Record<string, unknown>>, schemaHash?: string) =>
 			registry.buildKey(tool, input, cwd, schemaHash),
 		coversInputs: (speculative: ActionKey, actor: ActionKey) => {
@@ -339,7 +333,7 @@ export type OutputLocation = {
 };
 export type PatternAwareDependencySource = {
 	readonly relativeEvent: number;
-	readonly field: "input" | "output" | "outputPaths" | "outputLocations" | "textLines";
+	readonly field: "input" | "output" | "outputPaths" | "outputLocations";
 	readonly path: PatternAwarePath;
 	readonly itemPath?: PatternAwarePath;
 };
@@ -347,11 +341,10 @@ export type PatternAwareDependency = {
 	readonly targetPath: PatternAwarePath;
 	readonly sources: ReadonlyArray<PatternAwareDependencySource>;
 };
-type TextSpan = { left: string; occurrence: number; right: string; number: boolean };
 type RowCounts = Record<string, number[]>;
 export type PatternAwareBinding =
 	| (Omit<PatternAwareDependencySource, "itemPath"> & { readonly type: "event" })
-	| (Required<PatternAwareDependencySource> & { readonly type: "each"; readonly span?: TextSpan })
+	| (Required<PatternAwareDependencySource> & { readonly type: "each" })
 	| { readonly type: "constant"; readonly value: unknown };
 export type PatternAwarePattern = Readonly<
 	Omit<MutablePattern, "context" | "bindings" | "dependencies" | "feedback">
@@ -401,7 +394,7 @@ export type PatternAwareContinuation = {
 };
 export type PatternAwareObservation = Pick<
 	PatternAwareEventInput,
-	"output" | "outputPaths" | "outputLocations" | "textLines" | "cardinality" | "errorClass"
+	"output" | "outputPaths" | "outputLocations" | "cardinality" | "errorClass"
 >;
 type MutablePattern = {
 	id: string;
@@ -497,10 +490,6 @@ export class PatternAwareStore {
 		number,
 		{ history: readonly PatternAwareEvent[]; target: PatternAwareEvent }
 	>;
-	private shared = new Set<string>();
-	private sharedSelectors?: Set<string>;
-	private readonly importedCounts = new Map<string, RowCounts>();
-	private readonly portableFeedback = new Map<string, MutablePattern>();
 	private readonly confusion: BoundedRecencyMap<string, MutablePatternFeedback>;
 	private clock = 0;
 	private write?: Promise<void>;
@@ -509,15 +498,12 @@ export class PatternAwareStore {
 	private loading?: Promise<void>;
 	private readonly settings: PatternAwareSettings;
 	private readonly persistenceFile?: string;
-	/** Shared by every workspace: validated patterns with no workspace path in them, learned in one and usable in all. */
-	private readonly portableFile?: string;
 	private readonly actionSemantics?: PatternAwareActionSemantics;
 	private readonly reservedRoot: boolean;
 	constructor(
 		settings: PatternAwareSettings,
 		persistenceFile?: string,
 		actionSemantics?: PatternAwareActionSemantics,
-		portableFile?: string,
 		reservedRoot = false,
 	) {
 		this.settings = settings;
@@ -530,40 +516,11 @@ export class PatternAwareStore {
 		this.recentTargets = new BoundedRecencyMap(window);
 		this.firstSeen = new BoundedRecencyMap(window * settings.maxContextLength * (settings.maxFutureGap + 1));
 		this.persistenceFile = persistenceFile;
-		this.portableFile = portableFile;
 		this.reservedRoot = reservedRoot;
 		this.actionSemantics = actionSemantics && { ...actionSemantics };
 	}
 	load(): Promise<void> {
-		return (this.loading ??= this.loadWorkspace().then(async () => {
-			// Patterns another workspace validated start here as fresh, keeping their evidence; local feedback moves them from there.
-			const portable = this.portableFile ? await readPatterns(this.portableFile) : [];
-			this.shared = new Set(portable.map((pattern) => pattern.id));
-			for (const pattern of portable) {
-				const clock = patternEvidenceClock(pattern);
-				if (!this.portable(pattern, clock)) continue;
-				if (pattern.rowCounts) this.importedCounts.set(pattern.id, pattern.rowCounts);
-				if (this.patterns.has(pattern.id) || pattern.context.length > this.settings.maxContextLength) continue;
-				const recent = feedbackEvidence(pattern, clock, this.settings.decayHalfLifeEvents);
-				this.patterns.set(pattern.id, {
-					...pattern,
-					rowCounts: undefined,
-					lastSeenSequence: this.clock,
-					feedback: {
-						...pattern.feedback,
-						sequence: this.clock,
-						recentMatchedWeight: recent.matched,
-						recentMismatchedWeight: recent.mismatched,
-						recentAdoptedWeight: recent.adopted,
-						recentRejectedWeight: recent.rejected,
-					},
-				});
-			}
-			if (portable.length) {
-				this.contexts = undefined;
-				this.trimPatterns();
-			}
-		}));
+		return (this.loading ??= this.loadWorkspace());
 	}
 	private async loadWorkspace() {
 		if (!this.persistenceFile) return;
@@ -816,18 +773,11 @@ export class PatternAwareStore {
 				(probability(calibrated) * (1 + successes)) / (1 + successes + feedback.mismatched);
 			if (precision <= 0) continue;
 			const adoptionProbability = patternAdoptionProbability(pattern, this.clock, settings.decayHalfLifeEvents);
-			const readsText = Object.values(pattern.bindings).some(
-				(binding) => binding.type === "each" && binding.span,
-			);
 			const variants = this.bindingAnalysis
-				.applyWeightedBindings(pattern.bindings, context, {
-					counts: pattern.rowCounts,
-					prior: this.importedCounts.get(pattern.id),
-				})
-				.flatMap(({ input, probability }) => {
+				.applyWeightedBindings(pattern.bindings, context, { counts: pattern.rowCounts })
+				.map(({ input, probability }) => {
 					const key = this.resolveActionKey(tool, input, pattern.targetSchemaHash ?? schemaHashes[tool]);
-					if (readsText && this.actionSemantics?.acceptsTextCandidate?.(tool, key) === false) return [];
-					return [{ input, probability, identity: predictionIdentity(tool, input, key) }];
+					return { input, probability, identity: predictionIdentity(tool, input, key) };
 				});
 			if (calls && variants.length > 1)
 				weightRevisits(
@@ -906,7 +856,6 @@ export class PatternAwareStore {
 		const pattern = id && this.patterns.get(id);
 		if (!pattern) return;
 		const feedback = pattern.feedback;
-		const sharedBefore = this.sharedSelectors && this.portable(pattern);
 		const recent = feedbackEvidence({ feedback }, this.clock, this.settings.decayHalfLifeEvents);
 		const { matched, adopted } = predictionLearning(settlement, served);
 		feedback.recentMatchedWeight = recent.matched + Number(matched === true);
@@ -924,13 +873,6 @@ export class PatternAwareStore {
 			const stage = settlement.match.adoption.cause.stage;
 			feedback.rejectedAfterMatch[stage] = (feedback.rejectedAfterMatch[stage] ?? 0) + 1;
 		}
-		if (
-			this.portableFile &&
-			settlement.observation === "observed" &&
-			(this.shared.has(pattern.id) || pattern.feedback.adopted >= this.settings.minOccurrences)
-		)
-			this.portableFeedback.set(pattern.id, pattern);
-		if (sharedBefore !== undefined && sharedBefore !== this.portable(pattern)) this.sharedSelectors = undefined;
 		this.persist();
 	}
 	private supportFeedback(support: string | PatternAwareContinuation): MutablePatternFeedback | undefined {
@@ -973,7 +915,6 @@ export class PatternAwareStore {
 						0o600,
 						this.reservedRoot,
 					);
-					if (this.portableFile) await this.sharePortable(this.portableFile);
 				})
 				.catch((error) => {
 					this.dirty = true;
@@ -1237,7 +1178,6 @@ export class PatternAwareStore {
 			pool.samples,
 			constantSupport,
 			!!this.actionSemantics,
-			this.confirmedSelectors(),
 		);
 		let learned: string | undefined;
 		if (inferred) {
@@ -1313,12 +1253,8 @@ export class PatternAwareStore {
 		const pattern = this.patterns.get(patternID);
 		if (pattern && confused(feedbackEvidence(pattern, this.clock, this.settings.decayHalfLifeEvents)))
 			this.confusion.set(patternID, pattern.feedback);
-		if (this.patterns.delete(patternID)) {
-			this.contexts = undefined;
-			this.sharedSelectors = undefined;
-		}
+		if (this.patterns.delete(patternID)) this.contexts = undefined;
 		this.patternSupportSessions.delete(patternID);
-		this.importedCounts.delete(patternID);
 	}
 	private trimSessionHistory(history: PatternAwareEvent[]) {
 		const limit = this.settings.maxContextLength + this.settings.maxFutureGap + 1;
@@ -1362,78 +1298,6 @@ export class PatternAwareStore {
 			)
 			.slice(0, this.patterns.size - limit);
 		for (const pattern of evicted) this.removePattern(pattern.id);
-	}
-	/** Only fresh local settlements can publish or withdraw a shared pattern. Serialize concurrent workspace flushes. */
-	private async sharePortable(file: string) {
-		if (!this.portableFeedback.size) return;
-		const updates = new Map(this.portableFeedback);
-		this.portableFeedback.clear();
-		const write = (portableWrites.get(file) ?? Promise.resolve())
-			.catch(() => {})
-			.then(async () => {
-				const merged = new Map((await readPatterns(file)).map((pattern) => [pattern.id, pattern]));
-				for (const [id, pattern] of updates)
-					merged.set(id, {
-						...this.measured(pattern),
-						rowCounts: pattern.rowCounts ?? this.importedCounts.get(id),
-					});
-				const kept = [...merged.values()]
-					.flatMap((pattern) => {
-						const clock = updates.has(pattern.id) ? this.clock : patternEvidenceClock(pattern);
-						return this.portable(pattern, clock)
-							? [{ pattern, rank: patternRank(pattern, clock, this.settings.decayHalfLifeEvents) }]
-							: [];
-					})
-					.sort((a, b) => b.rank - a.rank)
-					.slice(0, this.settings.maxPatterns)
-					.map(({ pattern }) => pattern);
-				await writeJsonFile(
-					file,
-					{ patterns: kept.map(({ dependencies: _derived, ...pattern }) => pattern) },
-					undefined,
-					0o600,
-					this.reservedRoot,
-				);
-				this.shared = new Set(kept.map((pattern) => pattern.id));
-			});
-		portableWrites.set(file, write);
-		try {
-			await write;
-		} catch (error) {
-			for (const [id, pattern] of updates)
-				if (!this.portableFeedback.has(id)) this.portableFeedback.set(id, pattern);
-			throw error;
-		} finally {
-			if (portableWrites.get(file) === write) portableWrites.delete(file);
-		}
-	}
-	private confirmedSelectors(): ReadonlySet<string> {
-		if (this.sharedSelectors) return this.sharedSelectors;
-		const selectors = new Set<string>();
-		for (const pattern of this.patterns.values()) {
-			if (!this.portable(pattern)) continue;
-			for (const [slot, binding] of Object.entries(pattern.bindings))
-				if (binding.type === "each" && binding.relativeEvent === -1 && binding.field !== "input")
-					selectors.add(stableStringify([slot, binding]));
-		}
-		return (this.sharedSelectors = selectors);
-	}
-	private portable(pattern: MutablePattern, clock = this.clock) {
-		return (
-			pattern.occurrences >= this.settings.minOccurrences &&
-			pattern.feedback.adopted >= this.settings.minOccurrences &&
-			!confused(feedbackEvidence(pattern, clock, this.settings.decayHalfLifeEvents)) &&
-			pattern.feedback.adopted >
-				Math.max(0, pattern.feedback.observed - Math.max(pattern.feedback.matched, pattern.feedback.adopted)) +
-					Object.values(pattern.feedback.rejectedAfterMatch).reduce((total, count) => total + count, 0) &&
-			Object.values(pattern.bindings).every(
-				(binding) =>
-					binding.type === "event" ||
-					binding.type === "each" ||
-					(binding.type === "constant" &&
-						(binding.value === null || typeof binding.value === "boolean" || isFiniteNumber(binding.value))),
-			)
-		);
 	}
 	private persist() {
 		if (!this.persistenceFile || !this.loading) return;
@@ -1489,7 +1353,6 @@ export type PatternAwareStoreLease = {
 	readonly release: () => Promise<void>;
 };
 const stores = new Map<string, PooledPatternAwareStore>();
-const portableWrites = new Map<string, Promise<void>>();
 export async function acquirePatternAwareStore(
 	workspace: string,
 	settings: PatternAwareSettings,
@@ -1512,9 +1375,8 @@ export async function acquirePatternAwareStore(
 	const poolKey = `${file}\0${analyzerKey}\0${semanticsKey}\0${reservedRoot}`;
 	let pooled = stores.get(poolKey);
 	if (!pooled) {
-		const portable = path.join(path.dirname(file), `portable.${sha256Digest(analyzerKey).slice(7, 19)}.json`);
 		const store = Promise.resolve(
-			new PatternAwareStore(settings, file, actionSemantics, portable, reservedRoot),
+			new PatternAwareStore(settings, file, actionSemantics, reservedRoot),
 		).then(async (value) => {
 			await value.load();
 			return value;
@@ -1555,18 +1417,6 @@ export function patternAwareAnalyzerKey(settings: PatternAwareSettings): string 
 		maxPatterns: settings.maxPatterns,
 	});
 }
-async function readPatterns(file: string): Promise<MutablePattern[]> {
-	const parsed = await fs
-		.readFile(file, "utf8")
-		.then(
-			(value) =>
-				JSON.parse(value) as {
-					patterns?: unknown;
-				},
-		)
-		.catch(() => undefined);
-	return (Array.isArray(parsed?.patterns) ? parsed.patterns : []).flatMap((item) => mutablePattern(item) ?? []);
-}
 function configuredPersistenceFile(file: string, analyzerKey: string, semanticsKey: string): string {
 	const parsed = path.parse(file);
 	return path.join(
@@ -1602,7 +1452,6 @@ export function projectPatternAwareObservation(
 	const locations = new Map<string, OutputLocation>();
 	let truncated = false;
 	let report = false;
-	let textLines: string[] | undefined;
 	let errorClass: string | undefined;
 	const add = (name: string, line?: number) => {
 		if (!name || name.length > maxValueCharacters || /[\x00-\x1f\x7f]/.test(name)) return;
@@ -1619,14 +1468,6 @@ export function projectPatternAwareObservation(
 	if ("tool" in source) {
 		const { tool, input, failed } = source;
 		report = !!blocks && !!resourceRoot && ["grep", "find", "ls", "bash"].includes(tool);
-		if (blocks && !report) {
-			const texts = blocks
-				.slice(0, maxValueItems)
-				.flatMap((block) =>
-					block?.type === "text" && typeof block.text === "string" ? [block.text as string] : [],
-				);
-			textLines = boundedTextRows(texts, asRecord(asRecord(structured)?.truncation)?.truncated === true);
-		}
 		if (report) {
 			const details = asRecord(structured);
 			truncated = !!(
@@ -1712,7 +1553,6 @@ export function projectPatternAwareObservation(
 	const count = locations.size || paths.size;
 	return {
 		...(structured !== undefined ? { output: structured } : {}),
-		...(textLines?.length ? { textLines } : {}),
 		...(errorClass ? { errorClass } : {}),
 		...(paths.size ? { outputPaths: [...paths] } : {}),
 		...(locations.size ? { outputLocations: [...locations.values()] } : {}),
@@ -1720,43 +1560,6 @@ export function projectPatternAwareObservation(
 			? { cardinality: truncated ? "truncated" : count === 0 ? "empty" : count === 1 ? "singleton" : "few" }
 			: {}),
 	};
-}
-/** Preserve only complete displayed rows within the same budget as structured observations. */
-function boundedTextRows(blocks: readonly string[], truncated = false): string[] {
-	const { maxValueCharacters, maxValueItems } = speculativeConfig().prediction;
-	const rows: string[] = [];
-	let remaining = maxValueCharacters;
-	for (const [index, block] of blocks.slice(0, maxValueItems).entries()) {
-		if (!remaining) break;
-		const head = block.slice(0, remaining);
-		remaining -= head.length;
-		const lines = head.split(/\r?\n/);
-		if (head.length < block.length ? block[head.length] !== "\n" : truncated && index === blocks.length - 1)
-			lines.pop();
-		for (const line of lines) {
-			if (line && !/[\x00-\x08\x0b-\x1f\x7f]/.test(line)) rows.push(line);
-			if (rows.length === maxValueItems) return rows;
-		}
-	}
-	return rows;
-}
-function spanDelimiter(value: unknown): value is string {
-	return typeof value === "string" && (value === "" || /^[\p{P}\p{S}\t ]$/u.test(value));
-}
-function extractSpan(row: unknown, span: TextSpan): unknown {
-	if (typeof row !== "string") return MISSING;
-	let start = 0;
-	for (let i = 0; i < span.occurrence; i++) {
-		const next = row.indexOf(span.left, start);
-		if (next < 0) return MISSING;
-		start = next + 1;
-	}
-	const end = span.right ? row.indexOf(span.right, start) : row.length;
-	if (end <= start) return MISSING;
-	const value = row.slice(start, end);
-	if (!span.number) return value;
-	const number = Number(value);
-	return Number.isSafeInteger(number) && String(number) === value ? number : MISSING;
 }
 function diagnosticLocation(row: string) {
 	const python = /^File "([^"]+)", line ([1-9]\d*)/.exec(row);
@@ -1797,7 +1600,6 @@ class PatternBindingAnalysis {
 		samples: readonly PatternSample[],
 		constantSupport: number,
 		allowCanonicalOmissions: boolean,
-		confirmed: ReadonlySet<string>,
 	) {
 		const votes = new Map<
 			string,
@@ -1828,34 +1630,15 @@ class PatternBindingAnalysis {
 		}
 		const bindings: Record<string, PatternAwareBinding> = {};
 		for (const [slot, choices] of votes) {
-			const preferred = (binding: PatternAwareBinding) =>
-				confirmed.size > 0 && binding.type === "each" && confirmed.has(stableStringify([slot, binding]));
-			// Prefer locally witnessed structure, then an adopted selector, then a fixed field.
 			const ranked = [...choices.values()]
-				.filter(
-					({ binding, count, varied }) =>
-						count >= quorum &&
-						(binding.type !== "constant" || count >= constantSupport) &&
-						(binding.type !== "each" || !binding.span || varied),
-				)
+				.filter(({ binding, count }) => count >= quorum && (binding.type !== "constant" || count >= constantSupport))
 				.sort(
 					(a, b) =>
 						b.count - a.count ||
 						Number(a.binding.type === "constant") - Number(b.binding.type === "constant") ||
-						Number(!!("span" in a.binding && a.binding.span)) -
-							Number(!!("span" in b.binding && b.binding.span)) ||
-						Number(preferred(b.binding)) - Number(preferred(a.binding)) ||
 						Number(a.binding.type === "each") - Number(b.binding.type === "each"),
 				);
 			const best = ranked[0];
-			if (best?.binding.type === "each" && best.binding.span) {
-				if (
-					ranked
-						.slice(1)
-						.some(({ binding, count }) => count === best.count && binding.type === "each" && binding.span)
-				)
-					return;
-			}
 			if (best) bindings[slot] = best.binding;
 			else if (
 				!allowCanonicalOmissions &&
@@ -1870,7 +1653,6 @@ class PatternBindingAnalysis {
 		context: ReadonlyArray<PatternAwareEvent>,
 		options: {
 			counts?: RowCounts;
-			prior?: RowCounts;
 			actual?: Record<string, unknown>;
 			positions?: Map<string, number>;
 		} = {},
@@ -1882,7 +1664,7 @@ class PatternBindingAnalysis {
 			string,
 			{
 				items: readonly unknown[];
-				fields: { target: PatternAwarePath; item: PatternAwarePath; span?: TextSpan }[];
+				fields: { target: PatternAwarePath; item: PatternAwarePath }[];
 			}
 		>();
 		for (const [encoded, binding] of Object.entries(bindings)) {
@@ -1902,28 +1684,24 @@ class PatternBindingAnalysis {
 				const key = stableStringify([binding.relativeEvent, binding.field, binding.path]);
 				let group = collections.get(key);
 				if (!group) collections.set(key, (group = { items: value, fields: [] }));
-				group.fields.push({ target, item: binding.itemPath, span: binding.span });
+				group.fields.push({ target, item: binding.itemPath });
 			}
 		}
 		let variants = [{ input: base, probability: 1 }];
 		for (const [group, { items, fields }] of collections) {
 			const counts = options.counts?.[group];
-			const prior = options.prior?.[group];
 			const expected = options.actual && fields.map((field) => getPath(options.actual, field.target));
 			let unique: number | undefined;
-			const priorMass = items.reduce<number>((sum, _, i) => sum + (prior?.[i] ?? 0) + 1 / (i + 1) ** 2, 0);
+			const priorMass = items.reduce<number>((sum, _, i) => sum + 1 / (i + 1) ** 2, 0);
 			// Correlated fields come from one row. Repeated equal rows contribute probability to the same action.
 			const choices = new Map<string, { values: unknown[]; weight: number }>();
 			let total = 0;
 			for (const [position, item] of items.entries()) {
-				const values = fields.map((field) =>
-					field.span ? extractSpan(item, field.span) : getPath(item, field.item),
-				);
+				const values = fields.map((field) => getPath(item, field.item));
 				if (values.includes(MISSING)) continue;
 				if (expected && !sameValue(values, expected)) continue;
 				unique = unique === undefined ? position : -1;
-				const weight =
-					(counts?.[position] ?? 0) + ((prior?.[position] ?? 0) + 1 / (position + 1) ** 2) / priorMass;
+				const weight = (counts?.[position] ?? 0) + 1 / (position + 1) ** 2 / priorMass;
 				const key = stableStringify(values);
 				const entry = choices.get(key);
 				if (entry) entry.weight += weight;
@@ -1965,34 +1743,6 @@ class PatternBindingAnalysis {
 						itemPath: path.slice(index + 1),
 					};
 			}
-		const numeric = typeof target === "number" && Number.isSafeInteger(target);
-		if (!numeric && (typeof target !== "string" || !target.trim())) return;
-		const needle = String(target);
-		for (let i = context.length - 1; i >= 0; i--) {
-			for (const line of context[i]!.textLines ?? []) {
-				let span: TextSpan | undefined;
-				for (let at = line.indexOf(needle); at >= 0; at = line.indexOf(needle, at + 1)) {
-					const left = line[at - 1] ?? "",
-						right = line[at + needle.length] ?? "";
-					if (!spanDelimiter(left) || !spanDelimiter(right)) continue;
-					if (span) {
-						span = undefined;
-						break;
-					}
-					const occurrence = left ? line.slice(0, at).split(left).length - 1 : 0;
-					span = { left, occurrence, right, number: numeric };
-				}
-				if (span && extractSpan(line, span) === target)
-					yield {
-						type: "each",
-						relativeEvent: i - context.length,
-						field: "textLines",
-						path: [],
-						itemPath: [],
-						span,
-					};
-			}
-		}
 	}
 	*leaves(
 		value: unknown,
@@ -2223,47 +1973,18 @@ const signatureCache = new WeakMap<PatternAwareEvent, PatternAwareEventSignature
 function signature(event: PatternAwareEvent): PatternAwareEventSignature {
 	const cached = signatureCache.get(event);
 	if (cached) return cached;
-	const outputShape = semanticOutputShape(event.output, event.errorClass);
 	const value = {
 		tool: predictionTool(event),
 		outcome: event.outcome,
 		...(event.operation ? { operation: event.operation } : {}),
 		...(event.cardinality ? { cardinality: event.cardinality } : {}),
-		...(outputShape ? { outputShape } : {}),
+		...(event.errorClass ? { outputShape: event.errorClass } : {}),
 	};
 	signatureCache.set(event, value);
 	return value;
 }
 function signatureToken(value: PatternAwareEventSignature) {
 	return JSON.stringify([value.tool, value.outcome, value.operation, value.cardinality, value.outputShape]);
-}
-function semanticOutputShape(value: unknown, errorClass?: string) {
-	const fields = speculativeConfig().prediction.outputDiscriminants;
-	if (!fields.length) return errorClass;
-	const discriminants: string[] = errorClass ? [`error:${errorClass}`] : [];
-	const visit = (item: unknown, key = "", depth = 0) => {
-		if (depth > speculativeConfig().prediction.structuralDepth) return;
-		if (
-			(typeof item === "string" || typeof item === "number" || typeof item === "boolean") &&
-			fields.includes(key)
-		) {
-			discriminants.push(`${key}:${item}`);
-			return;
-		}
-		if (Array.isArray(item)) {
-			if (item.length) visit(item[0], key, depth + 1);
-			return;
-		}
-		const record = asRecord(item);
-		if (record) for (const [name, child] of Object.entries(record)) visit(child, name, depth + 1);
-	};
-	visit(value);
-	if (!discriminants.length) return;
-	return stableValueHash(discriminants.sort());
-}
-
-function patternEvidenceClock(pattern: MutablePattern): number {
-	return Math.max(pattern.lastSeenSequence, pattern.feedback.sequence);
 }
 function patternRank(pattern: MutablePattern, clock: number, halfLife: number) {
 	const feedback = feedbackEvidence(pattern, clock, halfLife);
@@ -2479,26 +2200,6 @@ function isPatternAwareBinding(value: unknown): value is PatternAwareBinding {
 	if (!record) return false;
 	if (record.type === "constant") return "value" in record;
 	if (record.type !== "event" && record.type !== "each") return false;
-	if (record.field === "textLines" || record.span !== undefined) {
-		const span = asRecord(record.span);
-		return (
-			record.type === "each" &&
-			record.field === "textLines" &&
-			!!span &&
-			Number.isSafeInteger(record.relativeEvent) &&
-			Number(record.relativeEvent) < 0 &&
-			Array.isArray(record.path) &&
-			!record.path.length &&
-			Array.isArray(record.itemPath) &&
-			!record.itemPath.length &&
-			spanDelimiter(span.left) &&
-			spanDelimiter(span.right) &&
-			typeof span.number === "boolean" &&
-			isSafeCount(span.occurrence) &&
-			span.occurrence <= speculativeConfig().prediction.maxValueCharacters &&
-			(span.left === "" ? span.occurrence === 0 : span.occurrence > 0)
-		);
-	}
 	return (
 		Number.isSafeInteger(record.relativeEvent) &&
 		Number(record.relativeEvent) < 0 &&
@@ -2523,12 +2224,6 @@ function isPersistedEvent(value: unknown): value is PatternAwareEvent {
 		typeof record.tool === "string" &&
 		!!asRecord(record.input) &&
 		(record.patternIdentity === undefined || typeof record.patternIdentity === "string") &&
-		(record.textLines === undefined ||
-			(Array.isArray(record.textLines) &&
-				record.textLines.length <= speculativeConfig().prediction.maxValueItems &&
-				record.textLines.every((line: unknown) => typeof line === "string") &&
-				record.textLines.reduce((sum: number, line: string) => sum + line.length, 0) <=
-					speculativeConfig().prediction.maxValueCharacters)) &&
 		(record.outcome === "success" || record.outcome === "failure") &&
 		isFiniteNumber(record.durationMs) &&
 		isFiniteNumber(record.sequence)
@@ -2570,7 +2265,6 @@ function boundedEventPayload(event: PatternAwareEventInput): PatternAwareEventIn
 		...event,
 		input,
 		...learnTarget,
-		...(event.textLines ? { textLines: boundedTextRows(event.textLines) } : {}),
 		...(event.output === undefined ? {} : { output: bound(event.output) }),
 		...(event.outputPaths
 			? {

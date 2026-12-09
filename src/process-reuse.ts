@@ -980,6 +980,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const waiters = this.waiters.get(request.key) ?? new Set<() => void>();
 		waiters.add(wake);
 		this.waiters.set(request.key, waiters);
+		const acquireStartedAt = performance.now();
 		try {
 			while (!this.lifetime.sealed && !request.signal?.aborted) {
 				// One subscription spans the lookup; a change invalidates only this pass's negative evidence.
@@ -1041,36 +1042,46 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						joined: waits.length > 0,
 					};
 				if (request.join === false) break;
-				// Each producer advances independently; readiness never grants transfer authority.
-				const joinWaitMaxMs = speculativeConfig().runtime.exclusiveJoinWaitMaxMs;
-				await Promise.allSettled([
-					...records
-						.filter(
-							(record) =>
-								record.ownership.acceptsScope(record.scope, scope, true) &&
-								(record.state.status === "running" || record.ownership.pendingWhole),
-						)
-						.map(async (record) => {
-							const running = record.state.status === "running";
-							const startedAt = performance.now();
-							const ready = running
-								? (record.advance?.() ?? Promise.resolve(true)).then(
-										(advanced) => advanced && record.completion.then(() => true),
-									)
-								: (record.ownership.pendingWhole?.then(
-										() => true,
-										() => true,
-									) ?? new Promise<never>(() => {}));
-							const advanced = await waitForCompletion(ready, stop, running && joinWaitMaxMs > 0 ? joinWaitMaxMs : undefined);
-							if (advanced.status === "deadline") return;
-							if (advanced.status === "completed" && !advanced.value) return;
-							waits.push({
-								handoff: record,
-								interval: new TimelineInterval(startedAt, performance.now()),
-							});
-							changed.abort();
-						}),
-				]);
+				// Each producer advances independently; cap cumulative join wait by each producer's head start.
+				const { exclusiveJoinWaitBaseMs, exclusiveJoinWaitMaxMs } = speculativeConfig().runtime;
+				const elapsedMs = performance.now() - acquireStartedAt;
+				const budgetFor = (record: HandoffRecord) => {
+					if (exclusiveJoinWaitMaxMs <= 0) return undefined;
+					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
+					return Math.min(exclusiveJoinWaitMaxMs, Math.max(exclusiveJoinWaitBaseMs, Math.round(headStartMs)));
+				};
+				const eligible = records.filter((record) => {
+					if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
+					if (record.state.status !== "running") return Boolean(record.ownership.pendingWhole);
+					const budget = budgetFor(record);
+					return budget === undefined || elapsedMs < budget;
+				});
+				if (!eligible.length) break;
+				await Promise.allSettled(
+					eligible.map(async (record) => {
+						const running = record.state.status === "running";
+						const startedAt = performance.now();
+						const budget = running ? budgetFor(record) : undefined;
+						const remainingMs =
+							budget !== undefined ? Math.max(1, Math.round(budget - (startedAt - acquireStartedAt))) : undefined;
+						const ready = running
+							? (record.advance?.() ?? Promise.resolve(true)).then(
+									(advanced) => advanced && record.completion.then(() => true),
+								)
+							: (record.ownership.pendingWhole?.then(
+									() => true,
+									() => true,
+								) ?? new Promise<never>(() => {}));
+						const advanced = await waitForCompletion(ready, stop, remainingMs);
+						if (advanced.status === "deadline") return;
+						if (advanced.status === "completed" && !advanced.value) return;
+						waits.push({
+							handoff: record,
+							interval: new TimelineInterval(startedAt, performance.now()),
+						});
+						changed.abort();
+					}),
+				);
 				if (!stop.aborted) break;
 			}
 			return { kind: "miss", joined: waits.length > 0 };

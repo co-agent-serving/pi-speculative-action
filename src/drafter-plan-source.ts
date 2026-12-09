@@ -228,7 +228,6 @@ export function createDrafterPlanSource(
 		group: string,
 		depth = 0,
 		after?: string,
-		admitted?: () => void,
 		pathProbability = 1,
 		allowCascade = true,
 	): Promise<void> => {
@@ -295,7 +294,6 @@ export function createDrafterPlanSource(
 					};
 					if (signal.aborted) withdraw();
 					else signal.addEventListener("abort", withdraw, { once: true });
-					if (!signal.aborted) admitted?.();
 				}
 				if (issued && issued.effect !== "observation") previousWrite = issued.run.runID;
 			}
@@ -356,7 +354,6 @@ export function createDrafterPlanSource(
 						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
 						depth + 1,
 						previousWrite ?? after,
-						undefined,
 						nextPathProb,
 						false,
 					);
@@ -370,6 +367,34 @@ export function createDrafterPlanSource(
 		turn.settings.enabled &&
 		(turn.settings.drafterEnabled ?? DEFAULTS.drafterEnabled) &&
 		turn.settings.tools?.length !== 0;
+	const continueFrom = async (
+		turn: GeneratorTurn,
+		calls: readonly AgentToolCall[],
+		results: readonly ToolResultMessage[],
+		contKey: string,
+		group: string,
+		after?: string,
+		temperature?: number,
+	) => {
+		const peerSignal = turn.continuationSignal ?? turn.signal;
+		const batch = await prepare(turn);
+		if (!batch || peerSignal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
+		const tState = stateFor(turn);
+		if (tState.continued.has(contKey)) return;
+		tState.continued.add(contKey);
+		const context = continuationContext(
+			batch.context,
+			{
+				...fauxAssistantMessage([...calls], { stopReason: "toolUse" }),
+				api: batch.model.api,
+				provider: batch.model.provider,
+				model: batch.model.id,
+			},
+			[...results],
+		);
+		const options = temperature === undefined ? batch.options : { ...batch.options, temperature };
+		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, 1, false);
+	};
 	const source: CallGenerator = {
 		async start(turn) {
 			if (!enabled(turn)) return;
@@ -382,19 +407,14 @@ export function createDrafterPlanSource(
 				return;
 			}
 			const count = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
-			const controllers = Array.from({ length: count }, () => new AbortController());
 			await Promise.all(
-				controllers.map((controller, index) =>
+				Array.from({ length: count }, (_, index) =>
 					draft(
 						turn,
 						{ ...batch, options: { ...batch.options, temperature: drafterRequestTemperature(index, count, batch.budgetPolicy) } },
-						AbortSignal.any([turn.signal, controller.signal]),
+						turn.signal,
 						"drafter:" + turn.startInput.turnID + ":" + index,
 						0, undefined,
-						() => {
-							if (!controller.signal.aborted && speculativeConfig().prediction.concurrentProposalPolicy === "first_produced")
-								for (const peer of controllers) if (peer !== controller) peer.abort();
-						},
 						1,
 						index === 0,
 					),
@@ -404,28 +424,43 @@ export function createDrafterPlanSource(
 		async peers(turn, source, peers) {
 			// Only continue from confirmed streaming Actor tool calls (actor_preview), avoiding speculative d=1 fan-out off unconfirmed guesses.
 			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
-			const peerSignal = turn.continuationSignal ?? turn.signal;
-			const batch = await prepare(turn);
-			if (!batch || peerSignal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
-			const tState = stateFor(turn);
+			const writers = peers.filter((p) => p.effect !== "observation");
+			if (writers.length > 1) return;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
 			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
-			const contKey = stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key]));
-			if (tState.continued.has(contKey)) return;
-			const writers = peers.filter((p) => p.effect !== "observation");
-			if (writers.length > 1) return;
-			tState.continued.add(contKey);
-			const context = continuationContext(
-				batch.context,
-				{ ...fauxAssistantMessage(calls, { stopReason: "toolUse" }), api: batch.model.api, provider: batch.model.provider, model: batch.model.id },
+			await continueFrom(
+				turn,
+				calls,
 				obs.map((o) => o.message),
-			);
-			await draft(
-				turn, { ...batch, context }, peerSignal,
+				stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key])),
 				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
-				1, writers[0]?.run.runID, undefined, 1, false,
+				writers[0]?.run.runID,
+			);
+		},
+		async inflight(turn, actions) {
+			// While a long-running Actor tool executes on an idle GPU, speculatively predict the next step assuming success.
+			if (!enabled(turn) || !actions.length) return;
+			const calls = actions.map(({ key }, index) => ({
+				type: "toolCall" as const, id: "inflight:" + index, name: key.tool, arguments: { ...key.input },
+			}));
+			const results: ToolResultMessage[] = calls.map((call) => ({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text", text: "(command still running; assume it succeeds without errors)" }],
+				isError: false,
+				timestamp: Date.now(),
+			}));
+			await continueFrom(
+				turn,
+				calls,
+				results,
+				"inflight:" + stableValueHash(actions.map((a) => a.key.key)),
+				"drafter:inflight:" + turn.startInput.turnID,
+				undefined,
+				drafterRequestTemperature(0, 1, normalizeDrafterRequestSettings(turn.settings.sourceConfig)),
 			);
 		},
 	};
