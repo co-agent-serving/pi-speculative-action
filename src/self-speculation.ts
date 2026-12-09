@@ -368,7 +368,7 @@ export class ActorForkPlanSource {
 		pending.controller.abort();
 		this.publish(turnID, []);
 	}
-	emit(turnID: string, batches: readonly ActorForkActionBatch[]): boolean {
+	private deliverBatches(turnID: string, batches: readonly ActorForkActionBatch[], settle: boolean): boolean {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return false;
 		const fresh = structuredClone(batches).filter((batch) => {
@@ -376,27 +376,20 @@ export class ActorForkPlanSource {
 			pending.emittedBatchIDs.add(batch.id);
 			return true;
 		});
-		if (!fresh.length) return false;
-		pending.resolve(fresh);
-		if (pending.onBatches) pending.onBatches(fresh);
-		else pending.queuedBatches.push(...fresh);
-		return true;
-	}
-	publish(turnID: string, batches: readonly ActorForkActionBatch[]): void {
-		const pending = this.pending.get(turnID);
-		if (!pending || pending.phase === "settled") return;
-		const fresh = structuredClone(batches).filter((batch) => {
-			if (pending.emittedBatchIDs.has(batch.id)) return false;
-			pending.emittedBatchIDs.add(batch.id);
-			return true;
-		});
-		pending.phase = "settled";
+		if (settle) pending.phase = "settled";
 		if (fresh.length) {
 			if (pending.onBatches) pending.onBatches(fresh);
 			else pending.queuedBatches.push(...fresh);
 		}
-		pending.resolve(fresh);
-		pending.resolveSettled();
+		if (fresh.length || settle) pending.resolve(fresh);
+		if (settle) pending.resolveSettled();
+		return fresh.length > 0;
+	}
+	emit(turnID: string, batches: readonly ActorForkActionBatch[]): boolean {
+		return this.deliverBatches(turnID, batches, false);
+	}
+	publish(turnID: string, batches: readonly ActorForkActionBatch[]): void {
+		this.deliverBatches(turnID, batches, true);
 	}
 	closeTurn(turnID: string): void {
 		const pending = this.pending.get(turnID);
@@ -871,23 +864,17 @@ export class SelfSpeculationCoordinator {
 			.catch((error: unknown) => {
 				if (state.forkTask !== task) return;
 				if (this.active === state) {
-					if (error instanceof ControlPlaneHttpError && error.status === 409) {
-						// Turn request already closed or superseded by Actor tool call: terminate probing cleanly.
-						this.actorForkPlanSource.publish(state.turnID, []);
-						return;
-					}
-					if (
-						error instanceof ControlPlaneHttpError &&
-						(error.status === 422 || error.status === 408 || error.status === 429 || error.status === 503)
-					) {
-						if (error.status === 422) {
-							const noToolCall = /no complete tool call/i.test(error.detail ?? "");
+					const status = error instanceof ControlPlaneHttpError ? error.status : undefined;
+					if (status === 409) return this.actorForkPlanSource.publish(state.turnID, []);
+					if (status === 422 || status === 408 || status === 429 || status === 503) {
+						if (status === 422) {
+							const noToolCall = /no complete tool call/i.test((error as ControlPlaneHttpError).detail ?? "");
 							if (reusePrewarmed && !state.forkContextCached && !noToolCall)
 								state.forkContextPrewarmFallback = true;
 							else state.forkContextCached = true;
 						}
-						const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
-						if (exhausted) this.actorForkPlanSource.publish(state.turnID, []);
+						if (this.actorForkPlanSource.finishProbe(state.turnID))
+							this.actorForkPlanSource.publish(state.turnID, []);
 						return;
 					}
 					this.actorForkPlanSource.publish(state.turnID, []);

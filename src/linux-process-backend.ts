@@ -1094,47 +1094,27 @@ export class LinuxProcessReuseBackend {
 					observation.paths.some(
 						(input) => input.role !== "metadata" && !input.lookupFailure && pathContains(options.sourceRoot, input.path),
 					));
+			const publishWhole = (
+				workspaceFiles?: ReadonlyMap<string, BorrowedFileDigest>,
+				view?: FilesystemReadView,
+				cache?: ActorDependencyCaptureCache,
+			) =>
+				this.publishActorProcess(
+					prototype!, observation, exitOutcome(output!), new TimelineInterval(began, ended),
+					proof!, request.signal, channel, workspaceFiles, true, view, cache,
+				);
 			if (hasWorkspaceInputs || canPublishProcess) {
 				await withActorReadView(async (view, cache) => {
 					const workspaceFiles = hasWorkspaceInputs
 						? await this.captureActorFiles(
-								observation,
-								options.sourceRoot,
-								files!,
-								proof!,
-								canPublishProcess,
-								view,
-								actorWorkspaceFiles,
-								true,
+								observation, options.sourceRoot, files!, proof!,
+								canPublishProcess, view, actorWorkspaceFiles, true,
 							)
 						: undefined;
-					if (willAttemptPublish)
-						await this.publishActorProcess(
-							prototype!,
-							observation,
-							exitOutcome(output!),
-							new TimelineInterval(began, ended),
-							proof!,
-							request.signal,
-							channel,
-							workspaceFiles,
-							true,
-							view,
-							cache,
-						);
+					if (willAttemptPublish) await publishWhole(workspaceFiles, view, cache);
 				});
 			} else if (willAttemptPublish) {
-				await this.publishActorProcess(
-					prototype!,
-					observation,
-					exitOutcome(output!),
-					new TimelineInterval(began, ended),
-					proof!,
-					request.signal,
-					channel,
-					undefined,
-					true,
-				);
+				await publishWhole();
 			}
 		} catch (error) {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
@@ -4406,6 +4386,13 @@ function collectDescendantPids(rootPid: number): number[] {
 	return descendants;
 }
 function killProcessTree(rootPid: number): void {
+	const tryKill = (pid: number) => {
+		try {
+			process.kill(pid, "SIGKILL");
+		} catch {
+			/* Process or group may already have exited. */
+		}
+	};
 	const hostPgid = process.platform === "linux" ? readProcessGroup(process.pid) : undefined;
 	const killDescendants = () => {
 		if (process.platform !== "linux") return;
@@ -4418,37 +4405,14 @@ function killProcessTree(rootPid: number): void {
 			}
 		}
 		// Kill distinct descendant process groups and individual descendants before root so
-		// confined child trees (e.g. sandlock -> setsid/new-pgid cargo/rustc) cannot survive SIGKILL.
-		for (const pgid of pgids) {
-			try {
-				process.kill(-pgid, "SIGKILL");
-			} catch {
-				/* Process group may already have exited. */
-			}
-		}
-		for (let i = descendants.length - 1; i >= 0; i--) {
-			try {
-				process.kill(descendants[i]!, "SIGKILL");
-			} catch {
-				/* Descendant may already have exited. */
-			}
-		}
+		// confined child trees cannot survive SIGKILL.
+		for (const pgid of pgids) tryKill(-pgid);
+		for (let i = descendants.length - 1; i >= 0; i--) tryKill(descendants[i]!);
 	};
 	killDescendants();
-	// Re-sweep while root is still alive to catch children spawned during the first pass.
 	killDescendants();
-	if (rootPid > 1 && rootPid !== hostPgid && rootPid !== process.pid) {
-		try {
-			process.kill(-rootPid, "SIGKILL");
-		} catch {
-			/* Process group may already have exited. */
-		}
-	}
-	try {
-		process.kill(rootPid, "SIGKILL");
-	} catch {
-		/* Root process may already have exited. */
-	}
+	if (rootPid > 1 && rootPid !== hostPgid && rootPid !== process.pid) tryKill(-rootPid);
+	tryKill(rootPid);
 }
 async function runSpawn(
 	[executable, ...args]: readonly [string, ...string[]],

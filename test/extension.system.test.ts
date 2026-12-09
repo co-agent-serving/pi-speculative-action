@@ -243,7 +243,6 @@ test
 	if (
 		reusable ||
 		[
-			"environment",
 			"disabled",
 			"routing-off",
 			"no-domain",
@@ -260,7 +259,7 @@ test
 		});
 	await Promise.all(nativeAdoptions);
 	const adopted = inspection ? await inspection.inOwner((state) => state.adopted as string[]) : [];
-	if (reusable) expect(adopted).toEqual([]);
+	if (reusable || mode === "environment") expect(adopted).toEqual([]);
 	if (mode === "stale") {
 		expect(adopted).toContain(path.join(cwd, "app"));
 		expect(settled.computation?.reusedComputeMs).toBeGreaterThan(0);

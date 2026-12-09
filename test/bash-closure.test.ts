@@ -176,7 +176,7 @@ processTest("one private retry covers recursive enumeration of a newly observed 
 	const f = await benchmark("pi-recursive-read-", "in_memory");
 	await mkdir(path.join(f.workspace, "tree", "one", "two", "three"), { recursive: true });
 	await f.write("tree/one/two/three/file", "hello");
-	const command = 'walk(){ local p; for p in "$1"/*; do if [ -d "$p" ]; then walk "$p"; else printf "%s\\n" "$p"; fi; done; }; walk tree';
+	const command = 'walk(){ local p; for p in "$1"/*; do if [ -d "$p" ]; then walk "$p"; else printf "%s\\n" "$p"; fi; done; }; d=tr; walk "${d}ee"';
 	await f.tool.execute("oracle", { command });
 	await f.prepare();
 	const capture = vi.spyOn(WorkspaceSandboxService.prototype, "capture");

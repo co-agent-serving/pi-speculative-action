@@ -849,117 +849,72 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 					continue;
 				}
+				const rejectRunning = (rejectionCause: ReturnType<typeof cause>, evictSettled = false) => {
+					entry.joinAborted = true;
+					if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
+					else if (evictSettled && entry.phase === "settled") this.evictFromPool(entry);
+					skipped?.add(entry);
+					this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: rejectionCause });
+				};
 				if (actor) {
 					if (entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
-						entry.joinAborted = true;
-						if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
-						else if (entry.phase === "settled") this.evictFromPool(entry);
-						skipped?.add(entry);
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: cause("freshness", "process_taints_unaccepted"),
-						});
+						rejectRunning(cause("freshness", "process_taints_unaccepted"), true);
 						continue;
 					}
 					lease = entry.work.acquire(this.nextID());
 					if (!lease) continue;
 				}
-				if (
-					actor &&
-					entry.route.reuse === "exclusive_branch" &&
-					entry.work.execution.status === "running" &&
-					entry.unadoptable
-				) {
-					entry.joinAborted = true;
-					if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
-					skipped?.add(entry);
-					this.hooks.rejection?.(call, {
-						candidateID: entry.id,
-						match,
-						cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
-					});
+				const executionState = entry.work.execution;
+				const exclusiveRunning =
+					actor && entry.route.reuse === "exclusive_branch" && executionState.status === "running";
+				if (exclusiveRunning && entry.unadoptable) {
+					rejectRunning(cause("freshness", "process_provenance_indeterminate", entry.unadoptable));
 					continue;
 				}
-				let waitSignal = signal;
+				const runtimeCfg = speculativeConfig().runtime;
+				const unadoptableController = exclusiveRunning
+					? (entry.unadoptableAbort ??= new AbortController())
+					: undefined;
 				let joinController: AbortController | undefined;
 				let joinTimer: ReturnType<typeof setTimeout> | undefined;
-				let unadoptableController: AbortController | undefined;
-				const runtimeCfg = speculativeConfig().runtime;
-				if (
-					actor &&
-					entry.route.reuse === "exclusive_branch" &&
-					entry.work.execution.status === "running"
-				) {
-					unadoptableController = entry.unadoptableAbort ??= new AbortController();
-				}
-				if (
-					actor &&
-					entry.route.reuse === "exclusive_branch" &&
-					entry.work.execution.status === "running" &&
-					runtimeCfg.exclusiveJoinWaitBaseMs > 0
-				) {
+				if (exclusiveRunning && executionState.status === "running" && runtimeCfg.exclusiveJoinWaitBaseMs > 0) {
 					const headStartMs =
 						entry.preparing && entry.executionReadyAt === undefined
 							? 0
-							: Math.max(0, performance.now() - (entry.executionReadyAt ?? entry.work.execution.startedAt));
+							: Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
 					if (
 						entry.route.isolation === "runtime_sandbox" &&
 						runtimeCfg.exclusiveJoinWaitMinHeadStartMs > 0 &&
 						headStartMs < runtimeCfg.exclusiveJoinWaitMinHeadStartMs
 					) {
-						entry.joinAborted = true;
-						if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
-						skipped?.add(entry);
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: cause("control", "join_budget_exceeded"),
-						});
+						rejectRunning(cause("control", "join_budget_exceeded"));
 						continue;
 					}
-					const scaledBudgetMs =
+					const scaled =
 						runtimeCfg.exclusiveJoinWaitBaseMs +
 						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
-					const joinBudgetMs =
-						runtimeCfg.exclusiveJoinWaitMaxMs > 0
-							? Math.min(runtimeCfg.exclusiveJoinWaitMaxMs, scaledBudgetMs)
-							: scaledBudgetMs;
+					const budget =
+						runtimeCfg.exclusiveJoinWaitMaxMs > 0 ? Math.min(runtimeCfg.exclusiveJoinWaitMaxMs, scaled) : scaled;
 					joinController = new AbortController();
-					joinTimer = setTimeout(() => joinController!.abort(), joinBudgetMs);
+					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();
 				}
-				const extraSignals = [
-					...(joinController ? [joinController.signal] : []),
-					...(unadoptableController ? [unadoptableController.signal] : []),
-				];
-				if (extraSignals.length) waitSignal = AbortSignal.any([signal, ...extraSignals]);
+				const extraSignals = [joinController?.signal, unadoptableController?.signal].filter(
+					(s): s is AbortSignal => s !== undefined,
+				);
+				const waitSignal = extraSignals.length ? AbortSignal.any([signal, ...extraSignals]) : signal;
 				let waiting: Awaited<ReturnType<typeof waitForCompletion<typeof entry.work.completion extends Promise<infer T> ? T : never>>>;
 				try {
 					waiting = await waitForCompletion(entry.work.completion, waitSignal);
 				} finally {
 					if (joinTimer !== undefined) clearTimeout(joinTimer);
 				}
-				if (unadoptableController?.signal.aborted && !signal.aborted) {
-					entry.joinAborted = true;
-					if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
-					skipped?.add(entry);
-					this.hooks.rejection?.(call, {
-						candidateID: entry.id,
-						match,
-						cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
-					});
+				if (!signal.aborted && unadoptableController?.signal.aborted) {
+					rejectRunning(cause("freshness", "process_provenance_indeterminate", entry.unadoptable));
 					continue;
 				}
-				if (joinController?.signal.aborted && !signal.aborted) {
-					entry.joinAborted = true;
-					if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
-					skipped?.add(entry);
-					this.hooks.rejection?.(call, {
-						candidateID: entry.id,
-						match,
-						cause: cause("control", "join_budget_exceeded"),
-					});
+				if (!signal.aborted && joinController?.signal.aborted) {
+					rejectRunning(cause("control", "join_budget_exceeded"));
 					continue;
 				}
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)

@@ -3142,12 +3142,7 @@ export class WorkspaceSandboxService {
 					if (nextDirectories!.size >= configured.maxTreeEntries) { state = { kind: "full" }; break; }
 					if (!nextDirectories!.has(name)) nextDirectories!.set(name, "entries");
 				}
-				if (
-					listed &&
-					state.kind !== "full" &&
-					parents.slice(0, first).some((name) => name !== "" && processDirectories!.get(name) === "entries") &&
-					!parents.some((name) => nextDirectories!.get(name) === "bounded")
-				)
+				if (listed && state.kind !== "full" && !parents.some((name) => nextDirectories!.get(name) === "bounded"))
 					nextDirectories!.set(parents[first]!, "subtree");
 				if (state.kind === "covered") state = { kind: "directories" };
 				return false;
@@ -3396,40 +3391,41 @@ async function preserveSnapshotMetadata(
 			else directoryLevels.set(depth, [resource]);
 		}
 	const linuxSync = process.platform === "linux";
-	const lstatIfPresentSync = (target: string, bigint: true): BigIntStats | undefined => {
+	const lstatIfPresentSync = (target: string): BigIntStats | undefined => {
 		try {
-			return lstatSync(target, { bigint });
+			return lstatSync(target, { bigint: true });
 		} catch (error) {
 			if (isMissing(error)) return undefined;
 			throw error;
 		}
 	};
+	const runItems = async <T>(items: readonly T[], syncFn: (item: T) => void, asyncFn: (item: T) => Promise<void>) => {
+		if (linuxSync) {
+			for (let i = 0; i < items.length; i++) {
+				if ((i & 63) === 0) signal?.throwIfAborted();
+				syncFn(items[i]!);
+			}
+			return;
+		}
+		await mapFilesystem(items, asyncFn, signal);
+	};
 	if (!(linuxSync && directoriesPreCreated)) {
 		for (const [, level] of [...directoryLevels].sort(([a], [b]) => a - b)) {
 			signal?.throwIfAborted();
-			if (linuxSync) {
-				for (let i = 0; i < level.length; i++) {
-					if ((i & 63) === 0) signal?.throwIfAborted();
-					const resource = level[i]!;
+			await runItems(
+				level,
+				(resource) => {
 					const target = path.join(sandboxRoot, resource);
-					const current = lstatIfPresentSync(target, true);
+					const current = lstatIfPresentSync(target);
 					if (!current) mkdirSync(target);
 					else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
-				}
-				continue;
-			}
-			await mapFilesystem(
-				level,
+				},
 				async (resource) => {
 					const target = path.join(sandboxRoot, resource);
-					const current = await lstat(target).catch((error) => {
-						if (isMissing(error)) return undefined;
-						throw error;
-					});
+					const current = await lstat(target).catch((e) => (isMissing(e) ? undefined : Promise.reject(e)));
 					if (!current) await mkdir(target);
 					else if (!current.isDirectory()) throw new Error(`snapshot directory type changed: ${resource}`);
 				},
-				signal,
 			);
 		}
 	}
@@ -3440,15 +3436,11 @@ async function preserveSnapshotMetadata(
 	const currentStats = linuxSync
 		? reversed.map((resource, i) => {
 				if ((i & 63) === 0) signal?.throwIfAborted();
-				return lstatIfPresentSync(path.join(sandboxRoot, resource), true);
+				return lstatIfPresentSync(path.join(sandboxRoot, resource));
 			})
 		: await mapFilesystem(
 				reversed,
-				(resource) =>
-					lstat(path.join(sandboxRoot, resource), { bigint: true }).catch((error) => {
-						if (isMissing(error)) return undefined;
-						throw error;
-					}),
+				(resource) => lstat(path.join(sandboxRoot, resource), { bigint: true }).catch((e) => (isMissing(e) ? undefined : Promise.reject(e))),
 				signal,
 			);
 	const nonDirectories: [string, BigIntStats, BigIntStats][] = [];
@@ -3472,36 +3464,21 @@ async function preserveSnapshotMetadata(
 			else directoryModes.set(depth, [[target, source, current]]);
 		} else nonDirectories.push([target, source, current]);
 	}
-	if (linuxSync) {
-		const applyMetadataSync = ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
-			if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
-				chmodSync(target, Number(source.mode & 4095n));
-			(source.isSymbolicLink() ? lutimesSync : utimesSync)(target, source.atime, source.mtime);
-		};
-		for (let i = 0; i < nonDirectories.length; i++) {
-			if ((i & 63) === 0) signal?.throwIfAborted();
-			applyMetadataSync(nonDirectories[i]!);
-		}
-		// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
-		for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
-			signal?.throwIfAborted();
-			for (let i = 0; i < level.length; i++) {
-				if ((i & 63) === 0) signal?.throwIfAborted();
-				applyMetadataSync(level[i]!);
-			}
-		}
-	} else {
-		const applyMetadata = async ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
-			if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
-				await chmod(target, Number(source.mode & 4095n));
-			if (!source.isSymbolicLink()) await utimes(target, source.atime, source.mtime);
-		};
-		await mapFilesystem(nonDirectories, applyMetadata, signal);
-		// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
-		for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
-			signal?.throwIfAborted();
-			await mapFilesystem(level, applyMetadata, signal);
-		}
+	const applyMetaSync = ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
+		if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
+			chmodSync(target, Number(source.mode & 4095n));
+		(source.isSymbolicLink() ? lutimesSync : utimesSync)(target, source.atime, source.mtime);
+	};
+	const applyMetaAsync = async ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
+		if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
+			await chmod(target, Number(source.mode & 4095n));
+		if (!source.isSymbolicLink()) await utimes(target, source.atime, source.mtime);
+	};
+	await runItems(nonDirectories, applyMetaSync, applyMetaAsync);
+	// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
+	for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
+		signal?.throwIfAborted();
+		await runItems(level, applyMetaSync, applyMetaAsync);
 	}
 	signal?.throwIfAborted();
 	await restoreModifiedTimes(translated.map(([target, source]) => [target, String(source.mtimeNs)]));
@@ -4631,6 +4608,20 @@ async function materializeWorkspaceTree(
 		}
 	}
 	signal?.throwIfAborted();
+	const writeExclusiveSync = (target: string, mode: number, data?: Uint8Array) => {
+		const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
+		try {
+			if (data) {
+				for (let written = 0; written < data.length; ) {
+					const count = writeSync(fd, data, written, data.length - written);
+					if (!count) throw new Error("content write made no progress");
+					written += count;
+				}
+			}
+		} finally {
+			closeSync(fd);
+		}
+	};
 	const asyncPrimaryFiles: typeof primaryFiles = [];
 	if (process.platform === "linux") {
 		for (let i = 0; i < primaryFiles.length; i++) {
@@ -4645,18 +4636,7 @@ async function materializeWorkspaceTree(
 							? content
 							: content.pool.readDirect(content.manifest);
 				if (content.byteLength === 0 || direct) {
-					const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
-					try {
-						if (direct) {
-							for (let written = 0; written < direct.length;) {
-								const count = writeSync(fd, direct, written, direct.length - written);
-								if (!count) throw new Error("content write made no progress");
-								written += count;
-							}
-						}
-					} finally {
-						closeSync(fd);
-					}
+					writeExclusiveSync(target, mode, direct);
 					continue;
 				}
 			}
@@ -4673,18 +4653,7 @@ async function materializeWorkspaceTree(
 				if (process.platform === "linux" && content.byteLength <= 65536) {
 					const block = content.byteLength > 0 ? await readContent(content, 0, content.byteLength) : undefined;
 					signal?.throwIfAborted();
-					const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
-					try {
-						if (block) {
-							for (let written = 0; written < block.length;) {
-								const count = writeSync(fd, block, written, block.length - written);
-								if (!count) throw new Error("content write made no progress");
-								written += count;
-							}
-						}
-					} finally {
-						closeSync(fd);
-					}
+					writeExclusiveSync(target, mode, block);
 					return;
 				}
 				await using handle = await open(target, "wx", mode);

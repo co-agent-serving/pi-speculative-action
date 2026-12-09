@@ -391,6 +391,42 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		signal?.throwIfAborted();
 		return true;
 	}
+	private commitValue(
+		reference: ArtifactReference,
+		entry: { object?: FilesystemObjectLease; image?: Buffer; inMemory?: boolean },
+	): boolean {
+		if (this.values.has(reference.digest)) {
+			if (!this.has(reference)) throw new Error("conflicting artifact size");
+			return false;
+		}
+		this.checkBudget(reference);
+		if (entry.object) this.descriptors++;
+		this.values.set(reference.digest, {
+			reference: Object.freeze({ ...reference }),
+			...entry,
+			owners: 1,
+		});
+		this.storedBytes += reference.size;
+		return true;
+	}
+	private async sealToImage(
+		bytes: Buffer,
+		signal?: AbortSignal,
+	): Promise<{ handle: FilesystemObjectHandle; stat: Awaited<ReturnType<FilesystemObjectHandle["stat"]>> }> {
+		if (bytes.length <= ARTIFACT_BLOCK_BYTES) return createSealedArtifactImage(bytes);
+		const snapshot = await openArtifactImage();
+		try {
+			for (let offset = 0; offset < bytes.length; offset += ARTIFACT_BLOCK_BYTES) {
+				signal?.throwIfAborted();
+				await snapshot.writeFile(bytes.subarray(offset, offset + ARTIFACT_BLOCK_BYTES));
+			}
+			if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
+			return { handle: snapshot, stat: await snapshot.stat({ bigint: true }) };
+		} catch (error) {
+			await snapshot.close();
+			throw error;
+		}
+	}
 	/** Internal fast path for freshly-allocated, already-hashed immutable buffers owned by this store/pool. */
 	addOwned(reference: ArtifactReference, bytes: Buffer, signal?: AbortSignal): Promise<boolean> {
 		return this.lifetime.admit(async () => {
@@ -405,61 +441,21 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			const pin =
 				process.platform === "linux" && this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks;
 			if (!pin) {
-				this.values.set(reference.digest, {
-					reference: Object.freeze({ ...reference }),
-					image: bytes,
-					owners: 1,
-				});
-				this.storedBytes += reference.size;
+				this.commitValue(reference, { image: bytes });
 				return true;
 			}
-			let reservedDescriptor = true;
 			this.pendingDescriptors++;
-			let snapshot: FileHandle | undefined;
 			let handle: FilesystemObjectHandle | undefined;
 			try {
-				let stat: Awaited<ReturnType<FilesystemObjectHandle["stat"]>>;
-				if (reference.size <= ARTIFACT_BLOCK_BYTES) {
-					const sealed = await createSealedArtifactImage(bytes);
-					handle = sealed.handle;
-					stat = sealed.stat;
-				} else {
-					snapshot = await openArtifactImage();
-					for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
-						signal?.throwIfAborted();
-						await snapshot.writeFile(bytes.subarray(offset, offset + ARTIFACT_BLOCK_BYTES));
-					}
-					if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
-					handle = snapshot;
-					snapshot = undefined;
-					stat = await handle.stat({ bigint: true });
-				}
+				const sealed = await this.sealToImage(bytes, signal);
+				handle = sealed.handle;
 				signal?.throwIfAborted();
-				if (this.values.has(reference.digest)) {
-					if (!this.has(reference)) throw new Error("conflicting artifact size");
-					return true;
-				}
-				this.checkBudget(reference);
-				const object = new FilesystemObjectLease(handle, stat, true);
-				this.descriptors++;
-				this.pendingDescriptors--;
-				reservedDescriptor = false;
-				this.values.set(reference.digest, {
-					reference: Object.freeze({ ...reference }),
-					object,
-					inMemory: true,
-					owners: 1,
-				});
-				this.storedBytes += reference.size;
-				handle = undefined;
+				const object = new FilesystemObjectLease(handle, sealed.stat, true);
+				if (this.commitValue(reference, { object, inMemory: true })) handle = undefined;
 				return true;
 			} finally {
-				if (reservedDescriptor) this.pendingDescriptors--;
-				try {
-					await snapshot?.close();
-				} finally {
-					await handle?.close();
-				}
+				this.pendingDescriptors--;
+				await handle?.close();
 			}
 		});
 	}
@@ -491,31 +487,18 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					const bytes = Buffer.allocUnsafe(reference.size);
 					await value.object.borrow(async (handle) => {
 						if (value.inMemory) {
-							for (let count = 0; count < bytes.length;) {
+							for (let count = 0; count < bytes.length; ) {
 								const n = readSync(handle.fd, bytes, count, bytes.length - count, count);
 								if (!n) throw new Error("artifact truncated");
 								count += n;
 							}
-						} else {
-							await readArtifactRange(handle, bytes, 0, signal);
-						}
+						} else await readArtifactRange(handle, bytes, 0, signal);
 					});
 					signal?.throwIfAborted();
-					if (this.values.has(reference.digest)) {
-						if (!this.has(reference)) throw new Error("conflicting artifact size");
-						return true;
-					}
-					this.checkBudget(reference);
-					this.values.set(reference.digest, {
-						reference: Object.freeze({ ...reference }),
-						image: bytes,
-						owners: 1,
-					});
-					this.storedBytes += reference.size;
+					this.commitValue(reference, { image: bytes });
 					return true;
-				} else {
-					supplied = undefined;
 				}
+				supplied = undefined;
 			}
 			if (
 				supplied &&
@@ -524,13 +507,9 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				throw new Error("artifact transfer identity mismatch");
 			if (supplied && "object" in supplied)
 				throw new Error("descriptor transfers are unsupported; use CAS artifacts");
-			let reservedDescriptor = false;
 			const pin =
 				process.platform === "linux" && this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks;
-			if (pin) {
-				this.pendingDescriptors++;
-				reservedDescriptor = true;
-			}
+			if (pin) this.pendingDescriptors++;
 			let handle: FilesystemObjectHandle | undefined;
 			let snapshot: FileHandle | undefined;
 			try {
@@ -547,25 +526,8 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					const sealed = await createSealedArtifactImage(fastBytes);
 					handle = sealed.handle;
 					signal?.throwIfAborted();
-					if (this.values.has(reference.digest)) {
-						if (!this.has(reference)) throw new Error("conflicting artifact size");
-						return true;
-					}
-					this.checkBudget(reference);
 					const object = new FilesystemObjectLease(handle, sealed.stat, true);
-					this.descriptors++;
-					if (reservedDescriptor) {
-						this.pendingDescriptors--;
-						reservedDescriptor = false;
-					}
-					this.values.set(reference.digest, {
-						reference: Object.freeze({ ...reference }),
-						object,
-						inMemory: true,
-						owners: 1,
-					});
-					this.storedBytes += reference.size;
-					handle = undefined;
+					if (this.commitValue(reference, { object, inMemory: true })) handle = undefined;
 					return true;
 				}
 				let image =
@@ -586,14 +548,14 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					if ((await sha256DigestAsync(image)) !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
 				} else if (image && pin) {
-					const hashPromise = sha256DigestAsync(image);
-					snapshot = await openArtifactImage();
-					for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
-						signal?.throwIfAborted();
-						await snapshot.writeFile(image.subarray(offset, offset + ARTIFACT_BLOCK_BYTES));
-					}
-					if ((await hashPromise) !== reference.digest)
+					const [digest, sealed] = await Promise.all([
+						sha256DigestAsync(image),
+						this.sealToImage(image, signal),
+					]);
+					handle = sealed.handle;
+					if (digest !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
+					image = undefined;
 				} else {
 					snapshot = await openArtifactImage();
 					const hash = createHash("sha256");
@@ -606,40 +568,18 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					}
 					if (`sha256:${hash.digest("hex")}` !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
-				}
-				if (snapshot) {
 					if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
 					await handle?.close();
 					handle = snapshot;
 					snapshot = undefined;
-					image = undefined;
 				}
 				const handleStat = handle && (await handle.stat({ bigint: true }));
 				signal?.throwIfAborted();
-				if (this.values.has(reference.digest)) {
-					if (!this.has(reference)) throw new Error("conflicting artifact size");
-					return true;
-				}
-				this.checkBudget(reference);
 				const object = handle && new FilesystemObjectLease(handle, handleStat!, true);
-				if (object) {
-					this.descriptors++;
-					if (reservedDescriptor) {
-						this.pendingDescriptors--;
-						reservedDescriptor = false;
-					}
-				}
-				this.values.set(reference.digest, {
-					reference: Object.freeze({ ...reference }),
-					object,
-					image,
-					owners: 1,
-				});
-				this.storedBytes += reference.size;
-				handle = undefined;
+				if (this.commitValue(reference, { object, image })) handle = undefined;
 				return true;
 			} finally {
-				if (reservedDescriptor) this.pendingDescriptors--;
+				if (pin) this.pendingDescriptors--;
 				try {
 					await snapshot?.close();
 				} finally {
@@ -1819,26 +1759,7 @@ async function sqliteReady<T>(run: () => T, signal: AbortSignal): Promise<T> {
 	}
 }
 const ensuredImmutableDirs = new Set<string>();
-async function ensureImmutableDir(directory: string, reservedRoot?: string): Promise<void> {
-	const cacheKey = `${reservedRoot ?? ""}\0${directory}`;
-	if (ensuredImmutableDirs.has(cacheKey)) return;
-	if (!reservedRoot) await mkdir(directory, { recursive: true });
-	else {
-		const relative = path.relative(reservedRoot, directory);
-		if (!relative || relative.startsWith("..") || path.isAbsolute(relative))
-			throw new Error("artifact publication escapes reserved cache");
-		let current = reservedRoot;
-		for (const segment of relative.split(path.sep)) {
-			current = path.join(current, segment);
-			await mkdir(current).catch((error) => {
-				if (error.code !== "EEXIST") throw error;
-			});
-		}
-	}
-	if (ensuredImmutableDirs.size >= 1024) ensuredImmutableDirs.clear();
-	ensuredImmutableDirs.add(cacheKey);
-}
-function ensureImmutableDirSync(directory: string, reservedRoot?: string): void {
+function ensureImmutableDir(directory: string, reservedRoot?: string): void {
 	const cacheKey = `${reservedRoot ?? ""}\0${directory}`;
 	if (ensuredImmutableDirs.has(cacheKey)) return;
 	if (!reservedRoot) mkdirSync(directory, { recursive: true });
@@ -1928,21 +1849,22 @@ async function publishImmutable(
 		dir,
 		`.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
 	);
+	ensureImmutableDir(dir, reservedRoot);
 	if (process.platform === "linux" && bytes.byteLength <= ARTIFACT_BLOCK_BYTES) {
-		ensureImmutableDirSync(dir, reservedRoot);
+		const openTemp = () => openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
 		let fd: number;
 		try {
-			fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
+			fd = openTemp();
 		} catch (error) {
 			if (!missing(error)) throw error;
 			ensuredImmutableDirs.delete(cacheKey);
-			ensureImmutableDirSync(dir, reservedRoot);
-			fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
+			ensureImmutableDir(dir, reservedRoot);
+			fd = openTemp();
 		}
 		let renamed = false;
 		try {
 			try {
-				for (let offset = 0; offset < bytes.byteLength;) {
+				for (let offset = 0; offset < bytes.byteLength; ) {
 					const written = writeSync(fd, bytes, offset, bytes.byteLength - offset);
 					if (!written) throw new Error("artifact write made no progress");
 					offset += written;
@@ -1963,7 +1885,6 @@ async function publishImmutable(
 			}
 		}
 	}
-	await ensureImmutableDir(dir, reservedRoot);
 	// Exclusive creation grants cleanup ownership; an existing temporary belongs to another publisher.
 	let file: FileHandle;
 	try {
@@ -1971,7 +1892,7 @@ async function publishImmutable(
 	} catch (error) {
 		if (!missing(error)) throw error;
 		ensuredImmutableDirs.delete(cacheKey);
-		await ensureImmutableDir(dir, reservedRoot);
+		ensureImmutableDir(dir, reservedRoot);
 		file = await open(temporary, "wx");
 	}
 	let renamed = false;
