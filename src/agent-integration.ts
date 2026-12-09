@@ -744,6 +744,7 @@ function assembleAgentExecutionHost(
 			key: ActionKey;
 			turnID: string;
 			lastDecision: number;
+			startedAt: number;
 			run: SpeculativeRun<ToolSettlement>;
 			after?: string;
 			descriptor?: CandidateEventDescriptor;
@@ -1209,6 +1210,7 @@ function assembleAgentExecutionHost(
 						run,
 						after,
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
+						startedAt: performance.now(),
 						descriptor: owners.get(run.runID),
 						state: {
 							kind: "running",
@@ -1490,10 +1492,13 @@ function assembleAgentExecutionHost(
 			unbounded.every((target) =>
 				[...predictions.values()].some((p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target)),
 			);
-		// When the Actor has no exact match, keep at most one running unmatched unbounded candidate for
-		// potential child-process handoff reuse instead of letting multiple stale sandboxes contend for CPU.
+		// When the Actor has no exact match, keep at most one oldest running unmatched unbounded candidate
+		// that already has a meaningful head start for potential child-process handoff reuse; release
+		// freshly started unmatched sandboxes immediately so they never contend with Actor for CPU or locks.
+		const now = performance.now();
+		const minHeadStartMs = speculativeConfig().runtime.exclusiveJoinWaitBaseMs;
 		let retainedUnmatched = allMatched ? 0 : 1;
-		for (const [id, p] of [...predictions.entries()].reverse()) {
+		for (const [id, p] of predictions.entries()) {
 			if (
 				p.state.kind !== "running" ||
 				p.lastDecision > decision ||
@@ -1504,7 +1509,7 @@ function assembleAgentExecutionHost(
 				keep.some((target) => actionKeyMatch(p.key, target))
 			)
 				continue;
-			if (retainedUnmatched > 0) {
+			if (retainedUnmatched > 0 && now - p.startedAt >= minHeadStartMs) {
 				retainedUnmatched--;
 				continue;
 			}

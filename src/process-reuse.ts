@@ -51,8 +51,8 @@ import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-l
 import { TimelineInterval } from "./task-timing.ts";
 import { directoryEntriesDigest } from "./workspace-sandbox.ts";
 const HANDOFF_JOIN_POLICY = Object.freeze({
-	headStartBreakevenMultiplier: 2,
-	maxWaitMultiplier: 2,
+	headStartBreakevenMultiplier: 1,
+	maxWaitMultiplier: 1,
 });
 export interface ProvenanceValidationContext {
 	readonly signal?: AbortSignal;
@@ -1083,7 +1083,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				};
 				const eligible = records.filter((record) => {
 					if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
-					if (record.state.status !== "running") return Boolean(record.ownership.pendingWhole);
+					if (record.state.status !== "running" && !record.ownership.pendingWhole) return false;
 					const budget = budgetFor(record);
 					return budget === undefined || elapsedMs < budget;
 				});
@@ -1092,7 +1092,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					eligible.map(async (record) => {
 						const running = record.state.status === "running";
 						const startedAt = performance.now();
-						const budget = running ? budgetFor(record) : undefined;
+						const budget = budgetFor(record);
 						const remainingMs =
 							budget !== undefined ? Math.max(1, Math.round(budget - (startedAt - acquireStartedAt))) : undefined;
 						const ready = running

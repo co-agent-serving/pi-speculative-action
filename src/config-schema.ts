@@ -9,8 +9,8 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	drafter: {
 		drafterMaxDepth: 1,
 		drafterDeterministicCandidates: 1,
-		drafterTemperatureMin: 0.7,
-		drafterTemperatureMax: 0.7,
+		drafterTemperatureMin: 0.25,
+		drafterTemperatureMax: 0.6,
 	},
 	nativeBuild: {
 		domainValues: 4096,

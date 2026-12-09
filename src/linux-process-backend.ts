@@ -2062,6 +2062,13 @@ export class LinuxProcessReuseBackend {
 				const { computation: preparation, output: observedPrototype } = captured;
 				const weakKey = processWeakKey(observedPrototype);
 				const executablePath = observedPrototype.executablePath;
+				const actorDeniedPaths = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
+				const acceptSpeculativeProducer = (candidate: ProcessProducerProof) =>
+					stableEqual(outlet ? session.producer : session.nestedProducer, candidate) ||
+					stableEqual(outlet ? session.nestedProducer : session.producer, candidate) ||
+					(stableEqual(session.deniedPaths, actorDeniedPaths) &&
+						candidate.execution.authority === "actor" &&
+						actorReplayProducer(candidate, actorDeniedPaths));
 				const acquired = await TimelineInterval.outside(() =>
 					this.handoffs.acquire({
 						key: weakKey,
@@ -2069,12 +2076,13 @@ export class LinuxProcessReuseBackend {
 						scope: session.scope,
 						producer: { ownership: session.ownership, executablePath },
 						lookup: (live, excludedCertificates, artifacts) =>
-							this.planPrototype(
-								observedPrototype,
-								session.projection,
-								(candidate) => stableEqual(outlet ? session.producer : session.nestedProducer, candidate),
-								{ session, live, excludedCertificates, artifacts, signal },
-							),
+							this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
+								session,
+								live,
+								excludedCertificates,
+								artifacts,
+								signal,
+							}),
 					}),
 				);
 				if (acquired.kind === "hit") {
