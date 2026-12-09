@@ -66,6 +66,7 @@ export function createPatternPlanSource({
 	const lifecycle = new RuntimeLifecycleLane();
 	const turns = new Map<string, Map<number, PatternAwareEventInput>>();
 	const generators = new WeakMap<AgentStartInput, GeneratorTurn>();
+	const emittedByTurn = new WeakMap<GeneratorTurn, Set<string>>();
 	let analysisTail: Promise<void> = Promise.resolve();
 	const sourceSettings = (settings: SpeculativeActionSettings): PatternAwareSettings => {
 		const pattern = patternAwareSettings(settings.sourceConfig?.patternAware);
@@ -214,27 +215,68 @@ export function createPatternPlanSource({
 		group: string,
 		after?: string,
 	) => {
+		let emitted = emittedByTurn.get(turn);
+		if (!emitted) emittedByTurn.set(turn, (emitted = new Set()));
+		const foreground = candidates.filter((c) => {
+			if (c.background) return false;
+			const dedupKey = `${c.actionIdentity}\0${c.horizon}\0${after ?? ""}`;
+			if (emitted!.has(dedupKey)) return false;
+			emitted!.add(dedupKey);
+			return true;
+		});
+		if (!foreground.length) return;
+		// Aggregate multi-variant beam feedback per (patternID, group) so one turn's beam siblings
+		// count as one miss when all siblings miss rather than penalizing every unchosen sibling.
+		const beamState = new Map<string, { issued: number; settled: number; hit: boolean; lastMiss?: Parameters<PatternAwareStore["settled"]>[1] }>();
+		const beamFor = (support: string) => {
+			let state = beamState.get(support);
+			if (!state) beamState.set(support, (state = { issued: 0, settled: 0, hit: false }));
+			return state;
+		};
 		await Promise.all(
-			candidates
-				.filter((c) => !c.background)
-				.map(async (c) => {
-					const id = patternPredictionID(c.actionIdentity, group);
-					const issued = await turn.issue(
-						{
-							...c,
-							group,
-							id,
-							source: "pattern_aware",
-							mode: c.presetID,
-							onIssued: () => {
-								for (const support of c.supportingPatternIDs) store.issued(support);
-							},
-							onFeedback: (settlement, served) => {
-								for (const support of c.supportingPatternIDs) store.settled(support, settlement, served);
-							},
+			foreground.map(async (c) => {
+				const id = patternPredictionID(c.actionIdentity, group);
+				const issued = await turn.issue(
+					{
+						...c,
+						group,
+						id,
+						source: "pattern_aware",
+						mode: c.presetID,
+						onIssued: () => {
+							for (const support of c.supportingPatternIDs) {
+								const state = beamFor(support);
+								if (state.issued++ === 0) store.issued(support);
+							}
 						},
-						{ after },
-					);
+						onFeedback: (settlement, served) => {
+							const hit =
+								served === true ||
+								(settlement.observation === "observed" && settlement.match.matched);
+							for (const support of c.supportingPatternIDs) {
+								const state = beamState.get(support);
+								if (!state || state.issued <= 1) {
+									store.settled(support, settlement, served);
+									continue;
+								}
+								state.settled++;
+								if (settlement.observation === "unobserved") {
+									store.settled(support, settlement, served);
+								} else if (hit) {
+									state.hit = true;
+									store.settled(support, settlement, served);
+								} else {
+									state.lastMiss = settlement;
+								}
+								if (state.settled >= state.issued && !state.hit && state.lastMiss) {
+									store.settled(support, state.lastMiss, false);
+									state.lastMiss = undefined;
+								}
+							}
+						},
+					},
+					{ after },
+				);
 					if (!issued) return;
 					void issued.run.completion
 						.then(async (result) => {
@@ -266,7 +308,7 @@ export function createPatternPlanSource({
 								await emit(turn, store, next, id, issued.effect === "observation" ? after : issued.run.runID);
 						})
 						.catch(() => {});
-				}),
+			}),
 		);
 	};
 	const source: CallGenerator = {
@@ -315,7 +357,7 @@ export function createPatternPlanSource({
 				),
 				turn.data.schemaHashes,
 				policy,
-				{ visitedPatternIDs: [group], pathProbability: 0.5 },
+				{ visitedPatternIDs: [group], pathProbability: 0.5, baseHorizon: 1 },
 				turn.data.patternIdentities,
 			);
 			const writers = calls.filter((p) => p.effect !== "observation");

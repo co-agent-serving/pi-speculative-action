@@ -738,7 +738,7 @@ export class PatternAwareStore {
 		inputs: ReadonlyArray<PatternAwareEventInput>,
 		schemaHashes: Readonly<Record<string, string>> = {},
 		predictionSettings: PatternAwareSettings = this.settings,
-		seed?: Pick<PatternAwareContinuation, "visitedPatternIDs" | "pathProbability">,
+		seed?: Pick<PatternAwareContinuation, "visitedPatternIDs" | "pathProbability" | "baseHorizon">,
 		identities?: Readonly<Record<string, string>>,
 	) {
 		if (!predictionSettings.enabled || !inputs.length) return [];
@@ -762,7 +762,7 @@ export class PatternAwareStore {
 		return this.predictHistory(
 			history,
 			schemaHashes,
-			{ history, visitedPatternIDs: [], pathProbability: 1, ...seed },
+			{ history, visitedPatternIDs: [], pathProbability: 1, baseHorizon: 1, ...seed },
 			predictionSettings,
 			identities,
 		);
@@ -1156,7 +1156,7 @@ export class PatternAwareStore {
 			}
 			return true;
 		});
-		return { samples: supported, rowCounts, inputCoverage: supported.length > 0 && exactMatches === 0 };
+		return { samples: supported, rowCounts, inputCoverage: supported.length > exactMatches };
 	}
 
 	private requiredTransitions(): ReadonlySet<string> {
@@ -2209,6 +2209,7 @@ function mergePredictionGaps(
 		adoptionProbability,
 		confidence: empiricalProbability * adoptionProbability,
 		immediateConfidence: gaps[0]!.horizon === 0 ? gaps[0]!.confidence : 0,
+		...(gaps.every((gap) => gap.inputCoverage) ? { inputCoverage: true } : { inputCoverage: undefined }),
 		continuation: { ...best.continuation, pathProbability: empiricalProbability },
 	};
 }

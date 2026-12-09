@@ -155,6 +155,8 @@ interface PendingFork {
 	retryAt: number;
 	boundaryReady: boolean;
 	boundaryProbed: boolean;
+	thinkingEnded: boolean;
+	postThinkingTextChunks: number;
 	stopped: boolean;
 }
 /** One turn-scoped Actor probe source, including result delivery and cancellation. */
@@ -250,6 +252,8 @@ export class ActorForkPlanSource {
 			retryAt: schedule.initialStreamUpdates ?? 1,
 			boundaryReady: false,
 			boundaryProbed: false,
+			thinkingEnded: false,
+			postThinkingTextChunks: 0,
 			stopped: false,
 		});
 	}
@@ -264,7 +268,9 @@ export class ActorForkPlanSource {
 			pending.retryAt = Math.min(pending.retryAt, pending.lastProbeOutputChunks + updates);
 		};
 		if (event.type === "thinking_end") {
-			if (pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed) {
+			pending.thinkingEnded = true;
+			const deferredStart = (pending.schedule.initialStreamUpdates ?? 0) >= 16;
+			if (!deferredStart && pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed) {
 				pending.boundaryReady = true;
 				if (
 					pending.phase === "probing" &&
@@ -275,13 +281,24 @@ export class ActorForkPlanSource {
 					pending.phase = "ready";
 				}
 			}
-			retrySooner(pending.schedule.boundaryStreamUpdates);
+			if (!deferredStart) retrySooner(pending.schedule.boundaryStreamUpdates);
 		}
 		else if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
 			return undefined;
 		else {
-			if (event.type === "text_delta") pending.content += event.delta;
-			else pending.reasoning += event.delta;
+			if (event.type === "text_delta") {
+				pending.content += event.delta;
+				if (pending.thinkingEnded && !pending.boundaryProbed) {
+					pending.postThinkingTextChunks++;
+					if (
+						pending.postThinkingTextChunks >= Math.max(4, pending.schedule.boundaryStreamUpdates) &&
+						pending.outputChunks > pending.lastProbeOutputChunks
+					) {
+						pending.boundaryReady = true;
+						retrySooner(pending.schedule.boundaryStreamUpdates);
+					}
+				}
+			} else pending.reasoning += event.delta;
 			pending.generatedText += event.delta;
 			pending.outputChunks++;
 			if (
@@ -344,7 +361,7 @@ export class ActorForkPlanSource {
 		}
 		const reserveLate =
 			pending.schedule.maxAttempts >= 6 && pending.attempts >= pending.schedule.maxAttempts - 2;
-		const deferredStart = (pending.schedule.initialStreamUpdates ?? 0) >= 24;
+		const deferredStart = (pending.schedule.initialStreamUpdates ?? 0) >= 16;
 		const backoff = deferredStart
 			? (reserveLate ? 8 : Math.min(4, 2 ** pending.attempts))
 			: (reserveLate ? 16 : pending.attempts < 4 ? Math.min(4, 2 ** pending.attempts) : 8);
@@ -612,10 +629,10 @@ export class SelfSpeculationCoordinator {
 			options.actorForkPlanSource ??
 			createActorForkPlanSource(() => {
 				const settings = this.active?.settings ?? this.settings();
-				// When an external Drafter already covers t=0, defer first fork past opening preamble into real CoT.
+				// When an external Drafter already covers t=0, defer first fork past opening preamble into active CoT.
 				const initialStreamUpdates =
 					settings.forkInitialStreamUpdates === 0 && this.drafterActive?.()
-						? Math.max(36, settings.forkRetryStreamUpdates * 3)
+						? Math.max(16, settings.forkRetryStreamUpdates)
 						: settings.forkInitialStreamUpdates;
 				return {
 					maxAttempts: settings.forkMaxAttempts,
