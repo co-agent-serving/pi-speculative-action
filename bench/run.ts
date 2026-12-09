@@ -108,6 +108,7 @@ const { values } = parseArgs({
 		"self-speculation-retry-updates": { type: "string" },
 		"self-speculation-boundary-updates": { type: "string" },
 		"replay-accepted-taints": { type: "string" },
+		"sandbox-driver": { type: "string" },
 		"drafter-pattern-hints": { type: "boolean", default: false },
 		"prepare-observed-operations": { type: "boolean", default: false },
 		"prepare-only": { type: "boolean", default: false },
@@ -187,6 +188,7 @@ const options = {
 					.filter(Boolean),
 			}
 		: {}),
+	...(values["sandbox-driver"] ? { sandboxDriver: values["sandbox-driver"] } : {}),
 	drafterPatternHints: values["drafter-pattern-hints"] ?? false,
 	prepareOnly: values["prepare-only"] ?? false,
 	keepSession: values["keep-session"] ?? false,
@@ -326,8 +328,15 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 						},
 					}
 				: {}),
-			...(input.replayAcceptedTaints?.length
-				? { config: { processReuse: { replayAcceptedTaints: input.replayAcceptedTaints } } }
+			...(input.replayAcceptedTaints?.length || input.sandboxDriver
+				? {
+						config: {
+							...(input.replayAcceptedTaints?.length
+								? { processReuse: { replayAcceptedTaints: input.replayAcceptedTaints } }
+								: {}),
+							...(input.sandboxDriver ? { filesystem: { sandboxDriver: input.sandboxDriver } } : {}),
+						},
+					}
 				: {}),
 			draftModel: `${input.drafter.provider}/${input.drafter.id}`,
 		}),

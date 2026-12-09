@@ -132,25 +132,8 @@ export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 });
 const REASONING_PARAGRAPH_BREAK = /\n[ \t]*\n/;
 const FORK_PROBING_POLICY = Object.freeze({
-	deferredStartMinUpdates: 16,
-	externalDrafterMaxAttempts: 5,
-	deferredBoundaryMinTextUpdates: 4,
-	minStructuralSpacingUpdates: 8,
+	maxBackoffMultiplier: 3,
 	paragraphBreakTailPadding: 4,
-	structuralDeferredEarlyAttempts: 2,
-	structuralDeferredEarlyMultiplier: 2,
-	structuralDeferredLateMultiplier: 4,
-	structuralDirectEarlyAttempts: 3,
-	structuralDirectMidAttempts: 5,
-	structuralDirectMidMultiplier: 2,
-	structuralDirectLateMultiplier: 3,
-	reserveLateMinMaxAttempts: 5,
-	reserveLateTailAttempts: 2,
-	deferredLateBackoffMultiplier: 8,
-	directLateBackoffMultiplier: 16,
-	directMidBackoffMultiplier: 8,
-	directExponentialAttemptLimit: 4,
-	maxExponentialBackoffMultiplier: 4,
 	toolNameProbWeight: 0.25,
 	meanLogprobWeight: 0.75,
 	batchIdHashLength: 32,
@@ -179,8 +162,6 @@ interface PendingFork {
 	retryAt: number;
 	boundaryReady: boolean;
 	boundaryProbed: boolean;
-	thinkingEnded: boolean;
-	postThinkingTextChunks: number;
 	stopped: boolean;
 }
 /** One turn-scoped Actor probe source, including result delivery and cancellation. */
@@ -276,8 +257,6 @@ export class ActorForkPlanSource {
 			retryAt: schedule.initialStreamUpdates ?? 1,
 			boundaryReady: false,
 			boundaryProbed: false,
-			thinkingEnded: false,
-			postThinkingTextChunks: 0,
 			stopped: false,
 		});
 	}
@@ -292,9 +271,7 @@ export class ActorForkPlanSource {
 			pending.retryAt = Math.min(pending.retryAt, pending.lastProbeOutputChunks + updates);
 		};
 		if (event.type === "thinking_end") {
-			pending.thinkingEnded = true;
-			const deferredStart = (pending.schedule.initialStreamUpdates ?? 0) >= FORK_PROBING_POLICY.deferredStartMinUpdates;
-			if (!deferredStart && pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed) {
+			if (pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed) {
 				pending.boundaryReady = true;
 				if (
 					pending.phase === "probing" &&
@@ -305,25 +282,12 @@ export class ActorForkPlanSource {
 					pending.phase = "ready";
 				}
 			}
-			if (!deferredStart) retrySooner(pending.schedule.boundaryStreamUpdates);
-		}
-		else if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
+			retrySooner(pending.schedule.boundaryStreamUpdates);
+		} else if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
 			return undefined;
 		else {
-			if (event.type === "text_delta") {
-				pending.content += event.delta;
-				if (pending.thinkingEnded && !pending.boundaryProbed) {
-					pending.postThinkingTextChunks++;
-					if (
-						pending.postThinkingTextChunks >=
-							Math.max(FORK_PROBING_POLICY.deferredBoundaryMinTextUpdates, pending.schedule.boundaryStreamUpdates) &&
-						pending.outputChunks > pending.lastProbeOutputChunks
-					) {
-						pending.boundaryReady = true;
-						retrySooner(pending.schedule.boundaryStreamUpdates);
-					}
-				}
-			} else pending.reasoning += event.delta;
+			if (event.type === "text_delta") pending.content += event.delta;
+			else pending.reasoning += event.delta;
 			pending.generatedText += event.delta;
 			pending.outputChunks++;
 			if (
@@ -333,28 +297,12 @@ export class ActorForkPlanSource {
 				event.delta.includes("\n") &&
 				REASONING_PARAGRAPH_BREAK.test(
 					pending.reasoning.slice(-Math.max(FORK_PROBING_POLICY.paragraphBreakTailPadding, event.delta.length + 2)),
-				)
+				) &&
+				pending.outputChunks - pending.lastProbeOutputChunks >= pending.schedule.retryStreamUpdates &&
+				pending.outputChunks - pending.lastStructuralProbeChunks >= pending.schedule.retryStreamUpdates
 			) {
-				const deferredStart = (pending.schedule.initialStreamUpdates ?? 0) >= FORK_PROBING_POLICY.deferredStartMinUpdates;
-				const structuralSpacing =
-					pending.schedule.retryStreamUpdates *
-					(deferredStart
-						? pending.attempts < FORK_PROBING_POLICY.structuralDeferredEarlyAttempts
-							? FORK_PROBING_POLICY.structuralDeferredEarlyMultiplier
-							: FORK_PROBING_POLICY.structuralDeferredLateMultiplier
-						: pending.attempts < FORK_PROBING_POLICY.structuralDirectEarlyAttempts
-							? 1
-							: pending.attempts < FORK_PROBING_POLICY.structuralDirectMidAttempts
-								? FORK_PROBING_POLICY.structuralDirectMidMultiplier
-								: FORK_PROBING_POLICY.structuralDirectLateMultiplier);
-				const minSpacing = Math.max(FORK_PROBING_POLICY.minStructuralSpacingUpdates, structuralSpacing);
-				if (
-					pending.outputChunks - pending.lastProbeOutputChunks >= minSpacing &&
-					pending.outputChunks - pending.lastStructuralProbeChunks >= minSpacing
-				) {
-					pending.lastStructuralProbeChunks = pending.outputChunks;
-					pending.retryAt = Math.min(pending.retryAt, pending.outputChunks);
-				}
+				pending.lastStructuralProbeChunks = pending.outputChunks;
+				pending.retryAt = Math.min(pending.retryAt, pending.outputChunks);
 			}
 		}
 		return this.claimProbe(pending);
@@ -398,18 +346,7 @@ export class ActorForkPlanSource {
 			pending.boundaryReady = false;
 			pending.boundaryProbed = true;
 		}
-		const reserveLate =
-			pending.schedule.maxAttempts >= FORK_PROBING_POLICY.reserveLateMinMaxAttempts &&
-			pending.attempts >= pending.schedule.maxAttempts - FORK_PROBING_POLICY.reserveLateTailAttempts;
-		const deferredStart = (pending.schedule.initialStreamUpdates ?? 0) >= FORK_PROBING_POLICY.deferredStartMinUpdates;
-		const expBackoff = Math.min(FORK_PROBING_POLICY.maxExponentialBackoffMultiplier, 2 ** pending.attempts);
-		const backoff = deferredStart
-			? (reserveLate ? FORK_PROBING_POLICY.deferredLateBackoffMultiplier : expBackoff)
-			: (reserveLate
-					? FORK_PROBING_POLICY.directLateBackoffMultiplier
-					: pending.attempts < FORK_PROBING_POLICY.directExponentialAttemptLimit
-						? expBackoff
-						: FORK_PROBING_POLICY.directMidBackoffMultiplier);
+		const backoff = Math.min(FORK_PROBING_POLICY.maxBackoffMultiplier, 2 ** pending.attempts);
 		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates * backoff;
 		pending.attempts++;
 		return {
@@ -674,14 +611,12 @@ export class SelfSpeculationCoordinator {
 			options.actorForkPlanSource ??
 			createActorForkPlanSource(() => {
 				const settings = this.active?.settings ?? this.settings();
-				// When an external Drafter already covers t=0, defer and pace CoT forks to avoid GPU contention.
+				// When an external Drafter already covers t=0, defer the first CoT fork by one retry window.
 				const externalDrafter = settings.forkInitialStreamUpdates === 0 && Boolean(this.drafterActive?.());
 				return {
-					maxAttempts: externalDrafter
-						? Math.min(settings.forkMaxAttempts, FORK_PROBING_POLICY.externalDrafterMaxAttempts)
-						: settings.forkMaxAttempts,
+					maxAttempts: settings.forkMaxAttempts,
 					initialStreamUpdates: externalDrafter
-						? Math.max(FORK_PROBING_POLICY.deferredStartMinUpdates, settings.forkRetryStreamUpdates)
+						? settings.forkRetryStreamUpdates
 						: settings.forkInitialStreamUpdates,
 					retryStreamUpdates: settings.forkRetryStreamUpdates,
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,

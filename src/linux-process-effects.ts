@@ -457,7 +457,7 @@ export function classifyObservedSpecialPath(
 	if (/^\/dev\/fd\/\d+$/.test(observedPath)) return "descriptor_observation";
 	if (/^\/dev\/u?random$/.test(observedPath)) return "random";
 	if (
-		/^\/proc\/sys(?:\/|$)|^\/sys\/(?:devices\/system\/cpu|fs\/cgroup)(?:\/|$)|^\/proc\/(?:meminfo|version|version_signature|cpuinfo|stat|loadavg|uptime|filesystems)$/.test(
+		/^\/proc\/sys(?:\/|$)|^\/sys\/(?:devices\/system\/cpu|fs\/cgroup|kernel\/mm\/transparent_hugepage)(?:\/|$)|^\/proc\/(?:meminfo|version|version_signature|cpuinfo|stat|loadavg|uptime|filesystems)$/.test(
 			observedPath,
 		)
 	)

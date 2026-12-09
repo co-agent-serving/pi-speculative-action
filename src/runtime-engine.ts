@@ -63,16 +63,9 @@ const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
 	observedDurationDecayFactor: 0.85,
 	minHeadStartExpectedFraction: 0.25,
-	extensionMinConfiguredMaxMs: 1000,
-	extensionMinHeadStartMs: 200,
-	headStartCapMultiplier: 4,
-	headStartCapMaxMs: 2500,
-	observedCapMultiplier: 1.25,
-	observedCapMaxMs: 8000,
-	fastToolAdmissionSkipMs: 25,
-	fastToolMinJoinWaitMs: 30,
-	fastToolJoinWaitMultiplier: 3,
-	fastWaitClampMinBaseMs: 100,
+	safetyFactor: 1.25,
+	minObservedWaitMs: 30,
+	maxExtendedWaitMs: 8000,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -901,12 +894,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				let joinController: AbortController | undefined;
 				let joinTimer: ReturnType<typeof setTimeout> | undefined;
 				if (exclusiveRunning && executionState.status === "running" && runtimeCfg.exclusiveJoinWaitBaseMs > 0) {
-					const headStartMs =
-						entry.preparing && entry.executionReadyAt === undefined
-							? 0
-							: Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
 					const expectedMs =
 						this.observedDurations.get(key.hash) ?? this.observedDurations.get("tool:" + call.tool) ?? 0;
+					if (entry.preparing && entry.executionReadyAt === undefined && effect !== "workspace_mutation") {
+						rejectRunning(cause("control", "join_budget_exceeded"));
+						continue;
+					}
+					const headStartMs = Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
 					const minHeadStart =
 						effect === "workspace_mutation"
 							? 0
@@ -916,57 +910,27 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										Math.round(expectedMs * JOIN_WAIT_POLICY.minHeadStartExpectedFraction),
 									)
 								: runtimeCfg.exclusiveJoinWaitMinHeadStartMs;
-					if (
-						(minHeadStart > 0 && headStartMs < minHeadStart) ||
-						(entry.preparing &&
-							entry.executionReadyAt === undefined &&
-							expectedMs > 0 &&
-							expectedMs < JOIN_WAIT_POLICY.fastToolAdmissionSkipMs)
-					) {
+					if (minHeadStart > 0 && headStartMs < minHeadStart) {
 						rejectRunning(cause("control", "join_budget_exceeded"));
 						continue;
 					}
-					const effectiveBase =
-						expectedMs > 0 && runtimeCfg.exclusiveJoinWaitBaseMs >= JOIN_WAIT_POLICY.fastWaitClampMinBaseMs
-							? Math.min(
-									runtimeCfg.exclusiveJoinWaitBaseMs,
-									Math.max(
-										JOIN_WAIT_POLICY.fastToolMinJoinWaitMs,
-										Math.round(expectedMs * JOIN_WAIT_POLICY.fastToolJoinWaitMultiplier),
-									),
-								)
-							: runtimeCfg.exclusiveJoinWaitBaseMs;
-					const scaled =
-						effectiveBase +
-						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
-					const canExtend =
-						runtimeCfg.exclusiveJoinWaitMaxMs >= JOIN_WAIT_POLICY.extensionMinConfiguredMaxMs &&
-						headStartMs >= JOIN_WAIT_POLICY.extensionMinHeadStartMs;
-					const extended = canExtend
-						? Math.max(
-								Math.min(
-									JOIN_WAIT_POLICY.headStartCapMaxMs,
-									Math.round(headStartMs * JOIN_WAIT_POLICY.headStartCapMultiplier),
-								),
-								expectedMs > runtimeCfg.exclusiveJoinWaitMaxMs
-									? Math.min(
-											JOIN_WAIT_POLICY.observedCapMaxMs,
-											Math.round(expectedMs * JOIN_WAIT_POLICY.observedCapMultiplier),
-										)
-									: 0,
-							)
-						: 0;
-					const maxWaitMs = Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, extended);
-					let budget = maxWaitMs > 0 ? Math.min(maxWaitMs, Math.max(scaled, extended)) : scaled;
-					if (expectedMs > 0 && runtimeCfg.exclusiveJoinWaitBaseMs >= JOIN_WAIT_POLICY.fastWaitClampMinBaseMs) {
-						const observedRemainingMs = Math.max(
-							effectiveBase,
-							Math.min(
-								JOIN_WAIT_POLICY.observedCapMaxMs,
-								Math.round(expectedMs * JOIN_WAIT_POLICY.observedCapMultiplier) - Math.round(headStartMs),
-							),
-						);
-						budget = Math.min(budget, observedRemainingMs);
+					let budget: number;
+					if (expectedMs > 0) {
+						const expectedTotal = Math.round(expectedMs * JOIN_WAIT_POLICY.safetyFactor);
+						const remaining = Math.max(JOIN_WAIT_POLICY.minObservedWaitMs, expectedTotal - Math.round(headStartMs));
+						const maxWait =
+							headStartMs >= runtimeCfg.exclusiveJoinWaitBaseMs && expectedTotal > runtimeCfg.exclusiveJoinWaitMaxMs
+								? Math.min(JOIN_WAIT_POLICY.maxExtendedWaitMs, expectedTotal)
+								: runtimeCfg.exclusiveJoinWaitMaxMs;
+						budget = maxWait > 0 ? Math.min(maxWait, remaining) : remaining;
+					} else {
+						const scaled =
+							runtimeCfg.exclusiveJoinWaitBaseMs +
+							Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
+						budget =
+							runtimeCfg.exclusiveJoinWaitMaxMs > 0
+								? Math.min(runtimeCfg.exclusiveJoinWaitMaxMs, scaled)
+								: scaled;
 					}
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
@@ -1264,7 +1228,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const opening = this.capturing.get(key.key);
 				const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 				const skipAdmission =
-					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) < JOIN_WAIT_POLICY.fastToolAdmissionSkipMs ||
+					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) < JOIN_WAIT_POLICY.minObservedWaitMs ||
 					(effect === "unbounded" && speculativeConfig().runtime.exclusiveJoinWaitMinHeadStartMs > 0);
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {

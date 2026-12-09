@@ -256,6 +256,7 @@ export type PatternAwarePresetID =
 	| "retry-failed-command"
 	| "recheck-search"
 	| "result-neighbors";
+const EMPTY_PRESETS: readonly PatternAwarePresetID[] = Object.freeze([]);
 /** Retained public configuration shape; built-in prediction presets have been removed. */
 export const PATTERN_AWARE_PRESETS: readonly Readonly<{
 	id: PatternAwarePresetID;
@@ -264,16 +265,7 @@ export const PATTERN_AWARE_PRESETS: readonly Readonly<{
 	defaultOff: boolean;
 }>[] = Object.freeze([]);
 export type PatternAwareSettings = Readonly<typeof patternAwareDefaults>;
-function presetSelection(
-	value: unknown,
-	fallback: readonly PatternAwarePresetID[],
-): readonly PatternAwarePresetID[] {
-	return Object.freeze(
-		Array.isArray(value)
-			? PATTERN_AWARE_PRESETS.filter((preset) => value.includes(preset.id)).map((preset) => preset.id)
-			: [...fallback],
-	);
-}
+const presetSelection = () => EMPTY_PRESETS;
 type ResultCardinality = "empty" | "singleton" | "few" | "truncated";
 export type PatternAwareEventSignature = {
 	readonly cardinality?: ResultCardinality;
@@ -550,10 +542,7 @@ export class PatternAwareStore {
 		portableFile?: string,
 		reservedRoot = false,
 	) {
-		settings = {
-			...settings,
-			presets: presetSelection(settings.presets, patternAwareDefaults.presets),
-		};
+		settings = { ...settings, presets: EMPTY_PRESETS };
 		this.settings = settings;
 		this.sessions = new BoundedRecencyMap(
 			Math.min(settings.maxPatterns, speculativeConfig().prediction.sessions),

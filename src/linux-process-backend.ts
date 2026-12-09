@@ -3531,11 +3531,17 @@ async function captureDependencies(
 		external.before.get(target)?.kind === "absence" &&
 		!retainedExternal.has(target) &&
 		(await privateObjectUnmoved(target));
-	for (const target of observations.flatMap((part) => part.metadataChanges ?? []))
+	for (const target of observations.flatMap((part) => part.metadataChanges ?? [])) {
+		const special = classifyObservedSpecialPath(path.resolve(target));
+		if (special) {
+			if (special !== "ignored") taints.add(special);
+			continue;
+		}
 		if (!(await vanishedPrivateObject(target))) {
 			taints.add("mutable_input");
 			incompleteReasons.add(`metadata_changed:${target}`);
 		}
+	}
 	const atStart = sharedWalk(async (dependency: DynamicDependency) => {
 		if (dependency.kind !== "lock" && external.before.has(dependency.path)) {
 			const initial = external.before.get(dependency.path);

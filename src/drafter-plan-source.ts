@@ -29,25 +29,10 @@ import { predictionLearning, SourceRequestSuppressed } from "./settlement.ts";
 const DRAFTER_POLICY = Object.freeze({
 	latencyEwmaPrevWeight: 0.7,
 	maxOutputTokens: 1024,
-	highContextTokens: 24_000,
-	extremeContextTokens: 48_000,
-	highContextMaxDepth: 1,
-	highContextMaxContinuations: 2,
-	minBaseContinuations: 4,
 	continuationsPerDepth: 2,
-	minScopeCalibrationProbability: 0.25,
-	minRootContinuationProbability: 0.18,
-	minDeepContinuationProbability: 0.3,
-	obsWaitRealModelThresholdMs: 25,
-	obsWaitModelMultiplier: 1.5,
-	obsWaitToolMultiplier: 1.5,
-	obsWaitMinMs: 100,
-	obsWaitMaxMs: 1000,
-	minObsForecastProbability: 0.3,
-	maxPeerContinuationsPerTurn: 1,
-	minPeerContinuationProbability: 0.35,
+	minContinuationProbability: 0.2,
+	maxObsWaitMs: 1000,
 	maxPrivateObsChars: 4096,
-	estimatedCharsPerToken: 4,
 	truncateHeadFraction: 0.75,
 });
 export interface DrafterBudgetSnapshot {
@@ -118,7 +103,6 @@ interface DrafterBatch {
 	readonly options: SimpleStreamOptions;
 	readonly key: string;
 	readonly budgetPolicy: DrafterRequestSettings;
-	readonly estimatedContextTokens: number;
 }
 interface DrafterPlanFeedback extends DrafterBatch {
 	readonly message: AssistantMessage;
@@ -147,10 +131,10 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<(DrafterBatch & { skipRoot: boolean }) | undefined>>();
-	const turnState = new WeakMap<GeneratorTurn, { continuations: number; peerContinuations: number; continued: Set<string> }>();
+	const turnState = new WeakMap<GeneratorTurn, { continuations: number; continued: Set<string> }>();
 	const stateFor = (turn: GeneratorTurn) => {
 		let state = turnState.get(turn);
-		if (!state) turnState.set(turn, (state = { continuations: 0, peerContinuations: 0, continued: new Set() }));
+		if (!state) turnState.set(turn, (state = { continuations: 0, continued: new Set() }));
 		return state;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
@@ -268,7 +252,6 @@ export function createDrafterPlanSource(
 			return {
 				model, context, key, budgetPolicy: drafter,
 				options: { ...requestOptions, reasoning: reasoning === "off" ? undefined : reasoning },
-				estimatedContextTokens: estimateContextTokens(context),
 				skipRoot: hints?.some(coversDrafterRoot) ?? false,
 			};
 		})();
@@ -354,27 +337,15 @@ export function createDrafterPlanSource(
 			void Promise.all(results).then((peers) => {
 				if (!signal.aborted && peers.every((p): p is CompletedCall => !!p)) turn.peers("drafter", peers);
 			});
-			const highCtx = batch.estimatedContextTokens > DRAFTER_POLICY.highContextTokens;
-			const extremeCtx = batch.estimatedContextTokens > DRAFTER_POLICY.extremeContextTokens;
-			const effectiveMaxDepth = extremeCtx
-				? 0
-				: highCtx
-					? Math.min(DRAFTER_POLICY.highContextMaxDepth, batch.budgetPolicy.drafterMaxDepth)
-					: batch.budgetPolicy.drafterMaxDepth;
-			const maxContinuations = highCtx
-				? DRAFTER_POLICY.highContextMaxContinuations
-				: Math.max(
-						DRAFTER_POLICY.minBaseContinuations,
-						batch.budgetPolicy.drafterMaxDepth * DRAFTER_POLICY.continuationsPerDepth,
-					);
+			const maxContinuations = batch.budgetPolicy.drafterMaxDepth * DRAFTER_POLICY.continuationsPerDepth;
 			const tState = stateFor(turn);
-			if (allowCascade && depth < effectiveMaxDepth && tState.continuations < maxContinuations) {
+			if (allowCascade && depth < batch.budgetPolicy.drafterMaxDepth && tState.continuations < maxContinuations) {
 				let scopes = [calls.map((call) => call.id)];
 				if (
 					depth === 0 &&
 					calls.length > 1 &&
 					members.some((m) => m.issued) &&
-					probability(scopeCalibration.get(latencyKey(batch))) >= DRAFTER_POLICY.minScopeCalibrationProbability
+					probability(scopeCalibration.get(latencyKey(batch))) >= DRAFTER_POLICY.minContinuationProbability
 				) {
 					const context = scopeContext(batch, message, calls);
 					const reply = await completeRequest(batch, context, signal, report, CONTINUATION_TOOL).catch(() => undefined);
@@ -387,33 +358,14 @@ export function createDrafterPlanSource(
 					const visible = members.filter((m) => ids.includes(m.call.id));
 					if (!visible.length || visible.some((m) => !m.issued)) continue;
 					const nextPathProb = pathProbability * Math.max(...visible.map((m) => m.stepProb));
-					const minContinuationProb =
-						depth === 0
-							? DRAFTER_POLICY.minRootContinuationProbability
-							: DRAFTER_POLICY.minDeepContinuationProbability;
-					if (nextPathProb < minContinuationProb) continue;
+					if (nextPathProb < DRAFTER_POLICY.minContinuationProbability) continue;
 					const reconcile = async () => {
 						const actual = Promise.all(visible.map((m) => results[members.indexOf(m)]!));
 						const forecasts = new Map<string, DrafterObservation>();
-						// Give fast tools a measured head start before spending an LLM observation forecast.
+						// Never spend modelMs guessing a tool observation if the real tool finishes within modelMs.
 						const missing = visible.filter((m) => !m.result);
 						const modelMs = latencies.get(latencyKey(batch)) ?? 0;
-						const modelWindowMs = modelMs * DRAFTER_POLICY.obsWaitModelMultiplier;
-						const waitMs = missing.length
-							? Math.max(
-									...missing.map((m) => {
-										const toolMs = latencies.get(latencyKey(batch, m.call.name));
-										if (toolMs !== undefined && toolMs < modelWindowMs)
-											return Math.min(
-												modelWindowMs,
-												Math.max(toolMs * DRAFTER_POLICY.obsWaitToolMultiplier, DRAFTER_POLICY.obsWaitMinMs),
-											);
-										return modelMs > DRAFTER_POLICY.obsWaitRealModelThresholdMs
-											? Math.min(modelWindowMs, DRAFTER_POLICY.obsWaitMaxMs)
-											: 0;
-									}),
-								)
-							: 0;
+						const waitMs = missing.length && modelMs > 0 ? Math.min(modelMs, DRAFTER_POLICY.maxObsWaitMs) : 0;
 						if (waitMs > 0) await waitForCompletion(actual, signal, waitMs);
 						if (signal.aborted) return;
 						const pending = visible.filter((m) => !m.result);
@@ -422,13 +374,14 @@ export function createDrafterPlanSource(
 						const suffix = async (
 							observed: ReadonlyMap<string, DrafterObservation>,
 							suffixSignal: AbortSignal,
+							replace = false,
 						) => {
 							const contKey = stableValueHash(
 								visible.map((m) => [m.action?.key ?? m.call.name, observed.get(m.call.id)?.key ?? ""]),
 							);
-							if (tState.continued.has(contKey) || tState.continuations >= maxContinuations) return;
+							if (tState.continued.has(contKey) || (!replace && tState.continuations >= maxContinuations)) return;
 							tState.continued.add(contKey);
-							tState.continuations++;
+							if (!replace) tState.continuations++;
 							// A private write is a state dependency even when its model observation was withheld.
 							const context = continuationContext(
 								batch.context,
@@ -479,8 +432,8 @@ export function createDrafterPlanSource(
 							tState.continuations < maxContinuations &&
 							pending.every(
 								(m) =>
-									probability(obsCalibration.get(latencyKey(batch, m.call.name))) >
-									DRAFTER_POLICY.minObsForecastProbability,
+									probability(obsCalibration.get(latencyKey(batch, m.call.name))) >=
+									DRAFTER_POLICY.minContinuationProbability,
 							);
 						if (canForecast) {
 							const stopForecast = new AbortController();
@@ -556,7 +509,7 @@ export function createDrafterPlanSource(
 							return;
 						}
 						if (!forecasted || mismatch)
-							await suffix(new Map(visible.map((m) => [m.call.id, m.result!])), signal);
+							await suffix(new Map(visible.map((m) => [m.call.id, m.result!])), signal, forecasted && mismatch);
 					};
 					void reconcile().catch(() => {});
 				}
@@ -600,26 +553,13 @@ export function createDrafterPlanSource(
 		async peers(turn, source, peers) {
 			if (source === "drafter" || !enabled(turn) || !peers.length) return;
 			const batch = await prepare(turn);
-			if (
-				!batch ||
-				turn.signal.aborted ||
-				batch.budgetPolicy.drafterMaxDepth < 1 ||
-				batch.estimatedContextTokens > DRAFTER_POLICY.highContextTokens
-			)
-				return;
-			const maxContinuations = Math.max(
-				DRAFTER_POLICY.minBaseContinuations,
-				batch.budgetPolicy.drafterMaxDepth * DRAFTER_POLICY.continuationsPerDepth,
-			);
+			if (!batch || turn.signal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
+			const maxContinuations = batch.budgetPolicy.drafterMaxDepth * DRAFTER_POLICY.continuationsPerDepth;
 			const tState = stateFor(turn);
-			if (
-				tState.peerContinuations >= DRAFTER_POLICY.maxPeerContinuationsPerTurn ||
-				tState.continuations >= maxContinuations
-			)
-				return;
+			if (tState.continuations >= maxContinuations) return;
 			const peerBucket = JSON.stringify([batch.key, source, ...peers.map((p) => p.key.tool).sort()]);
 			const peerProb = probability(peerCalibration.get(peerBucket));
-			if (peerProb < DRAFTER_POLICY.minPeerContinuationProbability) return;
+			if (peerProb < DRAFTER_POLICY.minContinuationProbability) return;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
@@ -630,7 +570,6 @@ export function createDrafterPlanSource(
 			if (writers.length > 1) return;
 			tState.continued.add(contKey);
 			tState.continuations++;
-			tState.peerContinuations++;
 			const context = continuationContext(
 				batch.context,
 				{ ...fauxAssistantMessage(calls, { stopReason: "toolUse" }), api: batch.model.api, provider: batch.model.provider, model: batch.model.id },
@@ -779,20 +718,6 @@ function observationContext(
 			},
 		],
 	};
-}
-function estimateContextTokens(context: Context): number {
-	let chars = context.systemPrompt?.length ?? 0;
-	for (const message of context.messages) {
-		const content = message.content;
-		if (typeof content === "string") chars += content.length;
-		else if (Array.isArray(content))
-			for (const part of content) {
-				if (part.type === "text") chars += part.text.length;
-				else if (part.type === "thinking") chars += part.thinking.length;
-				else if (part.type === "toolCall") chars += part.name.length + JSON.stringify(part.arguments).length;
-			}
-	}
-	return Math.ceil(chars / DRAFTER_POLICY.estimatedCharsPerToken);
 }
 function truncateObservationContent(content: ToolResultMessage["content"]): ToolResultMessage["content"] {
 	let remaining: number = DRAFTER_POLICY.maxPrivateObsChars;

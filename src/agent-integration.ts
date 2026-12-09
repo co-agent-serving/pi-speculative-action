@@ -1043,6 +1043,7 @@ function assembleAgentExecutionHost(
 	const retryPending = new Set<string>();
 	const inFlight = new Map<string, Promise<boolean>>();
 	const turnHandles = new WeakMap<GeneratorTurn, Set<string>>();
+	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
 	const ownForTurn = (turn: GeneratorTurn, id: string) => {
 		let ids = turnHandles.get(turn);
 		if (!ids) turnHandles.set(turn, (ids = new Set()));
@@ -1154,6 +1155,15 @@ function assembleAgentExecutionHost(
 				const binding = await resolveBinding(tool.name, args, data.schemaHashes[tool.name], tool);
 				const key = binding.action;
 				if (!key || signal.aborted || opts.signal?.aborted) return;
+				const finalized = finalizedOutputs.get(turn);
+				if (
+					!preview &&
+					finalized &&
+					(prediction.horizon ?? 0) === 0 &&
+					!opts.after &&
+					!finalized.some((action) => actionKeyMatch(key, action))
+				)
+					return;
 				const call: ExecutionCall = { tool: tool.name, input: asRecord(args) ?? {}, id: prediction.id };
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
@@ -1307,10 +1317,10 @@ function assembleAgentExecutionHost(
 				)
 					return;
 				// Prepare expensive observed operations first (breaking ties by most recent) so builds/tests claim slots before tiny commands.
-				const prioritized = [...remembered.values()]
+				const prioritized = [...remembered.entries()]
 					.reverse()
-					.sort((left, right) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0));
-				for (const { key, binding } of prioritized) {
+					.sort(([, left], [, right]) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0));
+				for (const [id, { key, binding }] of prioritized) {
 					const tool = tools.find((t) => t.name === key.tool);
 					if (
 						!tool ||
@@ -1342,7 +1352,16 @@ function assembleAgentExecutionHost(
 								if (closed) return;
 								const run = measured(call, () => local.speculate(call));
 								unreleased.add(run.runID);
-								void run.completion.then(() => releaseRun(run.runID), () => releaseRun(run.runID));
+								void run.completion.then(
+									(completion) => {
+										if (completion.status !== "completed" && !closed) remembered.delete(id);
+										return releaseRun(run.runID);
+									},
+									() => {
+										if (!closed) remembered.delete(id);
+										return releaseRun(run.runID);
+									},
+								);
 							})(),
 						)
 						.catch(() => {});
@@ -1465,9 +1484,15 @@ function assembleAgentExecutionHost(
 						tool: call.tool,
 						input: action.input,
 					});
-				// Release still-running unmatched depth-0 unbounded predictions immediately on single-tool turns
+				// Release still-running unmatched depth-0 unbounded predictions immediately
 				// so missed heavy sandboxes do not compete for CPU during the Actor's own unbounded execution.
-				if (action && actionSemantics.effect(action) === "unbounded" && (!turn || !previews.get(turn)?.size)) {
+				const knownActions = turn ? finalizedOutputs.get(turn) : undefined;
+				if (
+					action &&
+					actionSemantics.effect(action) === "unbounded" &&
+					(knownActions || !turn || (previews.get(turn)?.size ?? 0) <= 1)
+				) {
+					const keep = knownActions?.length ? knownActions : [action];
 					for (const [id, p] of predictions) {
 						if (
 							p.lastDecision <= decision &&
@@ -1476,7 +1501,7 @@ function assembleAgentExecutionHost(
 							p.identity.source !== "pattern_aware" &&
 							p.state.kind === "running" &&
 							actionSemantics.effect(p.key) === "unbounded" &&
-							!actionKeyMatch(p.key, action)
+							!keep.some((target) => actionKeyMatch(p.key, target))
 						)
 							void releaseRun(id);
 					}
@@ -1604,21 +1629,9 @@ function assembleAgentExecutionHost(
 		},
 		finishTurn,
 		reconcileActorOutput: async (turnID, toolCalls, tools) => {
-			if (closed || !predictions.size) return;
+			if (closed) return;
 			const turn = turns.get(turnID);
 			if (!turn) return;
-			const candidates: Array<[string, NonNullable<ReturnType<typeof predictions.get>>]> = [];
-			for (const [id, p] of predictions) {
-				if (
-					p.state.kind === "running" &&
-					p.lastDecision <= decision &&
-					!p.after &&
-					p.identity.source !== "pattern_aware" &&
-					actionSemantics.effect(p.key) === "unbounded"
-				)
-					candidates.push([id, p]);
-			}
-			if (!candidates.length) return;
 			const data = catalog(tools);
 			const finalizedActions: ActionKey[] = [];
 			for (const call of toolCalls) {
@@ -1631,9 +1644,14 @@ function assembleAgentExecutionHost(
 				);
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
-			for (const [id, p] of candidates) {
+			finalizedOutputs.set(turn, finalizedActions);
+			for (const [id, p] of predictions) {
 				if (
 					p.state.kind !== "running" ||
+					p.lastDecision > decision ||
+					p.after ||
+					p.identity.source === "pattern_aware" ||
+					actionSemantics.effect(p.key) !== "unbounded" ||
 					finalizedActions.some((action) => actionKeyMatch(p.key, action))
 				)
 					continue;
