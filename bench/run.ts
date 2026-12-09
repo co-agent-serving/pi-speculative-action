@@ -107,7 +107,6 @@ const { values } = parseArgs({
 		"self-speculation-boundary-updates": { type: "string" },
 		"replay-accepted-taints": { type: "string" },
 		"sandbox-driver": { type: "string" },
-		"drafter-pattern-hints": { type: "boolean", default: false },
 		"prepare-observed-operations": { type: "boolean", default: false },
 		"prepare-only": { type: "boolean", default: false },
 		"prepared-run": { type: "string" },
@@ -186,7 +185,6 @@ const options = {
 			}
 		: {}),
 	...(values["sandbox-driver"] ? { sandboxDriver: values["sandbox-driver"] } : {}),
-	drafterPatternHints: values["drafter-pattern-hints"] ?? false,
 	prepareOnly: values["prepare-only"] ?? false,
 	keepSession: values["keep-session"] ?? false,
 } as const;
@@ -292,7 +290,6 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 			...Object.fromEntries(numericNames.map((name) => [name, input[name]])),
 			enabled: input.speculationEnabled,
 			drafterEnabled: input.drafterEnabled,
-			drafterPatternHints: input.drafterPatternHints,
 			prepareObservedOperations: input.prepareObservedOperations,
 			predictionTimeoutMs: input.timeoutMs,
 			patternAware: { enabled: input.patternAware },

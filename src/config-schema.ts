@@ -11,7 +11,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		drafterDeterministicCandidates: 1,
 		drafterTemperatureMin: 0.7,
 		drafterTemperatureMax: 0.7,
-		drafterPatternHints: false,
 	},
 	nativeBuild: {
 		domainValues: 4096,
@@ -239,7 +238,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		bindingConstantMinimum: 2,
 		bindingSupportMultiplier: 1,
 		sampleMultiplier: 4,
-		maxHints: 4,
 		maxBindingVariants: 32,
 		persistIntervalMs: 30000,
 		maxValueCharacters: 4096,

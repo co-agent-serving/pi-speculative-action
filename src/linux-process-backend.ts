@@ -3286,7 +3286,7 @@ export class LinuxProcessReuseBackend {
 		const executable = projection.toPhysical(invocation.executable);
 		if (!cwd || !executable) throw new Error("bound process paths are unmapped");
 		const environment = launch && invocation.stepIdentity
-			? { ...invocation.environment, ...await controlledRuntimeEnvironment(invocation.environment) }
+			? { ...invocation.environment, ...await controlledRuntimeEnvironment(invocation.environment, false) }
 			: invocation.environment;
 		const request = { ...invocation, cwd, environment };
 		const identity = launch ? controlledSubcomputeChannel(environment)?.identity : invocation.stepIdentity;

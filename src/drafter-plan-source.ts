@@ -23,13 +23,13 @@ import {
 import type { ToolSettlement } from "./execution-world.ts";
 import { canonicalToolObservation } from "./execution-world.ts";
 import { BoundedRecencyMap, immutableSnapshot, stableValueHash } from "./primitives.ts";
-import { coversDrafterRoot, type PatternPlanSourceController } from "./pattern-plan-source.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
-import { predictionLearning, SourceRequestSuppressed } from "./settlement.ts";
+import { predictionLearning } from "./settlement.ts";
 const DRAFTER_POLICY = Object.freeze({
 	maxOutputTokens: 1024,
 	maxPrivateObsChars: 4096,
 	truncateHeadFraction: 0.75,
+	maxInflightCandidates: 2,
 });
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
@@ -97,10 +97,9 @@ export interface DrafterPlanSnapshot {
 export function createDrafterPlanSource(
 	input: DrafterModelOptions & {
 		readonly sessionID: string;
-		readonly patternHints?: PatternPlanSourceController["hints"];
 	},
 ) {
-	const batches = new WeakMap<GeneratorTurn, Promise<(DrafterBatch & { skipRoot: boolean }) | undefined>>();
+	const batches = new WeakMap<GeneratorTurn, Promise<DrafterBatch | undefined>>();
 	const turnState = new WeakMap<GeneratorTurn, { rootContinuations: number; continued: Set<string> }>();
 	const stateFor = (turn: GeneratorTurn) => {
 		let state = turnState.get(turn);
@@ -160,50 +159,17 @@ export function createDrafterPlanSource(
 	const prepare = (turn: GeneratorTurn) => {
 		const existing = batches.get(turn);
 		if (existing) return existing;
-		const { startInput, data, settings, signal } = turn;
+		const { startInput, settings, signal } = turn;
 		const drafter = normalizeDrafterRequestSettings(settings.sourceConfig);
 		const ready = (async () => {
 			const { draftModel, getDraftOptions } = input;
 			const { actorModel, actorOptions } = startInput;
-			// Only query pattern hints when explicitly enabled for prompt injection, never stalling drafter startup otherwise.
-			const patternConfig = settings.sourceConfig?.patternAware;
-			const patternDisabled =
-				typeof patternConfig === "object" &&
-				patternConfig !== null &&
-				(patternConfig as { enabled?: unknown }).enabled === false;
-			const hints =
-				!drafter.drafterPatternHints || patternDisabled
-					? []
-					: await input
-							.patternHints?.({
-								sessionID: startInput.sessionID,
-								startInput,
-								schemaHashes: data.schemaHashes,
-								patternIdentities: data.patternIdentities,
-								settings,
-							})
-							.catch(() => []);
-			if (signal.aborted) return undefined;
-			const selected: Context = settings.tools
+			const context: Context = settings.tools
 				? {
 						...startInput.context,
 						tools: startInput.context.tools?.filter((tool) => settings.tools!.includes(tool.name)),
 					}
 				: startInput.context;
-			const context: Context =
-				drafter.drafterPatternHints && hints?.length
-					? {
-							...selected,
-							messages: [
-								...selected.messages,
-								{
-									role: "user",
-									timestamp: Date.now(),
-									content: `(Speculation hint, not from the user.) Calls that followed similar steps in this workspace:\n${hints.map((hint) => `- ${hint.tool} ${JSON.stringify(hint.input)}${hint.horizon === undefined ? "" : `; expected after ${hint.horizon} batches`}`).join("\n")}`,
-								},
-							],
-						}
-					: selected;
 			const model = (typeof draftModel === "function" ? await draftModel(actorModel) : draftModel) ?? actorModel;
 			if (signal.aborted) return undefined;
 			const configuredDraftOptions = getDraftOptions
@@ -215,7 +181,6 @@ export function createDrafterPlanSource(
 			return {
 				model, context, budgetPolicy: drafter,
 				options: { ...requestOptions, reasoning: reasoning === "off" ? undefined : reasoning },
-				skipRoot: hints?.some(coversDrafterRoot) ?? false,
 			};
 		})();
 		batches.set(turn, ready);
@@ -400,12 +365,6 @@ export function createDrafterPlanSource(
 			if (!enabled(turn)) return;
 			const batch = await prepare(turn);
 			if (!batch || turn.signal.aborted) return;
-			if (batch.skipRoot) {
-				await turn.request("drafter", "proposal", turn.signal, async () => {
-					throw new SourceRequestSuppressed({ stage: "source", code: "pattern_covers_root" });
-				});
-				return;
-			}
 			const count = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
 			await Promise.all(
 				Array.from({ length: count }, (_, index) =>
@@ -449,18 +408,28 @@ export function createDrafterPlanSource(
 				role: "toolResult",
 				toolCallId: call.id,
 				toolName: call.name,
-				content: [{ type: "text", text: "(command still running; assume it succeeds without errors)" }],
+				content: [{ type: "text", text: "OK (exit code 0)" }],
 				isError: false,
 				timestamp: Date.now(),
 			}));
-			await continueFrom(
-				turn,
-				calls,
-				results,
-				"inflight:" + stableValueHash(actions.map((a) => a.key.key)),
-				"drafter:inflight:" + turn.startInput.turnID,
-				undefined,
-				drafterRequestTemperature(0, 1, normalizeDrafterRequestSettings(turn.settings.sourceConfig)),
+			const count = Math.min(
+				DRAFTER_POLICY.maxInflightCandidates,
+				clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit),
+			);
+			const policy = normalizeDrafterRequestSettings(turn.settings.sourceConfig);
+			const baseKey = "inflight:" + stableValueHash(actions.map((a) => a.key.key));
+			await Promise.all(
+				Array.from({ length: count }, (_, index) =>
+					continueFrom(
+						turn,
+						calls,
+						results,
+						`${baseKey}:${index}`,
+						`drafter:inflight:${turn.startInput.turnID}:${index}`,
+						undefined,
+						drafterRequestTemperature(index, count, policy),
+					),
+				),
 			);
 		},
 	};

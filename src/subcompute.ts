@@ -166,8 +166,11 @@ export async function subcomputeEnvironment(): Promise<Readonly<Record<string, s
 export function withSubcomputeScope<T>(execute: () => Promise<T>): Promise<T> {
 	return endpoint.getStore()?.run(execute) ?? execute();
 }
-export async function controlledRuntimeEnvironment(environment: Readonly<Record<string, string | undefined>>): Promise<Readonly<Record<string, string>>> {
-	return endpoint.getStore()?.controlledEnvironment(environment) ?? {};
+export async function controlledRuntimeEnvironment(
+	environment: Readonly<Record<string, string | undefined>>,
+	includeAdapters = true,
+): Promise<Readonly<Record<string, string>>> {
+	return endpoint.getStore()?.controlledEnvironment(environment, includeAdapters) ?? {};
 }
 /** A protocol adapter over the same ResourceInputSession and CAS used by computeStep. */
 export class SubcomputeService {
@@ -213,7 +216,10 @@ export class SubcomputeService {
 		const active = token ? channels.get(token) : undefined;
 		return active?.owner === this ? active : undefined;
 	}
-	async controlledEnvironment(base: Readonly<Record<string, string | undefined>>): Promise<Readonly<Record<string, string>>> {
+	async controlledEnvironment(
+		base: Readonly<Record<string, string | undefined>>,
+		includeAdapters = true,
+	): Promise<Readonly<Record<string, string>>> {
 		const general = this.configuration.current.subcomputation.exposeToControlledProcesses;
 		if (!general && ![...this.trusted.values()].some((step) => this.trustedEnabled(step))) return {};
 		const existing = this.scope(base.PI_SUBCOMPUTE_CONTEXT);
@@ -225,7 +231,7 @@ export class SubcomputeService {
 						return undefined;
 					});
 		if (!transport) return {};
-		return { ...adapterEnvironment(this.scope(transport.PI_SUBCOMPUTE_CONTEXT)!, base), ...transport };
+		return includeAdapters ? { ...adapterEnvironment(this.scope(transport.PI_SUBCOMPUTE_CONTEXT)!, base), ...transport } : transport;
 	}
 	private trustedEnabled(step: TrustedSubcomputeStep): boolean {
 		const runtime = this.runtime();

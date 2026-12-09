@@ -135,7 +135,6 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 	"patternAware.beamWidth": "Alternatives retained per tool",
 	"patternAware.maxPredictionDepth": "Maximum predicted tool steps",
 	drafterEnabled: "Enabled",
-	drafterPatternHints: "Show PatternAware expected calls",
 	"selfSpeculation.enabled": "Verify predicted calls during Actor decoding",
 	"selfSpeculation.forkEnabled": "Actor probe prediction",
 	"selfSpeculation.forkActionEnabled": "Use forked calls for tool pre-execution",

@@ -71,6 +71,10 @@ import { speculativeToolInvocation, speculativeToolPatternIdentity } from "./spe
 import { SubcomputeService, type TrustedSubcomputeStep } from "./subcompute.ts";
 import { PythonImportStep } from "./python-compilation.ts";
 import { TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
+const PREPARED_OPERATION_POLICY = Object.freeze({
+	maxSlotsPerMutation: 2,
+	concurrencyDivisor: 4,
+});
 export interface DraftOptionsContext {
 	readonly actorModel: Model<Api>;
 	readonly draftModel: Model<Api>;
@@ -568,7 +572,6 @@ function assembleAgentExecutionHost(
 			drafterDeterministicCandidates,
 			drafterTemperatureMin,
 			drafterTemperatureMax,
-			drafterPatternHints,
 			...policy
 		} = normalizeSpeculativeAgentSettings(await options.getSettings?.());
 		inputMaxBytes = options.config?.runtime?.resourceCacheMaxBytes ?? policy.resourceCacheMaxBytes;
@@ -582,7 +585,6 @@ function assembleAgentExecutionHost(
 				drafterDeterministicCandidates,
 				drafterTemperatureMin,
 				drafterTemperatureMax,
-				drafterPatternHints,
 				patternAware,
 				actorForkActionEnabled:
 					options.actorForkPlanSource !== undefined &&
@@ -608,7 +610,6 @@ function assembleAgentExecutionHost(
 		getDraftOptions: options.getDraftOptions,
 		complete: options.complete,
 		drafterBudget: options.drafterBudget,
-		patternHints: patternPlans.hints,
 	});
 	const resolveBinding = async (
 		tool: string,
@@ -706,6 +707,7 @@ function assembleAgentExecutionHost(
 		error?: { value: unknown };
 		rejections: CandidateRejection[];
 		steps?: Map<string, SubcomputeCounts>;
+		observedBindingIds?: Set<string>;
 	};
 	type PredictionState =
 		| { readonly kind: "running"; readonly settled: Promise<void> }
@@ -800,27 +802,35 @@ function assembleAgentExecutionHost(
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
+	const preparedUnadopted = new Set<string>();
+	const forgetRemembered = (id: string) => {
+		remembered.delete(id);
+		preparedUnadopted.delete(id);
+	};
 	const remember = (
 		key: ActionKey | undefined,
 		tool: AgentTool | undefined,
 		bindings: readonly ExecutionOperationBinding[] = [],
+		recordIds?: Set<string>,
 	) => {
 		if (!key || !tool) return;
 		for (const binding of bindings) {
 			if (binding.permissionHash !== key.hash || binding.available === false || binding.fed) continue;
 			const id = JSON.stringify([key.hash, binding.identity]);
+			recordIds?.add(id);
+			preparedUnadopted.delete(id);
 			remembered.delete(id);
 			remembered.set(id, { key, binding });
 			if (
 				remembered.size >
 				Math.min(currentSettings.resourceCacheMaxEntries, speculativeConfig().runtime.preparedOperations)
 			)
-				remembered.delete(remembered.keys().next().value!);
+				forgetRemembered(remembered.keys().next().value!);
 		}
 		const commands = new Set([...remembered.values()].map((row) => row.key.key));
 		if (commands.size > speculativeConfig().runtime.preparedCommands) {
 			const oldest = commands.values().next().value;
-			for (const [id, row] of remembered) if (row.key.key === oldest) remembered.delete(id);
+			for (const [id, row] of remembered) if (row.key.key === oldest) forgetRemembered(id);
 		}
 	};
 	const local: LocalExecutionSession<ToolSettlement> | undefined = options.executionSession
@@ -934,7 +944,7 @@ function assembleAgentExecutionHost(
 									scope,
 									invoke,
 									(bindings, steps) => {
-										remember(action, tool, bindings);
+										remember(action, tool, bindings, (state.observedBindingIds ??= new Set()));
 										if (steps) observedSteps.push(...steps);
 									},
 									currentSettings.prepareObservedOperations,
@@ -968,12 +978,13 @@ function assembleAgentExecutionHost(
 				writes: (paths) => service?.invalidate(paths),
 				observed: async (call, key, branch) => {
 					const state = calls.get(call)!;
-					remember(key, state.tool, branch?.operations);
+					remember(key, state.tool, branch?.operations, (state.observedBindingIds ??= new Set()));
 					if (state.tools)
-						await prepareOperations(
+						void prepareOperations(
 							state.turnID,
 							state.tools,
 							actionSemantics.effect(key) === "workspace_mutation",
+							state.observedBindingIds,
 						);
 				},
 				rejection: (call, rejection) => calls.get(call)?.rejections.push(rejection),
@@ -1309,7 +1320,12 @@ function assembleAgentExecutionHost(
 	};
 	let workspaceCursor: import("./resource-version.ts").ResourceVersionToken | undefined;
 	let maintenance = Promise.resolve();
-	const prepareOperations = (turnID: string, tools: readonly AgentTool[], write: boolean) => {
+	const prepareOperations = (
+		turnID: string,
+		tools: readonly AgentTool[],
+		write: boolean,
+		excludeIds?: ReadonlySet<string>,
+	) => {
 		maintenance = maintenance
 			.then(async () => {
 				const settings = currentSettings;
@@ -1337,7 +1353,8 @@ function assembleAgentExecutionHost(
 				const candidates = [...remembered.entries()]
 					.reverse()
 					.sort(([, left], [, right]) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0))
-					.filter(([, { key, binding }]) => {
+					.filter(([id, { key, binding }]) => {
+						if (excludeIds?.has(id) || preparedUnadopted.has(id)) return false;
 						const tool = tools.find((t) => t.name === key.tool);
 						return Boolean(
 							tool &&
@@ -1353,7 +1370,10 @@ function assembleAgentExecutionHost(
 					})),
 				);
 				if (closed) return;
-				const slotBudget = Math.max(1, Math.floor((settings.maxConcurrentActions ?? 1) / 2));
+				const slotBudget = Math.min(
+					PREPARED_OPERATION_POLICY.maxSlotsPerMutation,
+					Math.max(1, Math.floor((settings.maxConcurrentActions ?? 1) / PREPARED_OPERATION_POLICY.concurrencyDivisor)),
+				);
 				let launched = 0;
 				for (const {
 					entry: [id, { key, binding }],
@@ -1366,6 +1386,7 @@ function assembleAgentExecutionHost(
 					const definition = permission && actionSemantics.definition(permission);
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
 					launched++;
+					preparedUnadopted.add(id);
 					const epoch = definition.epoch + ":operation:" + binding.backend;
 					const op = buildActionKey({
 						...permission,
@@ -1385,11 +1406,11 @@ function assembleAgentExecutionHost(
 						.track(
 							run.completion.then(
 								(completion) => {
-									if (completion.status !== "completed" && !closed) remembered.delete(id);
+									if (completion.status !== "completed" && !closed) forgetRemembered(id);
 									return releaseRun(run.runID);
 								},
 								() => {
-									if (!closed) remembered.delete(id);
+									if (!closed) forgetRemembered(id);
 									return releaseRun(run.runID);
 								},
 							),

@@ -521,6 +521,11 @@ static __always_inline int pure_syscall(unsigned long nr) {
   case __NR_alarm:
   case __NR_getitimer:
   case __NR_setitimer:
+  case __NR_timer_create:
+  case __NR_timer_settime:
+  case __NR_timer_gettime:
+  case __NR_timer_getoverrun:
+  case __NR_timer_delete:
   case __NR_pause:
   case __NR_rt_sigsuspend:
   case __NR_rt_sigpending:
@@ -863,7 +868,8 @@ int observe_futex_key(unsigned long long *args) {
 static int metadata_enter(struct pt_regs *registers, unsigned secure) {
   unsigned long number = BPF_CORE_READ(registers, orig_ax);
   if (pure_syscall(number) ||
-      (number == __NR_madvise && (int)BPF_CORE_READ(registers, dx) != MADV_REMOVE))
+      (number == __NR_madvise && (int)BPF_CORE_READ(registers, dx) != MADV_REMOVE) ||
+      (number == __NR_setpgid && !BPF_CORE_READ(registers, di) && !BPF_CORE_READ(registers, si)))
     return 0;
   if (number == __NR_arch_prctl) {
     int operation = BPF_CORE_READ(registers, di);
@@ -1974,6 +1980,9 @@ char LICENSE[] SEC("license") = "GPL";
 #ifndef PI_DOMAIN_BUILD
 #error PI_DOMAIN_BUILD must identify both collector sources and the protocol
 #endif
+#ifndef PI_DOMAIN_SERVER_BACKLOG
+#define PI_DOMAIN_SERVER_BACKLOG 128
+#endif
 
 struct metadata_binary {
   struct bpf_link *link;
@@ -2810,7 +2819,7 @@ int main(int argc, char **argv) {
   server = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (server < 0 || bind(server, (struct sockaddr *)&address, sizeof(address)) ||
       chmod(address.sun_path, 0600) || chown(address.sun_path, user->pw_uid, user->pw_gid) ||
-      listen(server, 32))
+      listen(server, PI_DOMAIN_SERVER_BACKLOG))
     goto done;
   signal(SIGTERM, stop);
   signal(SIGINT, stop);

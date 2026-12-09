@@ -18,7 +18,6 @@ import { stableValueHash } from "./primitives.ts";
 import { SourceRequestSuppressed, type SpeculativeActionSettings } from "./settlement.ts";
 import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
-import { speculativeConfig } from "./config-schema.ts";
 const PATTERN_SOURCE_POLICY = Object.freeze({
 	drafterRootMinConfidence: 0.8,
 	decisionFeedbackRetentionTurns: 4,
@@ -39,14 +38,6 @@ export function coversDrafterRoot(
 export interface PatternPlanSourceController {
 	readonly source: CallGenerator;
 	readonly connect: (runtime: AgentRuntime) => () => void;
-	/** The calls PatternAware expects next, without proposing them. */
-	readonly hints: (input: {
-		readonly sessionID: string;
-		readonly startInput?: AgentStartInput;
-		readonly schemaHashes: Readonly<Record<string, string>>;
-		readonly patternIdentities?: Readonly<Record<string, string>>;
-		readonly settings: SpeculativeActionSettings;
-	}) => Promise<readonly Pick<PatternAwareCandidate, "tool" | "input" | "horizon" | "confidence" | "inputCoverage">[]>;
 	readonly dispose: () => Promise<void>;
 }
 export function createPatternPlanSource({
@@ -90,17 +81,6 @@ export function createPatternPlanSource({
 	const sourceSettings = (settings: SpeculativeActionSettings): PatternAwareSettings => {
 		const pattern = patternAwareSettings(settings.sourceConfig?.patternAware);
 		return pattern;
-	};
-	const admit = <Value>(
-		settings: SpeculativeActionSettings,
-		operation: (settings: PatternAwareSettings) => Promise<Value>,
-	): Promise<Value> => {
-		try {
-			const pattern = sourceSettings(settings);
-			return lifecycle.admit(() => operation(pattern));
-		} catch (error) {
-			return Promise.reject(error);
-		}
 	};
 	const resolveStore = async (patternSettings: PatternAwareSettings): Promise<PatternAwareStore> => {
 		if (providedStore) return providedStore;
@@ -488,33 +468,6 @@ export function createPatternPlanSource({
 						await clearSession();
 						await flushStores(true);
 					}),
-			}),
-		hints: ({ sessionID, startInput, schemaHashes, settings, patternIdentities }) =>
-			admit(settings, async (patternSettings) => {
-				if (!settings.enabled || !patternSettings.enabled) return [];
-				const { candidates } = await rootPrediction(
-					sessionID,
-					startInput,
-					patternSettings,
-					schemaHashes,
-					patternIdentities,
-				);
-				return candidates
-					.filter(
-						({ background, tool }) =>
-							!background &&
-							(!startInput || Object.hasOwn(schemaHashes, tool)) &&
-							(!settings.tools || settings.tools.includes(tool)),
-					)
-					.map(({ tool, input, horizon, confidence, immediateConfidence, inputCoverage }) => ({
-						tool,
-						input,
-						horizon,
-						confidence: horizon === 0 ? (immediateConfidence ?? confidence) : confidence,
-						...(inputCoverage ? { inputCoverage } : {}),
-					}))
-					.sort((a, b) => a.horizon - b.horizon || b.confidence - a.confidence)
-					.slice(0, speculativeConfig().prediction.maxHints);
 			}),
 		dispose: () =>
 			lifecycle.close(async () => {
