@@ -25,32 +25,17 @@ import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import { resourceBudgetError } from "../src/primitives.ts";
 
 const read = (name: string): ExecutionCall => ({ tool: "read", input: { path: name } });
-const shared: SpeculativeExecutionRoute = {
-	backend: "memory",
-	fingerprint: "memory",
-	scope: "fallback",
-	isolation: "resource_snapshot",
-	reuse: "shared_result",
-};
-const exclusive: SpeculativeExecutionRoute = {
-	...shared,
-	isolation: "workspace_branch",
-	reuse: "exclusive_branch",
-};
+const shared: SpeculativeExecutionRoute = { backend: "memory", fingerprint: "memory", scope: "fallback", isolation: "resource_snapshot", reuse: "shared_result" };
+const exclusive: SpeculativeExecutionRoute = { ...shared, isolation: "workspace_branch", reuse: "exclusive_branch" };
 
 function capturedText(output: string, readCurrent: () => Promise<string>): WorldBranch<string> {
 	return {
-		backend: shared.backend,
-		output,
-		resources: [],
-		capturedBytes: Buffer.byteLength(output),
-		executionMetrics: {},
+		backend: shared.backend, output, resources: [], capturedBytes: Buffer.byteLength(output), executionMetrics: {},
 		compatibility: { status: "compatible", backend: shared.backend, executionFingerprint: shared.fingerprint },
 		validate: async () => (await readCurrent()) === output
 			? { status: "valid", metrics: zeroValidationMetrics() }
 			: { status: "stale", cause: cause("freshness", "changed"), metrics: zeroValidationMetrics() },
-		commit: async () => output,
-		dispose() {},
+		commit: async () => output, dispose() {},
 	};
 }
 
@@ -129,14 +114,8 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 		const first = session.speculate(read("A"));
 		const second = session.speculate(read("A"));
 		await gate.entered;
-		expect(await session.speculate(read("B")).completion).toMatchObject({
-			status: "rejected",
-			reason: "concurrency_limit",
-		});
-		expect(await session.speculate(read("dependent"), { after: first.runID }).completion).toMatchObject({
-			status: "rejected",
-			reason: "concurrency_limit",
-		});
+		expect(await session.speculate(read("B")).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
+		expect(await session.speculate(read("dependent"), { after: first.runID }).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
 		session.release(first.runID);
 		session.release(first.runID);
 		expect(await first.completion).toMatchObject({ status: "cancelled" });
@@ -148,15 +127,8 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 		expect(produced).toMatchObject({ served: true, reuseKind: "exact", output: "original" });
 		session.release(second.runID);
 		for (let i = 0; i < 12; i++) await session.execute(read(String(i)));
-		expect(await session.execute(read("A"))).toMatchObject({
-			served: true,
-			producerRunID: produced.producerRunID,
-		});
-		expect(await session.speculate(read("B")).completion).toMatchObject({
-			status: "completed",
-			served: true,
-			reuseKind: "exact",
-		});
+		expect(await session.execute(read("A"))).toMatchObject({ served: true, producerRunID: produced.producerRunID });
+		expect(await session.speculate(read("B")).completion).toMatchObject({ status: "completed", served: true, reuseKind: "exact" });
 		const authoritative = session.execute(read("actor-first"));
 		await captureGate.entered;
 		const secondActor = session.execute(read("actor-first"));
@@ -167,19 +139,11 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 		expect(await authoritative).toMatchObject({ served: false });
 		expect(await secondActor).toMatchObject({ served: true, reuseKind: "exact" });
 		expect(native.mock.calls.filter(([call]) => call.input.path === "actor-first")).toHaveLength(1);
-		expect(await follower.completion).toMatchObject({
-			status: "completed",
-			served: true,
-			reuseKind: "exact",
-		});
+		expect(await follower.completion).toMatchObject({ status: "completed", served: true, reuseKind: "exact" });
 		expect(forks).toBe(1);
 		await writeFile(path.join(cwd, "A"), "changed");
 		expect(await session.execute(read("A"))).toMatchObject({ served: false, output: "changed" });
-		expect(await session.speculate(read("A")).completion).toMatchObject({
-			status: "completed",
-			served: true,
-			output: "changed",
-		});
+		expect(await session.speculate(read("A")).completion).toMatchObject({ status: "completed", served: true, output: "changed" });
 	} finally {
 		gate.release();
 		captureGate.release();
@@ -477,18 +441,9 @@ const okCompletion = (runID: string, text = "ok"): RunCompletion<ToolSettlement>
 });
 
 test.each([true, false])("credits two exact predictions by the returned producer (merged: %s)", async (merged) => {
-	const finished = Promise.withResolvers<void>();
-	const actorWaiting = Promise.withResolvers<void>();
-	const bothIssued = Promise.withResolvers<void>();
-	const aliasReceipt = Promise.withResolvers<void>();
-	const credited = Promise.withResolvers<void>();
+	const [finished, actorWaiting, bothIssued, aliasReceipt, credited] = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
 	const feedback: Array<[string, string, boolean]> = [];
-	const value = {
-		output: output("file"),
-		toolExecution: interval(),
-		producerRunID: "run-1",
-		reuseKind: "exact" as const,
-	};
+	const value = { output: output("file"), toolExecution: interval(), producerRunID: "run-1", reuseKind: "exact" as const };
 	let handles = 0;
 	const session: ExecutionSession<ToolSettlement> = {
 		speculate() {
@@ -498,29 +453,18 @@ test.each([true, false])("credits two exact predictions by the returned producer
 				runID: "run-" + handles,
 				completion: finished.promise.then(async () => {
 					if (second) await aliasReceipt.promise;
-					const producerRunID = second && !merged ? "run-2" : value.producerRunID;
-					return { ...value, status: "completed", served: second && merged, producerRunID };
+					return { ...value, status: "completed", served: second && merged, producerRunID: second && !merged ? "run-2" : value.producerRunID };
 				}),
 			};
 		},
-		async execute() {
-			actorWaiting.resolve();
-			await finished.promise;
-			return { ...value, served: true };
-		},
-		release() {},
-		async flush() {},
-		async close() {},
+		async execute() { actorWaiting.resolve(); await finished.promise; return { ...value, served: true }; },
+		release() {}, async flush() {}, async close() {},
 	};
 	const fork = createActorForkPlanSource();
 	const host = systemHost("/virtual", [createReadTool("/virtual")], {
-		executionSession: session,
-		actorForkPlanSource: fork,
+		executionSession: session, actorForkPlanSource: fork,
 		getSettings: () => ({
-			enabled: true,
-			drafterEnabled: true,
-			candidateLimit: 1,
-			drafterMaxDepth: 0,
+			enabled: true, drafterEnabled: true, candidateLimit: 1, drafterMaxDepth: 0,
 			selfSpeculation: { enabled: true, forkEnabled: true, forkActionEnabled: true, forkTransport: "sidecar" },
 		}),
 		complete: async () => toolUse("read", { path: "same" }),
@@ -536,9 +480,7 @@ test.each([true, false])("credits two exact predictions by the returned producer
 	try {
 		fork.startTurn("turn");
 		await host.start("turn");
-		fork.publish("turn", [
-			{ id: "peer", calls: [{ id: "forked", index: 0, tool: "read", input: { path: "same" } }] },
-		]);
+		fork.publish("turn", [{ id: "peer", calls: [{ id: "forked", index: 0, tool: "read", input: { path: "same" } }] }]);
 		await bothIssued.promise;
 		const actor = host.execute("read", { path: "same" });
 		await actorWaiting.promise;
@@ -738,45 +680,24 @@ test("issues both Drafter calls before a slow scope reply and continues from the
 });
 
 test("a five-method session drives all call generators and streaming preview, including Drafter correction", async () => {
-	const calls = new Map<string, string>();
-	const releases = new Set<string>();
+	const calls = new Map<string, string>(), releases = new Set<string>();
 	const root = Promise.withResolvers<RunCompletion<ToolSettlement>>();
 	const session: ExecutionSession<ToolSettlement> = {
 		speculate(call, opts = {}) {
 			expect(Object.keys(call).sort()).toEqual(["id", "input", "tool"]);
 			expect(Object.keys(opts).every((k) => k === "after" || k === "signal")).toBe(true);
-			const name = String(call.input.path);
-			const runID = "r" + calls.size;
+			const name = String(call.input.path), runID = "r" + calls.size;
 			calls.set(runID, name);
-			return {
-				runID,
-				completion:
-					name === "root"
-						? root.promise
-						: Promise.resolve(okCompletion(runID, name)),
-			};
+			return { runID, completion: name === "root" ? root.promise : Promise.resolve(okCompletion(runID, name)) };
 		},
 		execute: vi.fn(async (call) => ({
-			output: output(String(call.input.path)),
-			served: true,
-			reuseKind: "exact" as const,
-			producerRunID: [...calls].find(([, path]) => path === call.input.path)?.[0],
-			toolExecution: interval(),
+			output: output(String(call.input.path)), served: true, reuseKind: "exact" as const,
+			producerRunID: [...calls].find(([, p]) => p === call.input.path)?.[0], toolExecution: interval(),
 		})),
-		release: (id) => {
-			releases.add(id);
-		},
-		flush: vi.fn(async () => {}),
-		close: vi.fn(async () => {}),
+		release: (id) => { releases.add(id); }, flush: vi.fn(async () => {}), close: vi.fn(async () => {}),
 	};
 	const fork = createActorForkPlanSource();
-	const policy = {
-		...PATTERN_AWARE_DEFAULTS,
-		enabled: true,
-		maxFutureGap: 0,
-		maxContextLength: 1,
-		multiStepEnabled: false,
-	};
+	const policy = { ...PATTERN_AWARE_DEFAULTS, enabled: true, maxFutureGap: 0, maxContextLength: 1, multiStepEnabled: false };
 	const store = new PatternAwareStore(policy);
 	for (let i = 0; i < 8; i++) {
 		const fact = { sessionID: String(i), turnID: "learn", durationMs: 1, outcome: "success" as const };
@@ -784,66 +705,35 @@ test("a five-method session drives all call generators and streaming preview, in
 		store.observe({ ...fact, tool: "read", input: { path: i + ".txt" } });
 		store.finishSession(String(i));
 	}
-	store.observe({
-		sessionID: "live",
-		turnID: "previous",
-		tool: "catalog",
-		input: {},
-		durationMs: 1,
-		outcome: "success",
-		outputPaths: ["learned.txt"],
-	});
+	store.observe({ sessionID: "live", turnID: "previous", tool: "catalog", input: {}, durationMs: 1, outcome: "success", outputPaths: ["learned.txt"] });
 	const credit = vi.spyOn(store, "settled");
 	const host = systemHost("/virtual", [createReadTool("/virtual")], {
-		executionSession: session,
-		patternStore: store,
-		actorForkPlanSource: fork,
+		executionSession: session, patternStore: store, actorForkPlanSource: fork,
 		getSettings: () => ({
-			enabled: true,
-			drafterEnabled: true,
-			candidateLimit: 1,
-			drafterMaxDepth: 1,
-			patternAware: policy,
-			selfSpeculation: {
-				enabled: true,
-				forkEnabled: true,
-				forkActionEnabled: true,
-				forkTransport: "sidecar",
-			},
+			enabled: true, drafterEnabled: true, candidateLimit: 1, drafterMaxDepth: 1, patternAware: policy,
+			selfSpeculation: { enabled: true, forkEnabled: true, forkActionEnabled: true, forkTransport: "sidecar" },
 		}),
 		complete: async (_model, context) => {
 			if (context.tools?.[0]?.name === "speculative_observations")
-				return toolUse("speculative_observations", {
-					results: [{ callID: "r", isError: false, content: [fauxText("guess")] }],
-				});
+				return toolUse("speculative_observations", { results: [{ callID: "r", isError: false, content: [fauxText("guess")] }] });
 			const fact = context.messages.findLast((m) => m.role === "toolResult");
 			if (!fact) return toolUse("read", { path: "root" }, { id: "r" });
 			if (fact.role !== "toolResult" || fact.toolCallId !== "r") return fauxAssistantMessage("done");
-			return toolUse("read", {
-				path: fact.content[0]?.type === "text" && fact.content[0].text === "guess" ? "wrong" : "correct",
-			});
+			return toolUse("read", { path: fact.content[0]?.type === "text" && fact.content[0].text === "guess" ? "wrong" : "correct" });
 		},
 	}, {}, "live");
 	try {
 		fork.startTurn("turn");
 		await host.start("turn");
-		fork.publish("turn", [
-			{ id: "fork", calls: [{ id: "forked", index: 0, tool: "read", input: { path: "sidecar" } }] },
-		]);
+		fork.publish("turn", [{ id: "fork", calls: [{ id: "forked", index: 0, tool: "read", input: { path: "sidecar" } }] }]);
 		await host.preview("read", { path: "stream" });
-		await expect
-			.poll(() => [...calls.values()])
-			.toEqual(expect.arrayContaining(["wrong", "sidecar", "stream", "learned.txt"]));
+		await expect.poll(() => [...calls.values()]).toEqual(expect.arrayContaining(["wrong", "sidecar", "stream", "learned.txt"]));
 		const rootID = [...calls].find(([, p]) => p === "root")![0];
 		root.resolve(okCompletion(rootID, "actual"));
 		await expect.poll(() => [...calls.values()]).toContain("correct");
 		expect(releases.has([...calls].find(([, p]) => p === "wrong")![0])).toBe(true);
 		await host.execute("read", { path: "learned.txt" });
-		expect(credit).toHaveBeenCalledWith(
-			expect.any(String),
-			expect.objectContaining({ match: expect.objectContaining({ matched: true }) }),
-			true,
-		);
+		expect(credit).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ match: expect.objectContaining({ matched: true }) }), true);
 		expect(host.drafter.observations).toEqual({ forecasted: 1, compared: 1, matched: 0 });
 	} finally {
 		root.resolve({ status: "cancelled", reason: "closed" });

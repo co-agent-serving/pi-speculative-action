@@ -3483,15 +3483,27 @@ async function preserveSnapshotMetadata(
 			else directoryModes.set(depth, [[target, source, current]]);
 		} else nonDirectories.push([target, source, current]);
 	}
+	const dirtyTimes: [string, bigint][] = [];
 	const applyMetaSync = ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
 		if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
 			chmodSync(target, Number(source.mode & 4095n));
-		(source.isSymbolicLink() ? lutimesSync : utimesSync)(target, source.atime, source.mtime);
+		if (current.atimeNs !== source.atimeNs || current.mtimeNs !== source.mtimeNs) {
+			(source.isSymbolicLink() ? lutimesSync : utimesSync)(
+				target,
+				Number(source.atimeNs) / 1e9,
+				Number(source.mtimeNs) / 1e9,
+			);
+			dirtyTimes.push([target, source.mtimeNs]);
+		}
 	};
 	const applyMetaAsync = async ([target, source, current]: [string, BigIntStats, BigIntStats]) => {
 		if (!source.isSymbolicLink() && (current.mode & 4095n) !== (source.mode & 4095n))
 			await chmod(target, Number(source.mode & 4095n));
-		if (!source.isSymbolicLink()) await utimes(target, source.atime, source.mtime);
+		if (current.atimeNs !== source.atimeNs || current.mtimeNs !== source.mtimeNs) {
+			if (!source.isSymbolicLink())
+				await utimes(target, Number(source.atimeNs) / 1e9, Number(source.mtimeNs) / 1e9);
+			dirtyTimes.push([target, source.mtimeNs]);
+		}
 	};
 	await runItems(nonDirectories, applyMetaSync, applyMetaAsync);
 	// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
@@ -3500,7 +3512,7 @@ async function preserveSnapshotMetadata(
 		await runItems(level, applyMetaSync, applyMetaAsync);
 	}
 	signal?.throwIfAborted();
-	await restoreModifiedTimes(translated.map(([target, source]) => [target, String(source.mtimeNs)]));
+	if (dirtyTimes.length) await restoreModifiedTimes(dirtyTimes);
 	signal?.throwIfAborted();
 	let rows: [BigIntStats, BigIntStats, number][];
 	let pinnedByResource: Map<string, BigIntStats> | undefined;
@@ -4627,27 +4639,37 @@ export async function createParentDirectories(
  * microseconds, so Linux uses the shared native binding or coreutils; elsewhere a file keeps its commit's time. */
 const nativeRestoreTimeBuffer = Buffer.allocUnsafe(8192);
 export async function restoreModifiedTimes(
-	files: readonly (readonly [target: string, modified: string | undefined])[],
+	files: readonly (readonly [target: string, modified: bigint | string | undefined])[],
 ): Promise<void> {
-	const times = files.flatMap(([target, modified]) =>
-		/^\d+$/.test(modified ?? "")
-			? [[modified!.padStart(10, "0").slice(0, -9), modified!.slice(-9).padStart(9, "0"), target]]
-			: [],
-	);
-	const pairs = times.flatMap(([seconds, nanoseconds, target]) => {
-		if (!nativeFilesystem) return [`@${seconds}.${nanoseconds}`, target!];
-		const pathBytes = Buffer.byteLength(target!);
-		const record =
-			16 + pathBytes + 1 <= nativeRestoreTimeBuffer.length
-				? nativeRestoreTimeBuffer.subarray(0, 16 + pathBytes + 1)
-				: Buffer.allocUnsafe(16 + pathBytes + 1);
-		record.writeBigInt64LE(BigInt(seconds!), 0);
-		record.writeBigInt64LE(BigInt(nanoseconds!), 8);
-		record.write(target!, 16, pathBytes, "utf8");
-		record[16 + pathBytes] = 0;
-		if (nativeFilesystem(-3, record) !== 0) throw new Error(`could not restore modification time: ${target}`);
-		return [];
-	});
+	const pairs: string[] = [];
+	for (const [target, modified] of files) {
+		let sec: bigint;
+		let nsec: bigint;
+		if (typeof modified === "bigint") {
+			if (modified < 0n) continue;
+			sec = modified / 1_000_000_000n;
+			nsec = modified % 1_000_000_000n;
+		} else if (modified && /^\d+$/.test(modified)) {
+			const ns = BigInt(modified);
+			sec = ns / 1_000_000_000n;
+			nsec = ns % 1_000_000_000n;
+		} else continue;
+		if (nativeFilesystem) {
+			const pathBytes = Buffer.byteLength(target);
+			const total = 17 + pathBytes;
+			const record =
+				total <= nativeRestoreTimeBuffer.length
+					? nativeRestoreTimeBuffer.subarray(0, total)
+					: Buffer.allocUnsafe(total);
+			record.writeBigInt64LE(sec, 0);
+			record.writeBigInt64LE(nsec, 8);
+			record.write(target, 16, pathBytes, "utf8");
+			record[16 + pathBytes] = 0;
+			if (nativeFilesystem(-3, record) !== 0) throw new Error(`could not restore modification time: ${target}`);
+		} else {
+			pairs.push(`@${sec}.${String(nsec).padStart(9, "0")}`, target);
+		}
+	}
 	for (
 		let start = 0;
 		process.platform === "linux" && start < pairs.length;

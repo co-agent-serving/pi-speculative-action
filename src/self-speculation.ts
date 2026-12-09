@@ -804,41 +804,52 @@ export class SelfSpeculationCoordinator {
 		const reuseCachedContext =
 			reusePrewarmed ||
 			(probe.attempt > 1 && state.forkContextCached === true && served?.cachedContext === true);
-		const forkContext = reuseCachedContext
-			? {}
-			: state.providerPayload !== undefined
+		const fullContext = () =>
+			state.providerPayload !== undefined
 				? { provider_payload: state.providerPayload }
 				: (state.context ??= contextPayload(state.actorContext));
+		const isPrewarmMiss = (error: unknown) =>
+			error instanceof ControlPlaneHttpError &&
+			error.status === 422 &&
+			!/no complete tool call/i.test(error.detail ?? "");
+		const sendFork = (ctx: Record<string, unknown>, prewarmWait: boolean) =>
+			this.post(
+				settings.forkPath,
+				{
+					request_id: state.requestID,
+					model: modelPayload(state.model),
+					context: ctx,
+					snapshot: {
+						attempt: probe.attempt,
+						generated_text: probe.generatedText,
+						content: probe.content,
+						reasoning: probe.reasoning,
+						chunk_count: probe.outputChunks,
+						output_chunk_count: probe.outputChunks,
+					},
+					options: {
+						...forkPayload(settings),
+						...(prewarmWait ? { prewarm_wait_ms: Math.min(3500, settings.timeoutMs) } : {}),
+					},
+				},
+				settings,
+				signal,
+				prewarmWait ? isPrewarmMiss : undefined,
+			);
+		const prewarmFirst = reusePrewarmed && !state.forkContextCached;
 		const task = (
 			settings.forkTransport === "drafter"
 				? this.draftedFork(state, probe, signal)
-				: this.post(
-						settings.forkPath,
-						{
-							request_id: state.requestID,
-							model: modelPayload(state.model),
-							context: forkContext,
-							snapshot: {
-								attempt: probe.attempt,
-								generated_text: probe.generatedText,
-								content: probe.content,
-								reasoning: probe.reasoning,
-								chunk_count: probe.outputChunks,
-								output_chunk_count: probe.outputChunks,
-							},
-							options: {
-								...forkPayload(settings),
-								...(reusePrewarmed && !state.forkContextCached
-									? { prewarm_wait_ms: Math.min(3500, settings.timeoutMs) }
-									: {}),
-							},
-						},
-						settings,
-						signal,
-					).then((receipt) => {
-						state.forkContextCached = true;
-						return this.recordReceipt(receipt, state, true);
-					})
+				: sendFork(reuseCachedContext ? {} : fullContext(), prewarmFirst)
+						.catch((error: unknown) => {
+							if (!prewarmFirst || !isPrewarmMiss(error) || signal?.aborted) throw error;
+							state.forkContextPrewarmFallback = true;
+							return sendFork(fullContext(), false);
+						})
+						.then((receipt) => {
+							state.forkContextCached = true;
+							return this.recordReceipt(receipt, state, true);
+						})
 		)
 			.then((outcome) => {
 				if (this.active !== state || state.forkTask !== task) return;
@@ -1248,6 +1259,7 @@ export class SelfSpeculationCoordinator {
 		payload: Readonly<Record<string, unknown>>,
 		settings: SelfSpeculationSettings = this.settings(),
 		externalSignal?: AbortSignal,
+		ignoreFailure?: (error: unknown) => boolean,
 	): Promise<unknown> {
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), settings.timeoutMs);
@@ -1270,7 +1282,11 @@ export class SelfSpeculationCoordinator {
 			}
 			return response.status === 204 ? undefined : await response.json().catch(() => undefined);
 		} catch (error) {
-			if (!externalSignal?.aborted && !(error instanceof ControlPlaneHttpError && error.status === 409)) {
+			if (
+				!externalSignal?.aborted &&
+				!(error instanceof ControlPlaneHttpError && error.status === 409) &&
+				!ignoreFailure?.(error)
+			) {
 				this.counters.failures++;
 				this.lastFailure = errorMessage(error);
 			}
