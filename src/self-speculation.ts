@@ -344,7 +344,10 @@ export class ActorForkPlanSource {
 		}
 		const reserveLate =
 			pending.schedule.maxAttempts >= 6 && pending.attempts >= pending.schedule.maxAttempts - 2;
-		const backoff = reserveLate ? 16 : pending.attempts < 4 ? Math.min(4, 2 ** pending.attempts) : 8;
+		const deferredStart = (pending.schedule.initialStreamUpdates ?? 0) >= 24;
+		const backoff = deferredStart
+			? (reserveLate ? 8 : Math.min(4, 2 ** pending.attempts))
+			: (reserveLate ? 16 : pending.attempts < 4 ? Math.min(4, 2 ** pending.attempts) : 8);
 		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates * backoff;
 		pending.attempts++;
 		return {
@@ -609,10 +612,10 @@ export class SelfSpeculationCoordinator {
 			options.actorForkPlanSource ??
 			createActorForkPlanSource(() => {
 				const settings = this.active?.settings ?? this.settings();
-				// When an external Drafter already covers t=0, wait for Actor thinking chunks before forking.
+				// When an external Drafter already covers t=0, defer first fork past opening preamble into real CoT.
 				const initialStreamUpdates =
 					settings.forkInitialStreamUpdates === 0 && this.drafterActive?.()
-						? Math.max(12, settings.forkRetryStreamUpdates)
+						? Math.max(36, settings.forkRetryStreamUpdates * 3)
 						: settings.forkInitialStreamUpdates;
 				return {
 					maxAttempts: settings.forkMaxAttempts,

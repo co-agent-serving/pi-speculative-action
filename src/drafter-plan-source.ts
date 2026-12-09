@@ -426,10 +426,16 @@ export function createDrafterPlanSource(
 						const canForecast =
 							pending.length > 0 &&
 							tState.continuations < maxContinuations &&
-							pending.every((m) => probability(obsCalibration.get(latencyKey(batch, m.call.name))) >= 0.25);
+							pending.every((m) => probability(obsCalibration.get(latencyKey(batch, m.call.name))) > 0.25);
 						if (canForecast) {
 							const stopForecast = new AbortController();
-							void actual.then(() => stopForecast.abort(new SourceRequestSuppressed({ stage: "source", code: "actual_result_ready" })));
+							void actual.then(() => {
+								if (!forecasted && !stopForecast.signal.aborted) {
+									for (const m of pending)
+										observe(obsCalibration.getOrCreate(latencyKey(batch, m.call.name), () => []), 0);
+									stopForecast.abort(new SourceRequestSuppressed({ stage: "source", code: "actual_result_ready" }));
+								}
+							});
 							await turn.request(
 								"drafter",
 								"observation",

@@ -900,14 +900,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
 					const expectedMs =
 						this.observedDurations.get(key.hash) ?? this.observedDurations.get("tool:" + call.tool) ?? 0;
-					const maxWaitMs =
-						headStartMs >= 200 &&
-						runtimeCfg.exclusiveJoinWaitMaxMs >= 1000 &&
-						expectedMs > runtimeCfg.exclusiveJoinWaitMaxMs
+					const canExtend = runtimeCfg.exclusiveJoinWaitMaxMs >= 1000;
+					const headStartCap = canExtend && headStartMs >= 400 ? Math.min(5000, Math.round(headStartMs * 4)) : 0;
+					const observedCap =
+						canExtend && headStartMs >= 200 && expectedMs > runtimeCfg.exclusiveJoinWaitMaxMs
 							? Math.min(8000, Math.round(expectedMs * 1.25))
-							: runtimeCfg.exclusiveJoinWaitMaxMs;
+							: 0;
+					const maxWaitMs = Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, headStartCap, observedCap);
 					const desired =
-						headStartMs >= 200 && runtimeCfg.exclusiveJoinWaitMaxMs >= 1000
+						headStartMs >= 200 && canExtend
 							? Math.max(scaled, Math.round(expectedMs))
 							: scaled;
 					const budget = maxWaitMs > 0 ? Math.min(maxWaitMs, desired) : desired;
@@ -1199,10 +1200,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					return selected;
 				}
 				const opening = this.capturing.get(key.key);
+				const fastTool = (this.observedDurations.get("tool:" + call.tool) ?? Infinity) < 25;
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
 					if (item.abortUnadoptable) item.abortUnadoptable();
-					else admissions.push(item.promise);
+					else if (!fastTool) admissions.push(item.promise);
 				}
 				if (opening) admissions.push(opening);
 				if (admissions.length) {
