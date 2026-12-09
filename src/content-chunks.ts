@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { serialize } from "node:v8";
 import type { FileHandle } from "node:fs/promises";
 import { DEFAULT_SPECULATIVE_CONFIG, speculativeConfig } from "./config-schema.ts";
 import type { StableFilesystemCapture } from "./filesystem-evidence.ts";
@@ -214,7 +213,9 @@ export class ChunkedContent {
 		return this.manifest.size;
 	}
 	get memoryBytes(): number {
-		return serialize(this.manifest).byteLength;
+		let bytes = 160;
+		for (const ref of this.manifest.chunks) bytes += ref ? 112 : 4;
+		return bytes;
 	}
 	read(maxBytes?: number): Promise<Buffer> {
 		return this.pool.read(this.manifest, maxBytes);

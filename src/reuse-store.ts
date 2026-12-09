@@ -331,11 +331,9 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		return this.storedBytes;
 	}
 	get memoryBytes(): number {
-		return [...this.values.values()].reduce(
-			(sum, { reference, image, owners }) =>
-				sum + serialize({ reference, owners }).byteLength + (image?.length ?? 0),
-			0,
-		);
+		let sum = 0;
+		for (const { image } of this.values.values()) sum += 128 + (image?.length ?? 0);
+		return sum;
 	}
 	has(reference: ArtifactReference): boolean {
 		return this.values.get(reference.digest)?.reference.size === reference.size;
@@ -1909,20 +1907,49 @@ async function publishImmutable(
 		if (!renamed) await rm(temporary, { force: true });
 	}
 }
-const DECODED_CERT_CACHE_MAX_ENTRIES = 128;
-const DECODED_CERT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
-const decodedCertificateCache = new Map<
-	string,
-	{
-		readonly cert: ProcessProvenanceCertificate;
-		readonly maxManifestChunks: number;
-		readonly bytes: number;
+class LruByteCache<V> {
+	private readonly map = new Map<string, { readonly value: V; readonly bytes: number }>();
+	private bytes = 0;
+	private readonly maxEntries: number;
+	private readonly maxBytes: number;
+	constructor(maxEntries: number, maxBytes: number) {
+		this.maxEntries = maxEntries;
+		this.maxBytes = maxBytes;
 	}
->();
-let decodedCertificateCacheBytes = 0;
+	get(key: string): V | undefined {
+		const entry = this.map.get(key);
+		if (!entry) return undefined;
+		this.map.delete(key);
+		this.map.set(key, entry);
+		return entry.value;
+	}
+	set(key: string, value: V, bytes: number): void {
+		if (bytes > this.maxBytes / 2 || this.map.has(key)) return;
+		while (this.map.size >= this.maxEntries || this.bytes + bytes > this.maxBytes) {
+			const oldest = this.map.entries().next().value;
+			if (!oldest) break;
+			this.map.delete(oldest[0]);
+			this.bytes -= oldest[1].bytes;
+		}
+		this.map.set(key, { value, bytes });
+		this.bytes += bytes;
+	}
+	clear(): void {
+		this.map.clear();
+		this.bytes = 0;
+	}
+}
+const decodedCertificateCache = new LruByteCache<{
+	readonly cert: ProcessProvenanceCertificate;
+	readonly maxManifestChunks: number;
+}>(128, 8 * 1024 * 1024);
+const decodedInputVersionCache = new LruByteCache<{
+	readonly record: StoredInputVersion;
+	readonly byteLength: number;
+}>(256, 8 * 1024 * 1024);
 function clearDecodedCertificateCache(): void {
 	decodedCertificateCache.clear();
-	decodedCertificateCacheBytes = 0;
+	decodedInputVersionCache.clear();
 }
 function certificateMaxManifestChunks(cert: ProcessProvenanceCertificate): number {
 	let max = 0;
@@ -1950,43 +1977,38 @@ function estimateSqliteRowBytes(row: Record<string, SQLOutputValue>): number {
 function decodeCertificate(value: unknown): ProcessProvenanceCertificate | undefined {
 	if (typeof value !== "string") return undefined;
 	const cached = decodedCertificateCache.get(value);
-	if (cached) {
-		if (cached.maxManifestChunks <= speculativeConfig().filesystem.maxManifestChunks) {
-			decodedCertificateCache.delete(value);
-			decodedCertificateCache.set(value, cached);
-			return cached.cert;
-		}
-		return undefined;
-	}
+	if (cached)
+		return cached.maxManifestChunks <= speculativeConfig().filesystem.maxManifestChunks ? cached.cert : undefined;
 	try {
 		const parsed = parseProcessCertificate(JSON.parse(value));
-		if (parsed && value.length <= DECODED_CERT_CACHE_MAX_BYTES / 2) {
-			const entry = {
-				cert: parsed,
-				maxManifestChunks: certificateMaxManifestChunks(parsed),
-				bytes: value.length,
-			};
-			while (
-				decodedCertificateCache.size >= DECODED_CERT_CACHE_MAX_ENTRIES ||
-				decodedCertificateCacheBytes + entry.bytes > DECODED_CERT_CACHE_MAX_BYTES
-			) {
-				const oldest = decodedCertificateCache.entries().next().value;
-				if (!oldest) break;
-				decodedCertificateCache.delete(oldest[0]);
-				decodedCertificateCacheBytes -= oldest[1].bytes;
-			}
-			decodedCertificateCache.set(value, entry);
-			decodedCertificateCacheBytes += entry.bytes;
-		}
+		if (parsed)
+			decodedCertificateCache.set(
+				value,
+				{ cert: parsed, maxManifestChunks: certificateMaxManifestChunks(parsed) },
+				value.length,
+			);
 		return parsed;
 	} catch {
 		return undefined;
 	}
 }
 function decodeInputVersion(value: unknown, writtenID?: Sha256Digest): StoredInputVersion | undefined {
+	if (typeof value !== "string") return undefined;
+	const maxRecordBytes = speculativeConfig().storage.maxRecordBytes;
+	const maxManifestChunks = speculativeConfig().filesystem.maxManifestChunks;
+	const cached = decodedInputVersionCache.get(value);
+	if (cached) {
+		if (
+			cached.byteLength > maxRecordBytes ||
+			cached.record.artifacts.length > maxManifestChunks ||
+			(writtenID !== undefined && cached.record.id !== writtenID)
+		)
+			return undefined;
+		return cached.record;
+	}
 	try {
-		if (typeof value !== "string" || Buffer.byteLength(value) > speculativeConfig().storage.maxRecordBytes)
-			return;
+		const byteLength = Buffer.byteLength(value);
+		if (byteLength > maxRecordBytes) return;
 		const record = JSON.parse(value) as StoredInputVersion;
 		const { id, ...body } = record;
 		if (
@@ -1995,12 +2017,13 @@ function decodeInputVersion(value: unknown, writtenID?: Sha256Digest): StoredInp
 			!isSha256Digest(id) ||
 			(writtenID ?? digestObject(body)) !== id ||
 			!Array.isArray(record.artifacts) ||
-			record.artifacts.length > speculativeConfig().filesystem.maxManifestChunks
+			record.artifacts.length > maxManifestChunks
 		)
 			return;
 		const sizes = new Map<Sha256Digest, number>();
 		for (const reference of record.artifacts) validateArtifact(reference, sizes);
 		if (sizes.size !== record.artifacts.length) return;
+		decodedInputVersionCache.set(value, { record, byteLength }, byteLength);
 		return record;
 	} catch {
 		return undefined;

@@ -810,19 +810,19 @@ export class LinuxProcessReuseBackend {
 				)
 					return execute(request);
 				this.add(undefined, "wholeCommandRequests");
-				let reusableTopLevel:
-					| { readonly prototype: ExecPrototype; readonly scheduling: ProcessSchedulingContext }
-					| undefined;
-				const result = await TimelineInterval.outside(async () => {
-					let committed = false;
-					let plan: Awaited<ReturnType<LinuxProcessReuseBackend["plan"]>>;
-					try {
-						request.signal?.throwIfAborted();
-						const invocation = options.invocation(request);
-						if (!invocation || !(await this.store.mayHaveCertificates(invocation.shell, request.signal)))
-							return;
-						assertInvocationMatches(invocation, request);
-						return await withRetainedFilesystemReadView(async () => {
+				return withRetainedFilesystemReadView(async () => {
+					let reusableTopLevel:
+						| { readonly prototype: ExecPrototype; readonly scheduling: ProcessSchedulingContext }
+						| undefined;
+					const result = await TimelineInterval.outside(async () => {
+						let committed = false;
+						let plan: Awaited<ReturnType<LinuxProcessReuseBackend["plan"]>>;
+						try {
+							request.signal?.throwIfAborted();
+							const invocation = options.invocation(request);
+							if (!invocation || !(await this.store.mayHaveCertificates(invocation.shell, request.signal)))
+								return;
+							assertInvocationMatches(invocation, request);
 							const projection = new ExecutionPathProjection({
 								sourceRoot,
 								workspaceRoot: sourceRoot,
@@ -849,21 +849,21 @@ export class LinuxProcessReuseBackend {
 							this.add(undefined, "wholeCommandReusedProcessMs", replay.observedMs);
 							this.add(undefined, "wholeCommandHits");
 							return { exitCode: replay.exit.kind === "code" ? replay.exit.code : null };
-						});
-					} catch (error) {
-						this.setError(undefined, `actor_replay:${errorMessage(error)}`);
-						if (committed || isPoisonedEffectCommit(error)) throw error;
-					} finally {
-						await plan?.artifacts.dispose();
+						} catch (error) {
+							this.setError(undefined, `actor_replay:${errorMessage(error)}`);
+							if (committed || isPoisonedEffectCommit(error)) throw error;
+						} finally {
+							await plan?.artifacts.dispose();
+						}
+					});
+					if (result) return result;
+					this.add(undefined, "wholeCommandMisses");
+					if (speculativeConfig().processReuse.actorObservationMode === "provenance") {
+						const observed = await this.captureActorExecution(request, options, reusableTopLevel);
+						if (observed) return observed;
 					}
+					return execute(request);
 				});
-				if (result) return result;
-				this.add(undefined, "wholeCommandMisses");
-				if (speculativeConfig().processReuse.actorObservationMode === "provenance") {
-					const observed = await this.captureActorExecution(request, options, reusableTopLevel);
-					if (observed) return observed;
-				}
-				return execute(request);
 			},
 		});
 	}

@@ -262,7 +262,22 @@ class ResourceInputMemory {
 		this.retained += bytes;
 	}
 }
-const observationBytes = (key: string, entry: ResourceObservation) => serialize([key, entry]).byteLength;
+const observationBytes = (key: string, entry: ResourceObservation): number => {
+	let bytes =
+		96 +
+		Buffer.byteLength(key) +
+		Buffer.byteLength(entry.path) +
+		entry.scope.length +
+		Buffer.byteLength(entry.fingerprint) +
+		(entry.stamp ? Buffer.byteLength(entry.stamp) : 0);
+	if (entry.aliases) {
+		for (const alias of entry.aliases) {
+			bytes += 32;
+			for (const p of alias.paths) bytes += Buffer.byteLength(p) + 8;
+		}
+	}
+	return bytes;
+};
 class ResourceObservations extends Map<string, ResourceObservation> {
 	private readonly memory?: ResourceInputMemory;
 	private bytes = 0;
@@ -464,7 +479,11 @@ const preparationMetadataBytes = (
 	key: string,
 	resource: string | undefined,
 	dependencies: Iterable<string>,
-) => serialize([key, resource, [...dependencies]]).byteLength;
+): number => {
+	let bytes = 48 + Buffer.byteLength(key) + (resource ? Buffer.byteLength(resource) : 0);
+	for (const dep of dependencies) bytes += Buffer.byteLength(dep) + 8;
+	return bytes;
+};
 const parsedResourcePayloads = new WeakMap<object, Map<string, PersistentResourcePayload>>();
 function parsePersistentResourcePayload(value: unknown, root: string): PersistentResourcePayload {
 	if (value && typeof value === "object") {
@@ -1005,27 +1024,25 @@ export class ResourceReadView {
 		let retained = redundant && !sameMetadata ? previous! : { ...(redundant ? previous! : entry), metadata };
 
 		const objectBytes = retained.object === undefined ? 0 : (retained.objectBytes ?? 0);
-		const billingMetadata = {
-			type: retained.type,
-			realPath: retained.realPath,
-			dependency: retained.dependency,
-			metadata: retained.metadata?.dependency,
-		};
-		let payload: unknown;
-		let contentBytes = 0;
-		if (retained.type === "file") {
-			payload = retained.version;
-			contentBytes = contentMemory(retained.content);
-		} else if (retained.type === "directory") {
-			payload = retained.entries;
-		} else if (retained.type === "alias") {
-			payload = { target: retained.target, link: retained.link };
-		}
 		let bytes =
+			96 +
 			Buffer.byteLength(key) +
-			serialize({ ...billingMetadata, payload }).byteLength +
-			contentBytes +
+			retained.type.length +
+			(retained.realPath ? Buffer.byteLength(retained.realPath) : 0) +
+			(retained.dependency ? Buffer.byteLength(retained.dependency) : 0) +
+			(retained.metadata?.dependency ? Buffer.byteLength(retained.metadata.dependency) : 0) +
 			objectBytes;
+		if (retained.type === "file") {
+			bytes += contentMemory(retained.content) + (retained.version ? 160 : 0);
+		} else if (retained.type === "directory" && retained.entries) {
+			bytes += 32;
+			for (const name of retained.entries) bytes += Buffer.byteLength(name) + 16;
+		} else if (retained.type === "alias") {
+			bytes +=
+				48 +
+				(retained.target ? Buffer.byteLength(retained.target) : 0) +
+				(retained.link ? Buffer.byteLength(retained.link) : 0);
+		}
 
 		if (
 			retained.object !== undefined &&
@@ -3418,36 +3435,23 @@ export function invalidateResourceInputs(
 	return [...new Set(tokens.flatMap((token) => token.view?.invalidate(dependencies) ?? []))];
 }
 function mergeProofTokens(proofs: Iterable<ResourceVersionToken>): ResourceVersionToken[] {
-	const merged: Array<ResourceVersionToken & { observations: Map<string, ResourceObservation> }> = [];
-	const byOwner = new Map<
-		ResourceVersionManager,
-		Array<ResourceVersionToken & { observations: Map<string, ResourceObservation> }>
-	>();
+	type Bucket = ResourceVersionToken & { observations: Map<string, ResourceObservation> };
+	const merged: Bucket[] = [];
+	const byOwner = new Map<ResourceVersionManager, Bucket[]>();
 	for (const proof of proofs) {
 		if (!proof.observations.size) continue;
 		let buckets = byOwner.get(proof.manager);
 		if (!buckets) byOwner.set(proof.manager, (buckets = []));
-		let target: (ResourceVersionToken & { observations: Map<string, ResourceObservation> }) | undefined;
-		for (const candidate of buckets) {
-			if (
-				candidate.root !== proof.root ||
-				candidate.physicalRoot !== proof.physicalRoot ||
-				candidate.epoch !== proof.epoch
-			)
-				continue;
-			let conflicts = false;
-			for (const [key, obs] of proof.observations) {
-				const existing = candidate.observations.get(key);
-				if (existing && (existing.fingerprint !== obs.fingerprint || existing.stamp !== obs.stamp)) {
-					conflicts = true;
-					break;
-				}
-			}
-			if (!conflicts) {
-				target = candidate;
-				break;
-			}
-		}
+		let target = buckets.find(
+			(c) =>
+				c.root === proof.root &&
+				c.physicalRoot === proof.physicalRoot &&
+				c.epoch === proof.epoch &&
+				![...proof.observations].some(([k, obs]) => {
+					const ex = c.observations.get(k);
+					return ex && (ex.fingerprint !== obs.fingerprint || ex.stamp !== obs.stamp);
+				}),
+		);
 		if (!target) {
 			target = { ...proof, observations: new Map(), view: undefined };
 			buckets.push(target);

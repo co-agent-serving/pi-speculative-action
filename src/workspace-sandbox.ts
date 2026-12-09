@@ -1636,12 +1636,14 @@ export class WorkspaceSandboxService {
 	useContentStore(store: ProvenanceCertificateStore): void {
 		if (!this.storage) this.store = store;
 	}
-	/** Warm the reusable Linux directory watcher ahead of the first speculative sandbox capture. */
-	prewarm(cwd: string): void {
-		if (process.platform !== "linux" || this.lifetime.sealed) return;
-		const sourceRoot = path.resolve(cwd);
+	private getWatcher(sourceRoot: string, replace = false): ResourceVersionManager {
 		const watchKey = filesystemPathKey(sourceRoot);
-		if (this.watchers.has(watchKey)) return;
+		const existing = this.watchers.get(watchKey);
+		if (existing && !replace) return existing;
+		if (existing) {
+			existing.close();
+			this.watchers.delete(watchKey);
+		}
 		const shared = new ResourceVersionManager(sourceRoot);
 		this.watchers.set(watchKey, shared);
 		if (this.watchers.size > 8) {
@@ -1649,6 +1651,15 @@ export class WorkspaceSandboxService {
 			this.watchers.get(oldestKey)?.close();
 			this.watchers.delete(oldestKey);
 		}
+		return shared;
+	}
+	/** Warm the reusable Linux directory watcher ahead of the first speculative sandbox capture. */
+	prewarm(cwd: string): void {
+		if (process.platform !== "linux" || this.lifetime.sealed) return;
+		const sourceRoot = path.resolve(cwd);
+		const watchKey = filesystemPathKey(sourceRoot);
+		if (this.watchers.has(watchKey)) return;
+		const shared = this.getWatcher(sourceRoot);
 		void shared
 			.observeChanges()
 			.then((cursor) => cursor.release())
@@ -2903,30 +2914,14 @@ export class WorkspaceSandboxService {
 			let versions: ResourceVersionManager;
 			let cursor: ResourceVersionToken;
 			if (reuseWatcher) {
-				const watchKey = filesystemPathKey(sourceRoot);
-				let shared = this.watchers.get(watchKey);
-				if (!shared) {
-					shared = new ResourceVersionManager(sourceRoot);
-					this.watchers.set(watchKey, shared);
-					if (this.watchers.size > 8) {
-						const oldestKey = this.watchers.keys().next().value!;
-						this.watchers.get(oldestKey)?.close();
-						this.watchers.delete(oldestKey);
-					}
-				}
-				versions = shared;
+				versions = this.getWatcher(sourceRoot);
 				cursor = await versions.observeChanges().catch(() => {
-					this.watchers.delete(watchKey);
-					versions = new ResourceVersionManager(sourceRoot);
-					this.watchers.set(watchKey, versions);
+					versions = this.getWatcher(sourceRoot, true);
 					return versions.observeChanges();
 				});
 				if (!cursor.watching) {
 					await cursor.release();
-					shared.close();
-					this.watchers.delete(watchKey);
-					versions = new ResourceVersionManager(sourceRoot);
-					this.watchers.set(watchKey, versions);
+					versions = this.getWatcher(sourceRoot, true);
 					cursor = await versions.observeChanges();
 				}
 				leases.adopt(cursor, (item) => item.release());
