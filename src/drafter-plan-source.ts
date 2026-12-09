@@ -347,7 +347,7 @@ export function createDrafterPlanSource(
 					const visible = members.filter((m) => ids.includes(m.call.id));
 					if (!visible.length || visible.some((m) => !m.issued)) continue;
 					const nextPathProb = pathProbability * Math.max(...visible.map((m) => m.stepProb));
-					if (nextPathProb < 0.18) continue;
+					if (nextPathProb < (depth === 0 ? 0.18 : 0.3)) continue;
 					const reconcile = async () => {
 						const actual = Promise.all(visible.map((m) => results[members.indexOf(m)]!));
 						const forecasts = new Map<string, DrafterObservation>();
@@ -360,7 +360,7 @@ export function createDrafterPlanSource(
 										const toolMs = latencies.get(latencyKey(batch, m.call.name));
 										if (toolMs !== undefined && toolMs < modelMs)
 											return Math.min(modelMs, Math.max(toolMs * 1.5, 100));
-										return modelMs > 25 ? Math.min(modelMs * 0.5, 200) : 0;
+										return modelMs > 25 ? Math.min(modelMs, 400) : 0;
 									}),
 								)
 							: 0;
@@ -427,7 +427,7 @@ export function createDrafterPlanSource(
 						const canForecast =
 							pending.length > 0 &&
 							tState.continuations < maxContinuations &&
-							pending.every((m) => probability(obsCalibration.get(latencyKey(batch, m.call.name))) > 0.25);
+							pending.every((m) => probability(obsCalibration.get(latencyKey(batch, m.call.name))) > 0.3);
 						if (canForecast) {
 							const stopForecast = new AbortController();
 							void actual.then(() => {

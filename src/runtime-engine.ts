@@ -888,18 +888,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						entry.preparing && entry.executionReadyAt === undefined
 							? 0
 							: Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
-					if (
-						runtimeCfg.exclusiveJoinWaitMinHeadStartMs > 0 &&
-						headStartMs < runtimeCfg.exclusiveJoinWaitMinHeadStartMs
-					) {
+					const expectedMs =
+						this.observedDurations.get(key.hash) ?? this.observedDurations.get("tool:" + call.tool) ?? 0;
+					const minHeadStart =
+						effect === "workspace_mutation"
+							? 0
+							: expectedMs > 0
+								? Math.min(runtimeCfg.exclusiveJoinWaitMinHeadStartMs, Math.round(expectedMs * 0.25))
+								: runtimeCfg.exclusiveJoinWaitMinHeadStartMs;
+					if (minHeadStart > 0 && headStartMs < minHeadStart) {
 						rejectRunning(cause("control", "join_budget_exceeded"));
 						continue;
 					}
 					const scaled =
 						runtimeCfg.exclusiveJoinWaitBaseMs +
 						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
-					const expectedMs =
-						this.observedDurations.get(key.hash) ?? this.observedDurations.get("tool:" + call.tool) ?? 0;
 					const canExtend = runtimeCfg.exclusiveJoinWaitMaxMs >= 1000 && headStartMs >= 200;
 					const extended = canExtend
 						? Math.max(
@@ -1197,11 +1200,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					return selected;
 				}
 				const opening = this.capturing.get(key.key);
-				const fastTool = (this.observedDurations.get("tool:" + call.tool) ?? Infinity) < 25;
+				const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
+				const skipAdmission =
+					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) < 25 ||
+					(effect === "unbounded" && speculativeConfig().runtime.exclusiveJoinWaitMinHeadStartMs > 0);
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
 					if (item.abortUnadoptable) item.abortUnadoptable();
-					else if (!fastTool) admissions.push(item.promise);
+					else if (!skipAdmission) admissions.push(item.promise);
 				}
 				if (opening) admissions.push(opening);
 				if (admissions.length) {

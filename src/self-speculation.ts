@@ -637,7 +637,7 @@ export class SelfSpeculationCoordinator {
 				return {
 					maxAttempts: externalDrafter ? Math.min(settings.forkMaxAttempts, 4) : settings.forkMaxAttempts,
 					initialStreamUpdates: externalDrafter
-						? Math.max(24, settings.forkRetryStreamUpdates * 2)
+						? Math.max(16, settings.forkRetryStreamUpdates)
 						: settings.forkInitialStreamUpdates,
 					retryStreamUpdates: settings.forkRetryStreamUpdates,
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,
