@@ -349,16 +349,19 @@ export class PatternAwareStore {
 		}
 
 		// Learn exact and output-path-bound transitions from prior history to each target in the batch.
+		// Deduplicate per target so a single observation never counts multiple times across gaps with identical context.
 		for (const target of added) {
 			if (target.learnTarget === false) continue;
+			const seenExact = new Set<string>();
+			const seenPath = new Set<string>();
 			for (let gap = 0; gap <= maxGap; gap++) {
 				const end = priorLen - gap;
 				if (end <= 0) break;
 				for (let len = 1; len <= Math.min(maxLen, end); len++) {
 					const ctx = history.slice(end - len, end);
 					const ctxKey = this.contextKey(ctx);
-					this.learnExact(ctxKey, len, gap, target);
-					this.learnOutputPath(ctx, ctxKey, len, gap, target);
+					this.learnExact(ctxKey, len, gap, target, seenExact);
+					this.learnOutputPath(ctx, ctxKey, len, gap, target, seenPath);
 				}
 			}
 		}
@@ -480,9 +483,11 @@ export class PatternAwareStore {
 		}
 	}
 
-	private learnExact(ctxKey: string, ctxLen: number, gap: number, target: PatternAwareEvent): void {
+	private learnExact(ctxKey: string, ctxLen: number, gap: number, target: PatternAwareEvent, seen: Set<string>): void {
 		const inputSig = stableValueHash(target.input);
 		const id = `exact:${sha256Digest(`${ctxKey}\0${target.patternIdentity ?? target.tool}\0${inputSig}`).slice(7, 23)}`;
+		if (seen.has(id)) return;
+		seen.add(id);
 		const existing = this.rules.get(id);
 		if (existing) {
 			existing.occurrences++;
@@ -515,6 +520,7 @@ export class PatternAwareStore {
 		ctxLen: number,
 		gap: number,
 		target: PatternAwareEvent,
+		seen: Set<string>,
 	): void {
 		const targetPath = typeof target.input.path === "string" ? target.input.path : undefined;
 		if (!targetPath) return;
@@ -528,6 +534,8 @@ export class PatternAwareStore {
 		}
 		if (matchedOffset === undefined) return;
 		const id = `path:${sha256Digest(`${ctxKey}\0${target.patternIdentity ?? target.tool}\0${matchedOffset}`).slice(7, 23)}`;
+		if (seen.has(id)) return;
+		seen.add(id);
 		const existing = this.rules.get(id);
 		const nonPathKeys = Object.fromEntries(Object.entries(target.input).filter(([k]) => k !== "path"));
 		if (existing) {

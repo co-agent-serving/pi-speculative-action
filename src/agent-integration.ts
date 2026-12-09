@@ -1485,14 +1485,15 @@ function assembleAgentExecutionHost(
 	};
 	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
 		const unbounded = keep.filter((target) => actionSemantics.effect(target) === "unbounded");
-		if (
-			unbounded.length &&
-			!unbounded.every((target) =>
+		const allMatched =
+			!unbounded.length ||
+			unbounded.every((target) =>
 				[...predictions.values()].some((p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target)),
-			)
-		)
-			return;
-		for (const [id, p] of predictions) {
+			);
+		// When the Actor has no exact match, keep at most one running unmatched unbounded candidate for
+		// potential child-process handoff reuse instead of letting multiple stale sandboxes contend for CPU.
+		let retainedUnmatched = allMatched ? 0 : 1;
+		for (const [id, p] of [...predictions.entries()].reverse()) {
 			if (
 				p.state.kind !== "running" ||
 				p.lastDecision > decision ||
@@ -1503,6 +1504,10 @@ function assembleAgentExecutionHost(
 				keep.some((target) => actionKeyMatch(p.key, target))
 			)
 				continue;
+			if (retainedUnmatched > 0) {
+				retainedUnmatched--;
+				continue;
+			}
 			void releaseRun(id);
 		}
 	};

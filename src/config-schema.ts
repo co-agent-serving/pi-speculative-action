@@ -71,7 +71,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		requireLogprobs: false,
 	},
 	pattern: {
-		enabled: true,
+		enabled: false,
 		multiStepEnabled: true,
 		maxContextLength: 4,
 		beamWidth: 4,

@@ -7,6 +7,7 @@ import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 
 import {
 	chmod,
 	copyFile,
+	link,
 	lstat,
 	mkdir,
 	mkdtemp,
@@ -2549,8 +2550,12 @@ export class LinuxProcessReuseBackend {
 										.filter((taint) => !accepted.includes(taint)),
 								),
 							];
-							if (session.invocation && earlyBlockingTaints.length > 0)
-								markSessionUnadoptable(session, `taint:${earlyBlockingTaints.join(",")}`);
+							if (earlyBlockingTaints.length > 0) {
+								if (session.invocation)
+									markSessionUnadoptable(session, `taint:${earlyBlockingTaints.join(",")}`);
+								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
+								this.handoffs.complete(weakKey, work);
+							}
 							if (
 								outlet &&
 								!session.adoptable &&
@@ -3288,8 +3293,12 @@ export class LinuxProcessReuseBackend {
 		const dispatcher = path.join(session.processRoot, "routing", "dispatcher");
 		session.signal?.throwIfAborted();
 		await mkdir(path.dirname(dispatcher));
-		await copyFile(ready.dispatcher, dispatcher);
-		await chmod(dispatcher, 0o755);
+		try {
+			await link(ready.dispatcher, dispatcher);
+		} catch {
+			await copyFile(ready.dispatcher, dispatcher);
+			await chmod(dispatcher, 0o755);
+		}
 		return dispatcher;
 	}
 	/** Retain the learned launch authority and the input evidence used for local preparation. */

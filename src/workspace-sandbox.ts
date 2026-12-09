@@ -1570,12 +1570,27 @@ function regularStructureTransitions(
 	return Object.freeze(paths);
 }
 function workspaceAncestors(resource: string): string[] {
+	let normalized = path.normalize(resource);
+	if (normalized.length > 1 && normalized.endsWith(path.sep)) normalized = normalized.slice(0, -1);
+	if (
+		normalized.startsWith("/") ||
+		normalized.startsWith("\\") ||
+		normalized === ".." ||
+		normalized.startsWith(`..${path.sep}`) ||
+		(process.platform === "win32" && /^[a-zA-Z]:/.test(normalized))
+	)
+		throw new Error("workspace ownership path escapes workspace");
+	if (normalized === ".") return [""];
 	const names: string[] = [];
-	for (let current = path.normalize(resource); ; current = path.dirname(current)) {
-		if (path.parse(current).root || current === "..")
-			throw new Error("workspace ownership path escapes workspace");
-		names.push(current === "." ? "" : current);
-		if (current === ".") return names;
+	let end = normalized.length;
+	for (;;) {
+		names.push(normalized.slice(0, end));
+		const slashIdx = normalized.lastIndexOf(path.sep, end - 1);
+		if (slashIdx < 0) {
+			names.push("");
+			return names;
+		}
+		end = slashIdx;
 	}
 }
 function sameWorkspaceChangeSnapshot(

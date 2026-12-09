@@ -51,8 +51,8 @@ import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-l
 import { TimelineInterval } from "./task-timing.ts";
 import { directoryEntriesDigest } from "./workspace-sandbox.ts";
 const HANDOFF_JOIN_POLICY = Object.freeze({
-	headStartBreakevenMultiplier: 4,
-	maxWaitMultiplier: 4,
+	headStartBreakevenMultiplier: 2,
+	maxWaitMultiplier: 2,
 });
 export interface ProvenanceValidationContext {
 	readonly signal?: AbortSignal;
