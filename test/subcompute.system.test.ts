@@ -60,78 +60,39 @@ test("the Actor reuses equivalent tool registrations and isolates changed tool c
 });
 
 test("public tool calls share binary steps across processes, languages and host restarts", async () => {
-	const cwd = await directories.create();
-	const storeRoot = await directories.create();
+	const cwd = await directories.create(), storeRoot = await directories.create();
 	await writeFile(path.join(cwd, "input.bin"), Buffer.from([0, 255, 12, 72]));
 	let tsBuilds = 0;
 	const inProcess = () => defineSpeculativeTool({
-		name: "typescript_transform",
-		label: "TypeScript transform",
-		description: "Share the declared transform",
-		parameters: Type.Object({ mode: Type.String() }),
-		effect: "actor",
-		steps: {},
+		name: "typescript_transform", label: "TypeScript transform", description: "Share the declared transform",
+		parameters: Type.Object({ mode: Type.String() }), effect: "actor", steps: {},
 		execute: async ({ computeStep }, args) => {
-			const value = await computeStep(
-				{
-					namespace: "cross-language.reverse",
-					key: "shared",
-					inputResources: [{ path: "input.bin", scope: "content" }],
-					envKeys: ["TRANSFORM_MODE"],
-					environment: { TRANSFORM_MODE: args.mode },
-				},
-				async (view) => {
-					tsBuilds++;
-					return Buffer.from(await view.readFile(path.join(cwd, "input.bin"))).reverse();
-				},
-			);
-			return {
-				content: [],
-				details: { encoding: "base64", value: value.toString("base64") },
-			};
+			const value = await computeStep({
+				namespace: "cross-language.reverse", key: "shared",
+				inputResources: [{ path: "input.bin", scope: "content" }],
+				envKeys: ["TRANSFORM_MODE"], environment: { TRANSFORM_MODE: args.mode },
+			}, async (view) => { tsBuilds++; return Buffer.from(await view.readFile(path.join(cwd, "input.bin"))).reverse(); });
+			return { content: [], details: { encoding: "base64", value: value.toString("base64") } };
 		},
 	});
 	const tool = {
-		name: "external_transform",
-		label: "External transform",
-		description: "Run an explicit external step",
+		name: "external_transform", label: "External transform", description: "Run an explicit external step",
 		parameters: Type.Object({ language: Type.String(), mode: Type.String() }),
 		execute: async (_id: string, args: unknown) => {
-			const input = args as { language: string; mode: string };
-			const environment = await subcomputeEnvironment();
-			const program =
-				input.language === "python"
-					? process.platform === "win32"
-						? "python"
-						: "python3"
-					: process.execPath;
-			const script = input.language === "python" ? python : javascript;
-			const result = await exec(program, [script], {
-				cwd,
-				env: { ...process.env, ...environment, TRANSFORM_MODE: input.mode },
-				timeout: 15000,
+			const { language, mode } = args as { language: string; mode: string };
+			const program = language === "python" ? (process.platform === "win32" ? "python" : "python3") : process.execPath;
+			const result = await exec(program, [language === "python" ? python : javascript], {
+				cwd, env: { ...process.env, ...(await subcomputeEnvironment()), TRANSFORM_MODE: mode }, timeout: 15000,
 			});
-			return {
-				content: [{ type: "text" as const, text: result.stdout }],
-				details: JSON.parse(result.stdout),
-			};
+			return { content: [{ type: "text" as const, text: result.stdout }], details: JSON.parse(result.stdout) };
 		},
 	};
 	const toolName = inProcess().name;
-	const open = () =>
-		systemHost(
-			cwd,
-			[tool, inProcess() as unknown as AgentTool],
-			{
-				executionWorlds: [],
-				resolveInvocation: () => undefined,
-				config: { storage: { root: storeRoot } },
-			},
-			{ enabled: false },
-		);
+	const open = () => systemHost(cwd, [tool, inProcess() as unknown as AgentTool], {
+		executionWorlds: [], resolveInvocation: () => undefined, config: { storage: { root: storeRoot } },
+	}, { enabled: false });
 	let host = open();
-	const run = async (language: "python" | "javascript", mode = "reverse") =>
-		(await host.execute(tool.name, { language, mode })).details;
+	const run = async (language: "python" | "javascript", mode = "reverse") => (await host.execute(tool.name, { language, mode })).details;
 	try {
 		await host.start();
 		const value = { encoding: "base64", value: Buffer.from([72, 12, 255, 0]).toString("base64") };
@@ -159,17 +120,8 @@ test("public tool calls share binary steps across processes, languages and host 
 		await host.execute(toolName, { mode: "typescript-produced" });
 		expect(tsBuilds).toBe(1);
 		expect(await run("python", "typescript-produced")).toMatchObject({ hit: true });
-		const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), {
-			readOnly: true,
-		});
-		try {
-			expect(
-				Number(database.prepare("SELECT COUNT(*) AS count FROM input_versions").get()!.count),
-			).toBeGreaterThan(0);
-		} finally {
-			database.close();
-		}
-	} finally {
-		await host.dispose();
-	}
+		const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), { readOnly: true });
+		try { expect(Number(database.prepare("SELECT COUNT(*) AS count FROM input_versions").get()!.count)).toBeGreaterThan(0); }
+		finally { database.close(); }
+	} finally { await host.dispose(); }
 }, 60000);

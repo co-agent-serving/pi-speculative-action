@@ -59,6 +59,18 @@ interface ResultCacheLimits {
 }
 const inputPartition = (resource: string, descendants = false) =>
 	`inputs:${descendants ? "tree" : "path"}:` + filesystemPathKey(resource);
+const JOIN_WAIT_POLICY = Object.freeze({
+	observedDurationCacheMaxEntries: 128,
+	observedDurationDecayFactor: 0.85,
+	minHeadStartExpectedFraction: 0.25,
+	extensionMinConfiguredMaxMs: 1000,
+	extensionMinHeadStartMs: 200,
+	headStartCapMultiplier: 9,
+	headStartCapMaxMs: 5000,
+	observedCapMultiplier: 1.25,
+	observedCapMaxMs: 8000,
+	fastToolAdmissionSkipMs: 25,
+});
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
 class CandidateStore<Entry extends CandidateStoreEntry> {
@@ -462,12 +474,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const put = (k: string, v: number) => {
 			this.observedDurations.delete(k);
 			this.observedDurations.set(k, v);
-			if (this.observedDurations.size > 128) this.observedDurations.delete(this.observedDurations.keys().next().value!);
+			if (this.observedDurations.size > JOIN_WAIT_POLICY.observedDurationCacheMaxEntries)
+				this.observedDurations.delete(this.observedDurations.keys().next().value!);
 		};
 		if (key) put(key.hash, ms);
 		const tk = "tool:" + tool;
 		const prev = this.observedDurations.get(tk);
-		put(tk, prev === undefined ? ms : Math.max(ms, prev * 0.85));
+		put(tk, prev === undefined ? ms : Math.max(ms, prev * JOIN_WAIT_POLICY.observedDurationDecayFactor));
 	}
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -894,7 +907,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						effect === "workspace_mutation"
 							? 0
 							: expectedMs > 0
-								? Math.min(runtimeCfg.exclusiveJoinWaitMinHeadStartMs, Math.round(expectedMs * 0.25))
+								? Math.min(
+										runtimeCfg.exclusiveJoinWaitMinHeadStartMs,
+										Math.round(expectedMs * JOIN_WAIT_POLICY.minHeadStartExpectedFraction),
+									)
 								: runtimeCfg.exclusiveJoinWaitMinHeadStartMs;
 					if (minHeadStart > 0 && headStartMs < minHeadStart) {
 						rejectRunning(cause("control", "join_budget_exceeded"));
@@ -903,11 +919,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const scaled =
 						runtimeCfg.exclusiveJoinWaitBaseMs +
 						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
-					const canExtend = runtimeCfg.exclusiveJoinWaitMaxMs >= 1000 && headStartMs >= 200;
+					const canExtend =
+						runtimeCfg.exclusiveJoinWaitMaxMs >= JOIN_WAIT_POLICY.extensionMinConfiguredMaxMs &&
+						headStartMs >= JOIN_WAIT_POLICY.extensionMinHeadStartMs;
 					const extended = canExtend
 						? Math.max(
-								Math.min(5000, Math.round(headStartMs * 9)),
-								expectedMs > runtimeCfg.exclusiveJoinWaitMaxMs ? Math.min(8000, Math.round(expectedMs * 1.25)) : 0,
+								Math.min(
+									JOIN_WAIT_POLICY.headStartCapMaxMs,
+									Math.round(headStartMs * JOIN_WAIT_POLICY.headStartCapMultiplier),
+								),
+								expectedMs > runtimeCfg.exclusiveJoinWaitMaxMs
+									? Math.min(
+											JOIN_WAIT_POLICY.observedCapMaxMs,
+											Math.round(expectedMs * JOIN_WAIT_POLICY.observedCapMultiplier),
+										)
+									: 0,
 							)
 						: 0;
 					const maxWaitMs = Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, extended);
@@ -1202,7 +1228,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const opening = this.capturing.get(key.key);
 				const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 				const skipAdmission =
-					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) < 25 ||
+					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) < JOIN_WAIT_POLICY.fastToolAdmissionSkipMs ||
 					(effect === "unbounded" && speculativeConfig().runtime.exclusiveJoinWaitMinHeadStartMs > 0);
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {

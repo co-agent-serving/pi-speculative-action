@@ -453,14 +453,17 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								error.plan.kind === "unrecoverable"
 							)
 								throw error;
-							if (error.plan.kind === "directories" && ++observedRetries <= 2) {
+							if (error.plan.kind === "directories" && ++observedRetries <= PROCESS_PREP_POLICY.maxObservedRetries) {
 								const next = new Map(error.plan.directories);
 								let newDirs = 0;
 								for (const name of next.keys()) {
 									if (!preparation.directories.has(name)) newDirs++;
 								}
 								// A single run discovering many unseeded directories is a broad tree walk: jump directly to full capture.
-								if (newDirs >= 48 || next.size >= 192) {
+								if (
+									newDirs >= PROCESS_PREP_POLICY.fullCaptureNewDirsThreshold ||
+									next.size >= PROCESS_PREP_POLICY.fullCaptureTotalDirsThreshold
+								) {
 									preparation = { kind: "full" };
 								} else {
 									// Promote shallow parents of newly discovered directories to subtrees immediately to avoid multi-hop retries.
@@ -520,6 +523,16 @@ function processInvocation(value: unknown): ToolInvocation["process"] | undefine
 	}
 	return processValue;
 }
+const PROCESS_PREP_POLICY = Object.freeze({
+	maxObservedRetries: 2,
+	fullCaptureNewDirsThreshold: 48,
+	fullCaptureTotalDirsThreshold: 192,
+	maxSeededDirectories: 24,
+	maxPathStatProbes: 32,
+	maxTokenLength: 260,
+	subtreePromoteMaxEntries: 128,
+	subtreePromoteMaxSubdirs: 16,
+});
 /** Universally seed cwd ancestors and existing workspace paths referenced in command arguments. */
 function initialProcessPreparation(
 	sourceRoot: string,
@@ -529,7 +542,7 @@ function initialProcessPreparation(
 	if (!("command" in invocation)) return { kind: "observed", directories };
 	const seedAncestors = (relativeDir: string) => {
 		for (let cur = relativeDir; cur && cur !== "." && !cur.startsWith("..") && !directories.has(cur); ) {
-			if (directories.size >= 24 || cur.split("/").includes(".git")) return;
+			if (directories.size >= PROCESS_PREP_POLICY.maxSeededDirectories || cur.split("/").includes(".git")) return;
 			directories.set(cur, "entries");
 			const parent = path.posix.dirname(cur);
 			if (parent === cur) break;
@@ -538,14 +551,19 @@ function initialProcessPreparation(
 	};
 	const cwdRel = path.relative(sourceRoot, path.resolve(invocation.cwd)).split(path.sep).join("/");
 	if (cwdRel && !cwdRel.startsWith("..")) seedAncestors(cwdRel);
-	let statBudget = 32;
+	let statBudget = PROCESS_PREP_POLICY.maxPathStatProbes;
 	for (const raw of invocation.command.split(/[\s;|&()<>]+/)) {
-		if (directories.size >= 24 || statBudget <= 0) break;
+		if (directories.size >= PROCESS_PREP_POLICY.maxSeededDirectories || statBudget <= 0) break;
 		let token = raw.replace(/^['"`]+|['"`,;:]+$/g, "");
 		const eq = token.indexOf("=");
 		if (eq > 0 && eq < token.length - 1 && !token.includes("://"))
 			token = token.slice(eq + 1).replace(/^['"`]+|['"`]+$/g, "");
-		if (!token || token.startsWith("-") || token.length > 260 || !/^[A-Za-z0-9_@.+/*?[\]-]+$/.test(token))
+		if (
+			!token ||
+			token.startsWith("-") ||
+			token.length > PROCESS_PREP_POLICY.maxTokenLength ||
+			!/^[A-Za-z0-9_@.+/*?[\]-]+$/.test(token)
+		)
 			continue;
 		const rel = path
 			.relative(sourceRoot, path.resolve(path.isAbsolute(token) ? "" : invocation.cwd, token))
@@ -564,7 +582,12 @@ function initialProcessPreparation(
 							try {
 								const dirents = readdirSync(fullProbe, { withFileTypes: true });
 								const subdirs = dirents.filter((e) => e.isDirectory() && e.name !== ".git").length;
-								if (dirents.length <= 128 && subdirs > 0 && subdirs <= 16) directories.set(probe, "subtree");
+								if (
+									dirents.length <= PROCESS_PREP_POLICY.subtreePromoteMaxEntries &&
+									subdirs > 0 &&
+									subdirs <= PROCESS_PREP_POLICY.subtreePromoteMaxSubdirs
+								)
+									directories.set(probe, "subtree");
 							} catch {
 								/* Ignore unreadable directory; keep shallow entries. */
 							}
