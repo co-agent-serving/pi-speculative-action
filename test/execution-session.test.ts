@@ -1093,3 +1093,30 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 		if (fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: i % 5 === 4 ? "a\n\nb" : "x", partial: {} as never })) probes++;
 	expect(probes).toBe(0);
 });
+test("speculative observation preview reuses cached inputs from an earlier predictor and preserves producer credit", async () => {
+	const dir = await directories.create();
+	await writeFile(path.join(dir, "sample.txt"), "l1\nl2\nl3\nl4\n");
+	const reader = createReadTool(dir);
+	const readSpy = vi.spyOn(reader, "execute");
+	const fork = createActorForkPlanSource();
+	const host = systemHost(dir, [reader], {
+		actorForkPlanSource: fork, executionWorlds: [resourceWorld()],
+		getSettings: () => ({
+			enabled: true, drafterEnabled: false, patternAware: { enabled: false },
+			selfSpeculation: { enabled: true, forkEnabled: true, forkActionEnabled: true, forkTransport: "sidecar" },
+		}),
+	});
+	try {
+		fork.startTurn("t-inputs");
+		await host.start("t-inputs");
+		fork.publish("t-inputs", [{ id: "g", calls: [{ id: "r1", index: 0, tool: "read", input: { path: "sample.txt", offset: 1, limit: 2 } }] }]);
+		await host.ready(["sample.txt"], "self-speculation");
+		const preview = await host.preview("read", { path: "sample.txt", offset: 3, limit: 2 });
+		expect(await preview?.completion).toMatchObject({ status: "completed", served: true, reuseKind: "inputs" });
+		expect((await host.execute("read", { path: "sample.txt", offset: 3, limit: 2 })).content[0]).toMatchObject({ text: expect.stringContaining("l3\nl4") });
+		expect(readSpy).not.toHaveBeenCalled();
+		expect(host.events.filter((e) => e.type === "candidate" && e.state.status === "succeeded")).toHaveLength(1);
+		expect(host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "inputs" } });
+		expect(host.fallbacks).toEqual([]);
+	} finally { await host.dispose(); }
+});

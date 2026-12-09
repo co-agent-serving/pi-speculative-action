@@ -835,10 +835,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		handle?: Handle<Output>,
 		exhausted?: Set<Entry<Output> | string>,
 		skipped?: Set<Entry<Output>>,
+		includeInputs = actor,
 	) {
 		if (!this.limits().maxEntries) return;
 		const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
-		for (const { entry, match } of this.pool.lookup(key, actor)) {
+		for (const { entry, match } of this.pool.lookup(key, includeInputs)) {
 			if (signal.aborted) return;
 			if (skipped?.has(entry)) continue;
 			const base = parent ? entry.parent : this.effectiveParent(entry);
@@ -969,7 +970,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						exhausted?.add(view.snapshotScoped ? entry : entry.route.fingerprint);
 					if (actor && match.kind === "exact" && entry.route.reuse === "exclusive_branch")
 						this.evictFromPool(entry);
-					this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: view.cause });
+					if (actor || match.kind === "exact")
+						this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: view.cause });
 					continue;
 				}
 				resultView = view;
@@ -1098,11 +1100,16 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						const opening = this.capturing.get(key.key);
 						if (opening) await waitForCompletion(opening, signal);
 					}
-					// Join any already-pooled candidate BEFORE registering in `admitting`, so a peer waiter
-					// blocked on an existing running entry never traps Actor `execute()` after join_budget_exceeded.
-					const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
+					// Join any already-pooled candidate (including settled observation inputs) BEFORE registering
+					// in `admitting`, so previews/predictions reuse cached snapshots without redundant forks or
+					// stealing adoption credit from the original producer.
+					const specEffect = this.hooks.effect?.(key) ?? key.semantics?.effect;
+					const includeInputs = !base && specEffect === "observation";
+					const seen = new Set(this.pool.lookup(key, includeInputs).map(({ entry }) => entry));
 					if (seen.size) {
-						const joined = await this.select(call, key, signal, false, base, handle);
+						const joined = await this.select(
+							call, key, signal, false, base, handle, new Set(), undefined, includeInputs,
+						);
 						if (joined) return { status: "completed", ...joined };
 						signal.throwIfAborted();
 						if ([...seen].some((entry) => entry.joinAborted))
