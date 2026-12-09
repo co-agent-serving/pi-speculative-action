@@ -53,19 +53,23 @@ export async function executionDomainCollector(binary: string) {
 			"execution_domain_missing: start Pi through pi-speculative-domain --user <uid>; cgroup v2, kernel BTF and eBPF hooks are required",
 		);
 	if (!nativeFilesystem) nativeProcessLibrary(binary);
+	const packetBodyBytes = 16 + capacities.domainValues * 8;
+	const packet = Buffer.concat([Buffer.alloc(packetBodyBytes), Buffer.from(`${socket}\0`)]);
 	const request = (operation: number, domain = 0n, values: readonly (number | bigint)[] | Buffer = []) => {
 		const count = Buffer.isBuffer(values) ? Math.ceil(values.length / 8) : values.length;
 		if (count > capacities.domainValues) throw new Error("execution domain query exceeds its batch limit");
-		const packet = Buffer.concat([
-			Buffer.alloc(16 + capacities.domainValues * 8),
-			Buffer.from(`${socket}\0`),
-		]);
-		packet.writeUInt32LE(operation);
+		packet.writeUInt32LE(operation, 0);
 		packet.writeUInt32LE(count, 4);
 		packet.writeBigUInt64LE(domain, 8);
-		if (Buffer.isBuffer(values)) values.copy(packet, 16);
-		else
-			for (const [index, value] of values.entries()) packet.writeBigUInt64LE(BigInt(value), 16 + index * 8);
+		if (Buffer.isBuffer(values)) {
+			values.copy(packet, 16);
+			const end = 16 + values.length;
+			const padded = 16 + count * 8;
+			if (end < padded) packet.fill(0, end, padded);
+		} else {
+			for (let index = 0; index < values.length; index++)
+				packet.writeBigUInt64LE(BigInt(values[index]!), 16 + index * 8);
+		}
 		const status = nativeFilesystem?.(-15, packet);
 		if (status !== 0) {
 			const code = typeof status === "number" && status < 0 ? getSystemErrorName(status) : "EPROTO";

@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { on, once } from "node:events";
 import type { BigIntStats } from "node:fs";
-import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -14,7 +14,6 @@ import {
 	readdir,
 	readFile,
 	readlink,
-	realpath,
 	rm,
 	writeFile,
 } from "node:fs/promises";
@@ -938,9 +937,12 @@ export class LinuxProcessReuseBackend {
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
 				const native = this.nativeObservation(options.sourceRoot, this.observations.getStore()?.scope, request.signal);
-				const dispatcherExecutable = await realpath(ready.dispatcher).catch(() => ready.dispatcher);
-				const collectorExecutable = await realpath(command[0]!).catch(() => command[0]!);
-				const shellExecutable = await realpath(invocation.shell).catch(() => invocation.shell);
+				const safeRealpath = (target: string) => {
+					try { return realpathSync(target); } catch { return target; }
+				};
+				const dispatcherExecutable = safeRealpath(ready.dispatcher);
+				const collectorExecutable = safeRealpath(command[0]!);
+				const shellExecutable = safeRealpath(invocation.shell);
 				let rootPid: number | undefined;
 				let rootShellContinued = false;
 				// The installed child, its exit and all evidence come from this one execution domain.
