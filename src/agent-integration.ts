@@ -1044,6 +1044,8 @@ function assembleAgentExecutionHost(
 	const inFlight = new Map<string, Promise<boolean>>();
 	const turnHandles = new WeakMap<GeneratorTurn, Set<string>>();
 	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
+	const continuationControllers = new Map<number, AbortController>();
+	const turnSequences = new WeakMap<GeneratorTurn, number>();
 	const ownForTurn = (turn: GeneratorTurn, id: string) => {
 		let ids = turnHandles.get(turn);
 		if (!ids) turnHandles.set(turn, (ids = new Set()));
@@ -1130,20 +1132,25 @@ function assembleAgentExecutionHost(
 		await refresh();
 		const { turnID } = startInput;
 		const controller = new AbortController();
+		const continuationController = new AbortController();
 		const signal = external ? AbortSignal.any([controller.signal, external]) : controller.signal;
+		const continuationSignal = external ? AbortSignal.any([continuationController.signal, external]) : continuationController.signal;
 		const data = catalog(startInput.tools);
 		const sequenceAtStart = ++decision;
+		continuationControllers.set(sequenceAtStart, continuationController);
 		const settings = currentSettings;
 		const turn: GeneratorTurn = {
 			startInput,
 			data,
 			signal,
+			continuationSignal,
 			session: turnSession,
 			settings,
 			async issue(prediction, opts = {}) {
 				const preview = prediction.source === "actor_preview";
+				const activeSignal = !preview && (prediction.horizon ?? 0) > 0 ? continuationSignal : signal;
 				if (
-					signal.aborted ||
+					activeSignal.aborted ||
 					opts.signal?.aborted ||
 					(!preview && (!settings.enabled || (settings.tools && !settings.tools.includes(prediction.tool))))
 				)
@@ -1154,7 +1161,7 @@ function assembleAgentExecutionHost(
 				if (args === undefined) return;
 				const binding = await resolveBinding(tool.name, args, data.schemaHashes[tool.name], tool);
 				const key = binding.action;
-				if (!key || signal.aborted || opts.signal?.aborted) return;
+				if (!key || activeSignal.aborted || opts.signal?.aborted) return;
 				const finalized = finalizedOutputs.get(turn);
 				if (
 					!preview &&
@@ -1237,7 +1244,7 @@ function assembleAgentExecutionHost(
 				return { key, run, effect };
 			},
 			peers: (source, calls) => {
-				if (!signal.aborted)
+				if (!continuationSignal.aborted)
 					for (const generator of generators)
 						if (generator.peers)
 							void pending.track(Promise.resolve(generator.peers(turn, source, calls))).catch(() => {});
@@ -1266,6 +1273,7 @@ function assembleAgentExecutionHost(
 		};
 		turns.set(turnID, turn);
 		controllers.set(turn, controller);
+		turnSequences.set(turn, sequenceAtStart);
 		if (settings.enabled && settings.reuseEnabled !== false && startInput.tools.length)
 			void pending
 				.track(
@@ -1374,6 +1382,13 @@ function assembleAgentExecutionHost(
 		const turn = turns.get(turnID);
 		if (turn) {
 			controllers.get(turn)?.abort();
+			const seq = turnSequences.get(turn) ?? decision;
+			for (const [startSeq, contCtrl] of continuationControllers) {
+				if (terminal ? startSeq <= seq : startSeq < seq) {
+					contCtrl.abort();
+					continuationControllers.delete(startSeq);
+				}
+			}
 			turns.delete(turnID);
 			const actor = lastActor.get(turnID);
 			for (const [id, p] of predictions)
@@ -1439,7 +1454,22 @@ function assembleAgentExecutionHost(
 						},
 						{ signal },
 					)
-					.then((p) => p?.run);
+					.then((issued) => {
+						if (issued) {
+							void issued.run.completion.then(
+								(completion) => {
+									if (
+										completion.status === "completed" &&
+										!closed &&
+										!(turn.continuationSignal ?? turn.signal).aborted
+									)
+										turn.peers("actor_preview", [{ ...issued, output: completion.output }]);
+								},
+								() => undefined,
+							);
+						}
+						return issued?.run;
+					});
 			if (!input.id) return submit();
 			let issued = previews.get(turn);
 			if (!issued) previews.set(turn, (issued = new Map()));
@@ -1663,6 +1693,8 @@ function assembleAgentExecutionHost(
 			if (closed) return;
 			closed = true;
 			try {
+				for (const contCtrl of continuationControllers.values()) contCtrl.abort();
+				continuationControllers.clear();
 				for (const id of [...turns.keys()]) await finishTurn(id);
 				await maintenance;
 				await Promise.all([...unreleased].map((id) => releaseRun(id)));

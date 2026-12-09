@@ -245,27 +245,7 @@ function decayedCount(value: TargetCount, sequence: number, halfLife: number): n
 		? value.count
 		: value.count * 2 ** (-Math.max(0, sequence - value.lastSeen) / halfLife);
 }
-export type PatternAwarePresetID =
-	| "reported-files"
-	| "edited-file"
-	| "recent-reads"
-	| "reported-lines"
-	| "companion-files"
-	| "failure-edits"
-	| "continue-read"
-	| "retry-failed-command"
-	| "recheck-search"
-	| "result-neighbors";
-const EMPTY_PRESETS: readonly PatternAwarePresetID[] = Object.freeze([]);
-/** Retained public configuration shape; built-in prediction presets have been removed. */
-export const PATTERN_AWARE_PRESETS: readonly Readonly<{
-	id: PatternAwarePresetID;
-	label: string;
-	description: string;
-	defaultOff: boolean;
-}>[] = Object.freeze([]);
 export type PatternAwareSettings = Readonly<typeof patternAwareDefaults>;
-const presetSelection = () => EMPTY_PRESETS;
 type ResultCardinality = "empty" | "singleton" | "few" | "truncated";
 export type PatternAwareEventSignature = {
 	readonly cardinality?: ResultCardinality;
@@ -395,8 +375,6 @@ export type PatternAwareCandidate = {
 	readonly tool: string;
 	readonly input: Record<string, unknown>;
 	readonly patternID: string;
-	/** Selected built-in relation, when this candidate has no learned support yet. */
-	readonly presetID?: PatternAwarePresetID;
 	/** Canonical action identity; plan support adds the parent path while K(a) remains the execution identity. */
 	readonly actionIdentity: string;
 	readonly supportingPatternIDs: ReadonlyArray<string>;
@@ -493,7 +471,7 @@ const PATTERN_LEARNING_POLICY = Object.freeze({
 });
 const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settingsParser(
 	DEFAULT_SPECULATIVE_CONFIG.pattern,
-	{ presets: presetSelection, maxFutureGap: nonNegativeInteger, futureGapCoverage: probabilitySetting },
+	{ maxFutureGap: nonNegativeInteger, futureGapCoverage: probabilitySetting },
 );
 export const PATTERN_AWARE_DEFAULTS: PatternAwareSettings = patternAwareDefaults;
 
@@ -542,7 +520,6 @@ export class PatternAwareStore {
 		portableFile?: string,
 		reservedRoot = false,
 	) {
-		settings = { ...settings, presets: EMPTY_PRESETS };
 		this.settings = settings;
 		this.sessions = new BoundedRecencyMap(
 			Math.min(settings.maxPatterns, speculativeConfig().prediction.sessions),

@@ -266,7 +266,6 @@ export function createPatternPlanSource({
 						group,
 						id,
 						source: "pattern_aware",
-						mode: c.presetID,
 						onIssued: () => {
 							for (const support of c.supportingPatternIDs) {
 								const state = beamFor(support, targetDecision);

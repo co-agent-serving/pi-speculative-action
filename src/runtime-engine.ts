@@ -918,7 +918,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let budget: number;
 					if (expectedMs > 0) {
 						const expectedTotal = Math.round(expectedMs * JOIN_WAIT_POLICY.safetyFactor);
-						const remaining = Math.max(JOIN_WAIT_POLICY.minObservedWaitMs, expectedTotal - Math.round(headStartMs));
+						const floorWait =
+							effect === "workspace_mutation"
+								? runtimeCfg.exclusiveJoinWaitBaseMs
+								: JOIN_WAIT_POLICY.minObservedWaitMs;
+						const remaining = Math.max(floorWait, expectedTotal - Math.round(headStartMs));
 						const maxWait =
 							headStartMs >= runtimeCfg.exclusiveJoinWaitBaseMs && expectedTotal > runtimeCfg.exclusiveJoinWaitMaxMs
 								? Math.min(JOIN_WAIT_POLICY.maxExtendedWaitMs, expectedTotal)

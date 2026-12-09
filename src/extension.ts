@@ -113,7 +113,6 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 	"selfSpeculation.clearPath": "Clear request path",
 	"selfSpeculation.capabilitiesPath": "Capabilities path",
 	"selfSpeculation.forkActionMinConfidence": "Minimum tool-name confidence",
-	"selfSpeculation.forkObservationMinConfidence": "Minimum observation-tool confidence",
 	"selfSpeculation.maxCandidates": "Candidates sent per Actor decision",
 	"selfSpeculation.maxDraftTokens": "Draft-token limit per candidate",
 	"selfSpeculation.actorProfile": "Actor tool-call Profile ('auto' to derive)",
@@ -444,7 +443,6 @@ async function installController(
 		},
 		drafterActive: () => settings().enabled && settings().drafterEnabled,
 		fetch: dependencies.selfSpeculationFetch,
-		toolEffect: (tool) => PI_ACTION_SEMANTICS.effect(tool),
 		// Without reasoning, the Drafter must answer with the calls the Actor's own reasoning is heading for.
 		draftFork: async ({ model, context: actorContext, reasoning, content, signal, temperature }) => {
 			const message = await drafterBudget.run({
@@ -1152,11 +1150,11 @@ async function openSettings(ctx: ExtensionContext, controller: SpeculativeAction
 			if (!(await ui.confirm("Restore defaults?", "Restore tuning values while keeping the production, reuse and source switches?")))
 				continue;
 			const { enabled, reuseEnabled, drafterEnabled, tools, prepareObservedOperations } = draft;
-			const { multiStepEnabled, presets } = draft.patternAware;
+			const { multiStepEnabled } = draft.patternAware;
 			const { forkEnabled, forkActionEnabled } = draft.selfSpeculation;
 			draft = normalizeSpeculativeActionSettings({
 				enabled, reuseEnabled, drafterEnabled, tools, prepareObservedOperations,
-				patternAware: { enabled: draft.patternAware.enabled, multiStepEnabled, presets },
+				patternAware: { enabled: draft.patternAware.enabled, multiStepEnabled },
 				selfSpeculation: { enabled: draft.selfSpeculation.enabled, forkEnabled, forkActionEnabled },
 			});
 		} else if (field === "tools" || field.startsWith("tool:")) {

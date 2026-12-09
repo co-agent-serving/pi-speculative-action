@@ -134,8 +134,6 @@ const REASONING_PARAGRAPH_BREAK = /\n[ \t]*\n/;
 const FORK_PROBING_POLICY = Object.freeze({
 	maxBackoffMultiplier: 3,
 	paragraphBreakTailPadding: 4,
-	toolNameProbWeight: 0.25,
-	meanLogprobWeight: 0.75,
 	batchIdHashLength: 32,
 	prewarmWaitMaxMs: 3500,
 });
@@ -437,7 +435,6 @@ const { defaults: selfSpeculationDefaults, parse: parseSettings } = settingsPars
 		timeoutMs: positiveMilliseconds,
 		forkTemperature: nonNegativeNumber,
 		forkActionMinConfidence: probability,
-		forkObservationMinConfidence: probability,
 		endpoint: httpEndpoint,
 		candidatePath: httpPath,
 		forkPath: httpPath,
@@ -462,7 +459,6 @@ export interface SelfSpeculationCoordinatorOptions {
 	readonly fetch?: typeof globalThis.fetch;
 	readonly requestID?: () => string;
 	readonly actorForkPlanSource?: ActorForkPlanSource;
-	readonly toolEffect?: (tool: string, input: Readonly<Record<string, unknown>>) => string | undefined;
 	readonly draftFork?: (input: {
 		readonly model: Model<Api>;
 		readonly context: Context;
@@ -572,7 +568,6 @@ export class SelfSpeculationCoordinator {
 	private readonly fetch: typeof globalThis.fetch;
 	private readonly requestID: () => string;
 	readonly actorForkPlanSource: ActorForkPlanSource;
-	private readonly toolEffect: SelfSpeculationCoordinatorOptions["toolEffect"];
 	private readonly draftFork: SelfSpeculationCoordinatorOptions["draftFork"];
 	/** Per service configuration; absent declarations keep the legacy request behavior. */
 	private readonly capabilities = new Map<string, ControlPlaneCapabilities>();
@@ -622,7 +617,6 @@ export class SelfSpeculationCoordinator {
 					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,
 				};
 			});
-		this.toolEffect = options.toolEffect;
 		this.draftFork = options.draftFork;
 	}
 	startTurn(turnID: string, model: Model<Api>, context: Context, decisionSequence: number): void {
@@ -1186,22 +1180,15 @@ export class SelfSpeculationCoordinator {
 					? undefined
 					: entryMeanProb === undefined
 						? entryToolProb
-						: entryToolProb ** FORK_PROBING_POLICY.toolNameProbWeight *
-							entryMeanProb ** FORK_PROBING_POLICY.meanLogprobWeight;
+						: Math.sqrt(entryToolProb * entryMeanProb);
 			};
-			const thresholdFor = (selected: typeof calls) =>
-				this.toolEffect &&
-				selected.length > 0 &&
-				selected.every((call) => this.toolEffect!(call.tool, call.input) === "observation")
-					? Math.min(state.settings.forkActionMinConfidence, state.settings.forkObservationMinConfidence)
-					: state.settings.forkActionMinConfidence;
+			const minConfidence = state.settings.forkActionMinConfidence;
 			const confidence = scoreLogprobs(logprobs);
 			if (logprobTokens > 0 && meanLogprob !== undefined) {
 				this.totalForkLogprob += meanLogprob * logprobTokens;
 				this.counters.forkLogprobTokens += logprobTokens;
 			}
 			if (!rawCalls.length || calls.length !== rawCalls.length) continue;
-			const minConfidence = thresholdFor(calls);
 			let acceptedCalls = calls;
 			if (minConfidence > 0 && (confidence === undefined || confidence < minConfidence)) {
 				const perCall = array(logprobs?.per_call);
@@ -1209,8 +1196,7 @@ export class SelfSpeculationCoordinator {
 				let prefixLength = 0;
 				for (let index = 0; index < calls.length; index++) {
 					const callConfidence = scoreLogprobs(record(perCall[index]));
-					const callThreshold = thresholdFor([calls[index]!]);
-					if (callThreshold > 0 && (callConfidence === undefined || callConfidence < callThreshold)) break;
+					if (callConfidence === undefined || callConfidence < minConfidence) break;
 					prefixLength = index + 1;
 				}
 				if (!prefixLength) continue;

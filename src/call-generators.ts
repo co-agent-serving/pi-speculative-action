@@ -40,6 +40,8 @@ export interface Prediction
 /** Private to the generators and their learning/telemetry; only concrete calls cross the session. */
 export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, AgentStateData> {
 	readonly signal: AbortSignal;
+	/** Stays active through the next turn so validated depth>=1 continuations are not aborted at turn_end. */
+	readonly continuationSignal?: AbortSignal;
 	readonly session: ExecutionSession<ToolSettlement>;
 	issue(
 		prediction: Prediction,

@@ -276,17 +276,24 @@ export function createDrafterPlanSource(
 				batch.context,
 				signal,
 				report,
-				depth === 0 ? true : undefined,
+				true,
 			);
 			if (!message) return 0;
 			const calls = message.content.filter((item): item is AgentToolCall => item.type === "toolCall");
 			if (!calls.length || new Set(calls.map((call) => call.id)).size !== calls.length) return 0;
-			const members: (DrafterCall & { issued?: GeneratedCall; started: number; stepProb: number })[] = [];
+			const members: (DrafterCall & {
+				issued?: GeneratedCall;
+				started: number;
+				stepProb: number;
+				mismatched?: boolean;
+				onMismatch?: () => void;
+			})[] = [];
 			let previousWrite: string | undefined;
 			for (const [index, call] of calls.entries()) {
 				const bucket = calibrationKey(batch, call.name, depth);
 				const samples = calibration.get(bucket);
 				const stepProb = probability(samples?.matches);
+				const member: (typeof members)[number] = { call, started: performance.now(), stepProb };
 				const issued = await turn.issue(
 					{
 						group,
@@ -307,17 +314,24 @@ export function createDrafterPlanSource(
 								observe(row.matches, Number(result.matched));
 								if (peerBucket)
 									observe(peerCalibration.getOrCreate(peerBucket, () => []), Number(result.matched));
+								if (!result.matched) {
+									member.mismatched = true;
+									member.onMismatch?.();
+								}
 							}
 							if (result.adopted !== undefined) observe(row.adoptions, Number(result.adopted));
 						},
 					},
 					{ after, previousWrite, signal },
 				);
-				members.push({ call, action: issued?.key, issued, started: performance.now(), stepProb });
+				member.action = issued?.key;
+				member.issued = issued;
+				members.push(member);
 				if (issued) {
 					// The Drafter owns every run whose arguments depend on this private forecast.
 					const withdraw = () => {
-						if (!turn.signal.aborted) void turn.session.release(issued.run.runID);
+						const turnDone = depth > 0 ? (turn.continuationSignal ?? turn.signal).aborted : turn.signal.aborted;
+						if (!turnDone) void turn.session.release(issued.run.runID);
 					};
 					if (signal.aborted) withdraw();
 					else signal.addEventListener("abort", withdraw, { once: true });
@@ -360,17 +374,32 @@ export function createDrafterPlanSource(
 					const nextPathProb = pathProbability * Math.max(...visible.map((m) => m.stepProb));
 					if (nextPathProb < DRAFTER_POLICY.minContinuationProbability) continue;
 					const reconcile = async () => {
+						const parentMismatch = new AbortController();
+						for (const m of visible) {
+							if (m.mismatched) parentMismatch.abort();
+							else {
+								const prev = m.onMismatch;
+								m.onMismatch = () => {
+									prev?.();
+									parentMismatch.abort();
+								};
+							}
+						}
+						const contSignal =
+							depth === 0 && turn.continuationSignal
+								? AbortSignal.any([turn.continuationSignal, parentMismatch.signal])
+								: signal;
 						const actual = Promise.all(visible.map((m) => results[members.indexOf(m)]!));
 						const forecasts = new Map<string, DrafterObservation>();
 						// Never spend a forecast round trip (2 * modelMs) if the real tool finishes sooner.
 						const missing = visible.filter((m) => !m.result);
 						const modelMs = latencies.get(latencyKey(batch)) ?? 0;
 						const waitMs = missing.length && modelMs > 0 ? Math.min(modelMs * 2, DRAFTER_POLICY.maxObsWaitMs) : 0;
-						if (waitMs > 0) await waitForCompletion(actual, signal, waitMs);
-						if (signal.aborted) return;
+						if (waitMs > 0) await waitForCompletion(actual, contSignal, waitMs);
+						if (contSignal.aborted) return;
 						const pending = visible.filter((m) => !m.result);
 						const guessed = new AbortController();
-						const suffixSignal = AbortSignal.any([signal, guessed.signal]);
+						const suffixSignal = AbortSignal.any([contSignal, guessed.signal]);
 						const suffix = async (
 							observed: ReadonlyMap<string, DrafterObservation>,
 							suffixSignal: AbortSignal,
@@ -447,7 +476,7 @@ export function createDrafterPlanSource(
 							await turn.request(
 								"drafter",
 								"observation",
-								AbortSignal.any([signal, stopForecast.signal]),
+								AbortSignal.any([contSignal, stopForecast.signal]),
 								async (observationSignal, report) => {
 									const context = observationContext(
 										{ ...batch, message },
@@ -491,7 +520,7 @@ export function createDrafterPlanSource(
 											observations.forecasted++;
 										} else if (m.result) forecasts.set(m.call.id, m.result);
 									}
-									if (forecasts.size !== visible.length || signal.aborted) return 0;
+									if (forecasts.size !== visible.length || contSignal.aborted) return 0;
 									forecasted = true;
 									for (const m of pending) {
 										compare(m);
@@ -504,12 +533,12 @@ export function createDrafterPlanSource(
 							);
 						}
 						const settled = await actual;
-						if (signal.aborted || settled.some((v) => !v)) {
+						if (contSignal.aborted || settled.some((v) => !v)) {
 							guessed.abort();
 							return;
 						}
 						if (!forecasted || mismatch)
-							await suffix(new Map(visible.map((m) => [m.call.id, m.result!])), signal, forecasted && mismatch);
+							await suffix(new Map(visible.map((m) => [m.call.id, m.result!])), contSignal, forecasted && mismatch);
 					};
 					void reconcile().catch(() => {});
 				}
@@ -552,13 +581,15 @@ export function createDrafterPlanSource(
 		},
 		async peers(turn, source, peers) {
 			if (source === "drafter" || !enabled(turn) || !peers.length) return;
+			const isPreview = source === "actor_preview";
+			const peerSignal = isPreview ? (turn.continuationSignal ?? turn.signal) : turn.signal;
 			const batch = await prepare(turn);
-			if (!batch || turn.signal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
+			if (!batch || peerSignal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
 			const maxContinuations = batch.budgetPolicy.drafterMaxDepth * DRAFTER_POLICY.continuationsPerDepth;
 			const tState = stateFor(turn);
-			if (tState.continuations >= maxContinuations) return;
+			if (!isPreview && tState.continuations >= maxContinuations) return;
 			const peerBucket = JSON.stringify([batch.key, source, ...peers.map((p) => p.key.tool).sort()]);
-			const peerProb = probability(peerCalibration.get(peerBucket));
+			const peerProb = isPreview ? 1 : probability(peerCalibration.get(peerBucket));
 			if (peerProb < DRAFTER_POLICY.minContinuationProbability) return;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
@@ -569,14 +600,14 @@ export function createDrafterPlanSource(
 			const writers = peers.filter((p) => p.effect !== "observation");
 			if (writers.length > 1) return;
 			tState.continued.add(contKey);
-			tState.continuations++;
+			if (!isPreview) tState.continuations++;
 			const context = continuationContext(
 				batch.context,
 				{ ...fauxAssistantMessage(calls, { stopReason: "toolUse" }), api: batch.model.api, provider: batch.model.provider, model: batch.model.id },
 				obs.map((o) => o.message),
 			);
 			await draft(
-				turn, { ...batch, context }, turn.signal,
+				turn, { ...batch, context }, peerSignal,
 				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
 				1, writers[0]?.run.runID, undefined, peerProb, false, peerBucket,
 			);

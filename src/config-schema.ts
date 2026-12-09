@@ -1,7 +1,6 @@
 import { asRecord, deepFreeze, isFiniteNumber, isRecord, isSafeCount, positiveCount } from "./primitives.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ProvenanceTaint } from "./provenance-certificate.ts";
-import type { PatternAwarePresetID } from "./pattern-aware.ts";
 type ReadonlyConfig<Value> = Value extends object
 	? { readonly [Key in keyof Value]: ReadonlyConfig<Value[Key]> }
 	: Value;
@@ -59,8 +58,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		draftBoundary: "auto",
 		forkEnabled: true,
 		forkActionEnabled: true,
-		forkActionMinConfidence: 0.55,
-		forkObservationMinConfidence: 0.5,
+		forkActionMinConfidence: 0.5,
 		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
 		forkTemperature: 0,
 		forkMaxAttempts: 8,
@@ -75,7 +73,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	},
 	pattern: {
 		enabled: true,
-		presets: [] as readonly PatternAwarePresetID[],
 		multiStepEnabled: true,
 		maxContextLength: 4,
 		beamWidth: 4,
@@ -347,12 +344,7 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 			)
 				return fail(field);
 			if (field.endsWith("Ms") && value > 2147483647) return fail(field);
-			if (
-				/(?:Probability|hotFraction|futureGapCoverage|forkActionMinConfidence|forkObservationMinConfidence)$/.test(
-					field,
-				) &&
-				value > 1
-			)
+			if (/(?:Probability|hotFraction|futureGapCoverage|forkActionMinConfidence)$/.test(field) && value > 1)
 				return fail(field);
 		} else if (Array.isArray(expected)) {
 			if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || item.includes("\0")))
