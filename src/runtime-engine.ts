@@ -929,6 +929,22 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)
 					continue;
 				const execution = waiting.value;
+				// Timeout is a non-functional execution ceiling: a completed speculative run is soundly reusable
+				// across differing timeout budgets only if it finished strictly within the actor's timeout ceiling.
+				if (actor && call.tool === "bash") {
+					const actorTimeoutSec = call.input.timeout;
+					if (typeof actorTimeoutSec === "number" && Number.isFinite(actorTimeoutSec) && actorTimeoutSec > 0) {
+						const elapsedMs = Math.max(0, execution.toolExecution.completedAt - execution.toolExecution.startedAt);
+						if (elapsedMs >= actorTimeoutSec * 1000) {
+							this.hooks.rejection?.(call, {
+								candidateID: entry.id,
+								match,
+								cause: cause("compatibility", "timeout_budget_exceeded"),
+							});
+							continue;
+						}
+					}
+				}
 				const view = await this.view(entry, call, key, match, signal);
 				if (!view.ok) {
 					if (rebuild && view.cause.code === "input_budget_exhausted")

@@ -1117,6 +1117,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		computation?: TimelineInterval,
 		source?: ArtifactSource,
 		signal = handoff.signal,
+		sealed?: ProcessProvenanceCertificate,
 	): Promise<boolean> {
 		if (this.record(key, handoff)?.state.status !== "running")
 			throw new Error("process handoff is no longer running");
@@ -1125,13 +1126,15 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			return false;
 		}
 		computation ??= new TimelineInterval(handoff.startedAt, performance.now());
-		const candidate = sealProcessCertificate({
-			...input,
-			result: {
-				...input.result,
-				computation: TimelineInterval.serialize(computation),
-			},
-		});
+		const candidate =
+			sealed ??
+			sealProcessCertificate({
+				...input,
+				result: {
+					...input.result,
+					computation: input.result.computation ?? TimelineInterval.serialize(computation),
+				},
+			});
 		const metadata = Buffer.byteLength(JSON.stringify(candidate));
 		const artifacts = metadata <= this.maxRetainedBytes
 			? await this.store.loadArtifacts(

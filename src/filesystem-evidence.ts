@@ -511,6 +511,21 @@ export class FilesystemReadView {
 		if (fast) return fast.stat!;
 		return this.observe(target, follow, (fd) => fstatSync(fd, { bigint: true }));
 	}
+	statWithPathSync(
+		target: string,
+		follow = false,
+	): { readonly stat: BigIntStats; readonly resolvedPath?: string } | undefined {
+		if (this.ambient) {
+			if (process.platform !== "linux") return undefined;
+			return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) };
+		}
+		const fast = this.fastStatOrPath(target, follow, true);
+		if (!fast) return undefined;
+		return {
+			stat: fast.stat!,
+			resolvedPath: fast.resolved.endsWith(" (deleted)") ? undefined : fast.resolved,
+		};
+	}
 	async statWithPath(
 		target: string,
 		follow = false,
@@ -518,19 +533,9 @@ export class FilesystemReadView {
 		readonly stat: BigIntStats;
 		readonly resolvedPath?: string;
 	}> {
-		if (this.ambient)
-			return {
-				stat:
-					process.platform === "linux"
-						? (follow ? statSync : lstatSync)(target, { bigint: true })
-						: await (follow ? fs.stat : fs.lstat)(target, { bigint: true }),
-			};
-		const fast = this.fastStatOrPath(target, follow, true);
-		if (fast)
-			return {
-				stat: fast.stat!,
-				resolvedPath: fast.resolved.endsWith(" (deleted)") ? undefined : fast.resolved,
-			};
+		const sync = this.statWithPathSync(target, follow);
+		if (sync) return sync;
+		if (this.ambient) return { stat: await (follow ? fs.stat : fs.lstat)(target, { bigint: true }) };
 		return this.observe(target, follow, (fd, resolved) => ({
 			stat: fstatSync(fd, { bigint: true }),
 			resolvedPath: resolved.endsWith(" (deleted)") ? undefined : resolved,
@@ -1162,6 +1167,8 @@ export async function openFilesystemFile(
 		throw error;
 	}
 }
+/** Upper bound for the synchronous Linux file capture fast path (avoids async event-loop yield stalls). */
+const CAPTURE_SYNC_FAST_PATH_MAX_BYTES = 2n * 1024n * 1024n;
 /** Pin and hash one file, verifying its final identity before cache publication or transfer. */
 export async function captureStableFile(
 	target: string,
@@ -1179,21 +1186,20 @@ export async function captureStableFile(
 	const view = observed?.view ?? FilesystemReadView.ambient();
 	if (retainContent && observed?.onChunk) throw new Error("content capture requires one storage strategy");
 	signal?.throwIfAborted();
-	const startedAt = performance.now();
 	const takenAtMs = Date.now();
 	const verifyPath = observed?.verifyPath !== false;
 	if (
 		view.isNativeFastStat &&
 		process.platform === "linux" &&
 		(process.arch === "x64" || process.arch === "arm64") &&
-		(!observed?.stat || (observed.stat.isFile() && observed.stat.size <= 65536n))
+		(!observed?.stat || (observed.stat.isFile() && observed.stat.size <= CAPTURE_SYNC_FAST_PATH_MAX_BYTES))
 	) {
 		let binding: FilesystemObjectHandle | undefined = await view.pin(target, !verifyPath);
 		let dataFd: number | undefined;
 		try {
 			const before = fstatSync(binding.fd, { bigint: true });
 			if (!before.isFile()) throw new Error("not_regular_file");
-			if (before.size <= 65536n) {
+			if (before.size <= CAPTURE_SYNC_FAST_PATH_MAX_BYTES) {
 				if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
 					throw new FilesystemCaptureChangedError("file_changed_during_capture");
 				const beforePath = verifyPath ? (observed?.realPath ?? (await view.realpath(target))) : target;
@@ -1204,6 +1210,7 @@ export async function captureStableFile(
 					constants.O_RDONLY |
 					(constants.O_NONBLOCK ?? 0) |
 					(before.uid === BigInt(process.getuid!()) ? constants.O_NOATIME : 0);
+				const syncStartedAt = performance.now();
 				dataFd = openSync(`/proc/self/fd/${binding.fd}`, flags);
 				if (!sameFilesystemIdentity(before, fstatSync(dataFd, { bigint: true })))
 					throw new FilesystemCaptureChangedError("file_changed_during_capture");
@@ -1224,7 +1231,8 @@ export async function captureStableFile(
 				if (bytesRead !== expectedSize || !sameFilesystemIdentity(before, after))
 					throw new FilesystemCaptureChangedError("file_changed_during_capture");
 				const payload = buf.subarray(0, bytesRead);
-				const hash = observed?.digest !== false ? createHash("sha256").update(payload) : undefined;
+				const hashHex = observed?.digest !== false ? createHash("sha256").update(payload).digest("hex") : "";
+				const syncEndedAt = performance.now();
 				if (observed?.onChunk && bytesRead > 0) await observed.onChunk(payload);
 				if (verifyPath) {
 					const { stat: pathStat, resolvedPath } = await view.statWithPath(target, false);
@@ -1233,14 +1241,14 @@ export async function captureStableFile(
 						throw new FilesystemCaptureChangedError("file_changed_during_capture");
 				}
 				const result = {
-					hash: hash?.digest("hex") ?? "",
+					hash: hashHex,
 					bytesRead,
 					stat: after,
 					...(retainContent ? { content: payload } : {}),
 					realPath: beforePath,
-					computation: TimelineInterval.own(new TimelineInterval(startedAt, performance.now())),
+					computation: TimelineInterval.own(new TimelineInterval(syncStartedAt, syncEndedAt)),
 				};
-				if (hash) rememberCapture(result, takenAtMs);
+				if (observed?.digest !== false) rememberCapture(result, takenAtMs);
 				if (observed?.retainObject && retainContent && binding) {
 					const object = new CapturedFilesystemObject(binding, result);
 					binding = undefined;
@@ -1269,6 +1277,7 @@ export async function captureStableFile(
 		const buffer = Buffer.allocUnsafe(
 			content ? 1 : Math.max(1, Math.min(Number(before.size), speculativeConfig().filesystem.chunkBytes)),
 		);
+		const readStartedAt = performance.now();
 		let bytesRead = 0;
 		for (;;) {
 			signal?.throwIfAborted();
@@ -1282,6 +1291,8 @@ export async function captureStableFile(
 			hash?.update(chunk.subarray(0, size));
 			if (observed?.onChunk) await observed.onChunk(chunk.subarray(0, size));
 		}
+		const hashHex = hash?.digest("hex") ?? "";
+		const readEndedAt = performance.now();
 		const after = await handle.stat({ bigint: true });
 		signal?.throwIfAborted();
 		if (bytesRead !== Number(before.size) || !sameFilesystemIdentity(before, after))
@@ -1300,12 +1311,12 @@ export async function captureStableFile(
 			}
 		}
 		const result = {
-			hash: hash?.digest("hex") ?? "",
+			hash: hashHex,
 			bytesRead,
 			stat: after,
 			...(content ? { content } : {}),
 			realPath: beforePath,
-			computation: TimelineInterval.own(new TimelineInterval(startedAt, performance.now())),
+			computation: TimelineInterval.own(new TimelineInterval(readStartedAt, readEndedAt)),
 		};
 		if (hash) rememberCapture(result, takenAtMs);
 		if (observed?.retainObject && retainContent && binding) {
@@ -1343,9 +1354,14 @@ export async function captureFilesystemDirectory<Value = undefined>(
 		const io = options.io ?? (<Result>(read: () => Promise<Result>) => read());
 		const before = options.stat ?? (await io(() => view.stat(target)));
 		if (!before.isDirectory()) throw new Error("not_directory");
-		const startedAt = performance.now();
-		const entries = await io(() => readFilesystemDirectory(target, view));
-		const computation = TimelineInterval.own(new TimelineInterval(startedAt, performance.now()));
+		const { entries, computation } = await io(async () => {
+			const startedAt = performance.now();
+			const listed = await readFilesystemDirectory(target, view);
+			return {
+				entries: listed,
+				computation: TimelineInterval.own(new TimelineInterval(startedAt, performance.now())),
+			};
+		});
 		const identity = (
 			entry: FilesystemTypeEvidence & {
 				readonly name: string;
@@ -1381,14 +1397,18 @@ export async function captureFilesystemEntry(
 }> {
 	view ??= FilesystemReadView.ambient();
 	const startedAt = recordTiming ? performance.now() : 0;
-	const { stat: before, resolvedPath } = await view.statWithPath(target);
+	const syncStat = view.statWithPathSync(target);
+	const { stat: before, resolvedPath } = syncStat ?? (await view.statWithPath(target));
 	if (read === "directory" && before.isDirectory()) {
 		const { info, entries, computation } = await captureFilesystemDirectory(target, { view, stat: before });
 		return { info, entries, link: undefined, resolvedPath, computation };
 	}
 	const link = before.isSymbolicLink() ? await view.readlink(target) : undefined;
-	const info =
-		link !== undefined || (read !== undefined && before.isDirectory()) ? await view.stat(target) : before;
+	const needsRecheck = link !== undefined || (read !== undefined && before.isDirectory());
+	const info = needsRecheck
+		? (view.statWithPathSync(target)?.stat ?? (await view.stat(target)))
+		: before;
+	const endedAt = recordTiming ? performance.now() : 0;
 	if (!sameFilesystemIdentity(before, info))
 		throw new FilesystemCaptureChangedError(
 			`${link !== undefined ? "symlink" : "directory"}_changed_during_capture`,
@@ -1399,7 +1419,7 @@ export async function captureFilesystemEntry(
 		entries: undefined,
 		resolvedPath: link === undefined ? resolvedPath : undefined,
 		computation: recordTiming
-			? TimelineInterval.own(new TimelineInterval(startedAt, performance.now()))
+			? TimelineInterval.own(new TimelineInterval(startedAt, endedAt))
 			: new TimelineInterval(0, 0),
 	};
 }

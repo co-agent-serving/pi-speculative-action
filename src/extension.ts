@@ -691,6 +691,8 @@ async function installController(
 		readonly detach?: () => void;
 	};
 	let pendingProcessPreviews: PendingProcessPreview[] = [];
+	let firstToolCallIndex: number | undefined;
+	let firstMutatingCallIndex: number | undefined;
 	const cancelPendingPreview = (item: PendingProcessPreview) => {
 		clearTimeout(item.timer);
 		item.detach?.();
@@ -698,6 +700,27 @@ async function installController(
 	const clearPendingProcessPreviews = () => {
 		for (const item of pendingProcessPreviews) cancelPendingPreview(item);
 		pendingProcessPreviews = [];
+	};
+	const resetPreviewTracking = () => {
+		clearPendingProcessPreviews();
+		firstToolCallIndex = undefined;
+		firstMutatingCallIndex = undefined;
+	};
+	const flushDeferredTailPreviews = () => {
+		if (!pendingProcessPreviews.length) return;
+		const items = pendingProcessPreviews;
+		pendingProcessPreviews = [];
+		for (const item of items) {
+			cancelPendingPreview(item);
+			// On multi-tool turns, later calls wait behind Call 1; launch them immediately at message end
+			// unless an earlier workspace-mutating tool precedes them.
+			if (
+				firstToolCallIndex !== undefined &&
+				item.contentIndex > firstToolCallIndex &&
+				(firstMutatingCallIndex === undefined || item.contentIndex <= firstMutatingCallIndex)
+			)
+				submitPreviewNow(item.tool, item.callID, item.input, item.signal);
+		}
 	};
 	const submitPreviewNow = (tool: string, callID: string, input: unknown, signal?: AbortSignal) => {
 		const turnID = currentTurnID;
@@ -787,7 +810,7 @@ async function installController(
 			await settingsStore.flush(); // Applied for this session either way; callers report whether it was saved.
 		},
 		startTurn: async (messages: AgentMessage[], nextContext: ExtensionContext) => {
-			clearPendingProcessPreviews();
+			resetPreviewTracking();
 			latestContext = nextContext;
 			const model = nextContext.model;
 			const turn = currentSdkTurn(nextContext);
@@ -857,6 +880,13 @@ async function installController(
 		) => {
 			const turnID = currentTurnID;
 			if (!turnID || signal?.aborted) return;
+			if (contentIndex !== undefined) {
+				firstToolCallIndex =
+					firstToolCallIndex === undefined ? contentIndex : Math.min(firstToolCallIndex, contentIndex);
+				if (PI_ACTION_SEMANTICS.definition(tool)?.effect === "workspace_mutation")
+					firstMutatingCallIndex =
+						firstMutatingCallIndex === undefined ? contentIndex : Math.min(firstMutatingCallIndex, contentIndex);
+			}
 			if (contentIndex !== undefined && defersStreamPreview(tool)) {
 				pendingProcessPreviews = pendingProcessPreviews.filter((item) => {
 					if (item.callID !== callID) return true;
@@ -896,7 +926,8 @@ async function installController(
 		},
 		decorateActorPayload: (payload: unknown) => selfSpeculation.decorateActorPayload(payload),
 		observeActorOutput: (event: Parameters<SelfSpeculationCoordinator["observeActorOutput"]>[0]) => {
-			if (event.type === "done" || event.type === "error") clearPendingProcessPreviews();
+			if (event.type === "done") flushDeferredTailPreviews();
+			else if (event.type === "error") resetPreviewTracking();
 			else if (
 				pendingProcessPreviews.length > 0 &&
 				(event.type === "toolcall_start" ||
@@ -909,7 +940,7 @@ async function installController(
 			return selfSpeculation.observeActorOutput(event);
 		},
 		finishActorOutput: (toolCalls?: readonly { readonly tool: string; readonly args: unknown }[]) => {
-			clearPendingProcessPreviews();
+			flushDeferredTailPreviews();
 			selfSpeculation.finishActorOutput();
 			const turnID = currentTurnID;
 			const reconcile = host.reconcileActorOutput;
@@ -917,7 +948,7 @@ async function installController(
 				void recoverSpeculation(() => reconcile(turnID, toolCalls, turnTools));
 		},
 		finishTurn: async (terminal = false) => {
-			clearPendingProcessPreviews();
+			resetPreviewTracking();
 			const turnID = currentTurnID ?? (terminal ? lastTurnID : undefined);
 			if (!turnID) return;
 			if (currentTurnID) {

@@ -570,6 +570,7 @@ export class LinuxProcessReuseBackend {
 	private publishCompletedCertificate(
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
 		allowByteStream = true,
+		sealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
 	) {
 		const bytesOnly =
 			allowByteStream &&
@@ -577,7 +578,9 @@ export class LinuxProcessReuseBackend {
 			input.result.journal.every((event) => event.kind === "output") &&
 			byteStreamPrototype(input.prototype);
 		return this.planner.publishCompleted(
-			sealProcessCertificate(bytesOnly ? { ...input, prototype: bytesOnly } : input),
+			bytesOnly
+				? sealProcessCertificate({ ...input, prototype: bytesOnly })
+				: (sealed ?? sealProcessCertificate(input)),
 			acceptedReplayTaints(),
 		);
 	}
@@ -941,6 +944,7 @@ export class LinuxProcessReuseBackend {
 			const began = performance.now();
 			let outputEndpoints: readonly [string, string] | undefined;
 			const replayed = new Set<number>();
+			let finalTraceSource: typeof trace = trace;
 			const mayIntercept =
 				canAdopt ||
 				learning ||
@@ -1020,6 +1024,7 @@ export class LinuxProcessReuseBackend {
 				);
 				if (recordedChildren.length && !request.signal?.aborted) {
 					const snapshotTrace = await trace.read();
+					finalTraceSource = { ...trace, read: () => Promise.resolve(snapshotTrace) };
 					await withActorReadView(async (view, cache) => {
 						for (const entry of recordedChildren) {
 							if (request.signal?.aborted) break;
@@ -1037,7 +1042,7 @@ export class LinuxProcessReuseBackend {
 									(terminal.result & 127) !== 0 ||
 									events.slice(0, start).some((event) => event.name === "terminated")
 								) continue;
-								let observed = await observeExecution(trace, entry.image.executable, entry.image.cwd, {
+								let observed = await observeExecution(finalTraceSource, entry.image.executable, entry.image.cwd, {
 									execution: { pid: entry.pid, start },
 									captureOutput: true,
 									outputEndpoints: endpoints,
@@ -1107,7 +1112,7 @@ export class LinuxProcessReuseBackend {
 			const ended = performance.now();
 			const platformFingerprint =
 				prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
-			let observation = await observeExecution(trace, invocation.shell, request.cwd, {
+			let observation = await observeExecution(finalTraceSource, invocation.shell, request.cwd, {
 				platformFingerprint,
 				scheduling,
 				...(canAdopt ? { captureOutput: true as const } : {}),
@@ -2600,8 +2605,7 @@ export class LinuxProcessReuseBackend {
 											(original.content === current ||
 												contentDigest(original.content) === contentDigest(current))
 										) {
-											if (session.inputs.remember(logical, original) && original.shared)
-												TimelineInterval.use(original.computation);
+											session.inputs.remember(logical, original);
 										}
 									}
 								}
@@ -2753,11 +2757,16 @@ export class LinuxProcessReuseBackend {
 								const replayedDescendant =
 									Boolean(domain) && (own.descendants?.some((child) => child.replayed) ?? false);
 								if (!replayedDescendant) {
-									if (transferable && speculativeConfig().processReuse.persistCompletedCertificates)
-										await this.publishCompletedCertificate(input);
-									stage = "handoff_registration";
-									if (await this.handoffs.publish(weakKey, work, input, computation))
-										this.add(session, outlet ? "wholeCommandPublished" : "published");
+									if (transferable) {
+										const sealed = sealProcessCertificate(input);
+										if (speculativeConfig().processReuse.persistCompletedCertificates)
+											await this.publishCompletedCertificate(input, true, sealed);
+										stage = "handoff_registration";
+										if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed))
+											this.add(session, outlet ? "wholeCommandPublished" : "published");
+									} else {
+										this.handoffs.complete(weakKey, work);
+									}
 								}
 								const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
 								const binding =
@@ -3960,8 +3969,7 @@ async function captureDependencies(
 				if (res.wsDep?.kind === "file" && session.inputs) {
 					const original = session.workspace.baselineFile?.(path.relative(session.sourceRoot, logical));
 					if (original && contentDigest(original.content) === res.wsDep.contentDigest) {
-						if (session.inputs.remember(logical, original) && original.shared)
-							TimelineInterval.use(original.computation);
+						session.inputs.remember(logical, original);
 					}
 				}
 				continue;
@@ -4988,9 +4996,8 @@ async function captureActorDependencies(
 			},
 			signal,
 		);
-		for (const { items, sharedComputation } of captured) {
+		for (const { items } of captured) {
 			for (const item of items) add(item);
-			if (sharedComputation) TimelineInterval.use(sharedComputation);
 		}
 		return { dependencies: [...dependencies.values()], taints: [...taints].sort() };
 	});

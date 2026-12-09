@@ -188,12 +188,16 @@ export function buildActionKey(
 		throw new Error("action contract identity mismatch");
 	const canonicalInput = immutableSnapshot(input.input);
 	if (!isImmutableSnapshot(canonicalInput)) throw new Error("Action input has no immutable data identity");
+	const keyInput =
+		input.tool === "bash" && asRecord(canonicalInput) && "timeout" in canonicalInput
+			? Object.fromEntries(Object.entries(canonicalInput).filter(([field]) => field !== "timeout"))
+			: canonicalInput;
 	const key = stableStringify({
 		tool: input.tool,
 		semanticsEpoch,
 		schemaHash,
 		executionFingerprint,
-		input: canonicalInput,
+		input: keyInput,
 	});
 	return Object.freeze({
 		key,
