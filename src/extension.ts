@@ -1044,45 +1044,20 @@ async function runCommand(
 }
 const SETTINGS_PAGES: Readonly<Record<string, readonly string[]>> = {
 	"Speculative action": [
-		"enabled",
-		"reuseEnabled",
-		"Save settings to",
-		"Prediction sources",
-		"Tools & execution",
-		"Advanced settings",
-		"Apply changes",
-		"Discard changes",
-		"Status",
-		"Recent events",
-		"Restore defaults",
+		"enabled", "reuseEnabled", "Save settings to", "Prediction sources", "Tools & execution",
+		"Advanced settings", "Apply changes", "Discard changes", "Status", "Recent events", "Restore defaults",
 	],
 	"Prediction sources": ["Model Drafter", "Prediction tools", "Actor probe", "Learned patterns"],
 	"Advanced settings": ["Model Drafter", "Actor probe", "Learned patterns", "Concurrency and storage"],
-	"Model Drafter": [
-		"draftModel",
-		...Object.keys(SETTING_LABELS).filter((key) => key.startsWith("drafter") || key === "candidateLimit"),
-	],
+	"Model Drafter": ["draftModel", ...Object.keys(SETTING_LABELS).filter((k) => k.startsWith("drafter") || k === "candidateLimit")],
 	"Prediction tools": ["tools"],
-	"Tools & execution": [
-		"prepareObservedOperations",
-		"Execution routes",
-		"Check Linux environment",
-		"Install / update Linux dependencies",
-	],
-	"Execution routes": [
-		"executionRouting.primary",
-		"executionRouting.nativeFallback",
-		"searchExecution",
-		"Refresh and show capabilities",
-	],
-	"Actor probe": Object.keys(SETTING_LABELS).filter((key) => key.startsWith("selfSpeculation.")),
-	"Learned patterns": Object.keys(SETTING_LABELS).filter((key) => key.startsWith("patternAware.")),
+	"Tools & execution": ["prepareObservedOperations", "Execution routes", "Check Linux environment", "Install / update Linux dependencies"],
+	"Execution routes": ["executionRouting.primary", "executionRouting.nativeFallback", "searchExecution", "Refresh and show capabilities"],
+	"Actor probe": Object.keys(SETTING_LABELS).filter((k) => k.startsWith("selfSpeculation.")),
+	"Learned patterns": Object.keys(SETTING_LABELS).filter((k) => k.startsWith("patternAware.")),
 	"Concurrency and storage": [
-		...Object.keys(SETTING_LABELS).filter((key) =>
-			/^(maxConcurrentActions|resourceCache|executionStore)/.test(key),
-		),
-		"Reclaim reusable command history",
-		"Clear reusable command history",
+		...Object.keys(SETTING_LABELS).filter((k) => /^(maxConcurrentActions|resourceCache|executionStore)/.test(k)),
+		"Reclaim reusable command history", "Clear reusable command history",
 	],
 };
 
@@ -1143,108 +1118,58 @@ async function openSettings(ctx: ExtensionContext, controller: SpeculativeAction
 		const choice = await ui.select(page, [...menu.keys(), pages.length === 1 ? CLOSE : BACK]);
 		const field = choice && menu.get(choice);
 		if (!field) {
-			if (
-				pages.length > 1 ||
-				!dirty ||
-				(await ui.confirm(
-					"Discard changes?",
-					"Close without applying the pending speculative-action changes?",
-				))
-			)
+			if (pages.length > 1 || !dirty || (await ui.confirm("Discard changes?", "Close without applying the pending speculative-action changes?")))
 				pages.pop();
 		} else if (SETTINGS_PAGES[field]) pages.push(field);
 		else if (field === "Save settings to") {
 			const scope = await ui.select(field, ["All projects", "This project", BACK]);
 			if (scope !== "All projects" && scope !== "This project") continue;
-			if (dirty && !(await ui.confirm("Discard changes?", "Switch configuration scope without applying?")))
-				continue;
+			if (dirty && !(await ui.confirm("Discard changes?", "Switch configuration scope without applying?"))) continue;
 			controller.setSettingsScope(scope === "All projects" ? "global" : "project");
 			reload();
 		} else if (field === "Apply changes") {
-			if (!dirty) {
-				ui.notify("No pending speculative-action changes.", "info");
-				continue;
-			}
+			if (!dirty) { ui.notify("No pending speculative-action changes.", "info"); continue; }
 			try {
 				await controller.setSettings(draft);
 				ui.notify("Speculative-action settings applied.", "info");
 			} catch (error) {
-				ui.notify(
-					`Speculative-action settings apply to this session but were not saved: ${errorMessage(error)}`,
-					"error",
-				);
+				ui.notify(`Speculative-action settings apply to this session but were not saved: ${errorMessage(error)}`, "error");
 			}
 			reload();
 		} else if (field === "Discard changes") draft = applied;
-		else if (field === "Status" || field === "Recent events")
-			await runCommand(field === "Status" ? "status" : "events", ctx, controller);
+		else if (field === "Status" || field === "Recent events") await runCommand(field === "Status" ? "status" : "events", ctx, controller);
 		else if (field === "Check Linux environment") await checkLinuxEnvironment(ctx, refresh);
 		else if (field === "Install / update Linux dependencies") await installLinuxDependencies(ctx, refresh);
 		else if (field === "Refresh and show capabilities") await refresh();
 		else if (field.endsWith("reusable command history")) {
 			const operation = field.startsWith("Clear") ? "clear" : "gc";
-			if (
-				operation === "clear" &&
-				!(await ui.confirm(
-					"Clear reusable command history?",
-					"Delete all reusable command results and file effects?",
-				))
-			)
+			if (operation === "clear" && !(await ui.confirm("Clear reusable command history?", "Delete all reusable command results and file effects?")))
 				continue;
 			const report = await recoverSpeculation(() => controller.maintainExecutionStorage(operation));
-			ui.notify(
-				report?.text ?? "Reusable command history maintenance failed.",
-				report && !report.failed ? "info" : "warning",
-			);
+			ui.notify(report?.text ?? "Reusable command history maintenance failed.", report && !report.failed ? "info" : "warning");
 		} else if (field === "Restore defaults") {
-			if (
-				!(await ui.confirm(
-					"Restore defaults?",
-					"Restore tuning values while keeping the production, reuse and source switches?",
-				))
-			)
+			if (!(await ui.confirm("Restore defaults?", "Restore tuning values while keeping the production, reuse and source switches?")))
 				continue;
 			const { enabled, reuseEnabled, drafterEnabled, tools, prepareObservedOperations } = draft;
 			const { multiStepEnabled, presets } = draft.patternAware;
 			const { forkEnabled, forkActionEnabled } = draft.selfSpeculation;
 			draft = normalizeSpeculativeActionSettings({
-				enabled,
-				reuseEnabled,
-				drafterEnabled,
-				tools,
-				prepareObservedOperations,
-				patternAware: {
-					enabled: draft.patternAware.enabled,
-					multiStepEnabled,
-					presets,
-				},
-				selfSpeculation: {
-					enabled: draft.selfSpeculation.enabled,
-					forkEnabled,
-					forkActionEnabled,
-				},
+				enabled, reuseEnabled, drafterEnabled, tools, prepareObservedOperations,
+				patternAware: { enabled: draft.patternAware.enabled, multiStepEnabled, presets },
+				selfSpeculation: { enabled: draft.selfSpeculation.enabled, forkEnabled, forkActionEnabled },
 			});
 		} else if (field === "tools" || field.startsWith("tool:")) {
 			const tool = field.slice(5);
 			const selection = tools.includes(tool) ? tools.filter((name) => name !== tool) : [...tools, tool];
-			draft = normalizeSpeculativeActionSettings({
-				...draft,
-				tools: field === "tools" ? undefined : selection,
-			});
+			draft = normalizeSpeculativeActionSettings({ ...draft, tools: field === "tools" ? undefined : selection });
 		} else if (field === "draftModel") {
-			const models = ctx.modelRegistry
-				.getAvailable()
-				.map((model) => `${model.provider}/${model.id}`)
-				.sort();
+			const models = ctx.modelRegistry.getAvailable().map((m) => `${m.provider}/${m.id}`).sort();
 			const active = `${USE_ACTIVE_MODEL} (${activeModelReference(ctx)})`;
 			let model = await ui.select("Drafter model", [active, ...models, CUSTOM_MODEL, BACK]);
 			if (!model || model === BACK) continue;
 			if (model === CUSTOM_MODEL) model = await ui.input("Custom drafter model", "provider/model");
 			if (model !== undefined)
-				draft = normalizeSpeculativeActionSettings({
-					...draft,
-					draftModel: model === active ? undefined : model,
-				});
+				draft = normalizeSpeculativeActionSettings({ ...draft, draftModel: model === active ? undefined : model });
 		} else {
 			const label = SETTING_LABELS[field]!;
 			const value = fieldValue(draft, field);
@@ -1254,41 +1179,26 @@ async function openSettings(ctx: ExtensionContext, controller: SpeculativeAction
 				continue;
 			}
 			let next: unknown = !value;
-			const choices =
-				field === "selfSpeculation.forkTransport"
-					? FORK_TRANSPORT_LABELS
-					: field === "searchExecution"
-						? { native: "Native Pi", captured: "Captured search (shared fixed search engine)" }
-						: undefined;
+			const choices = field === "selfSpeculation.forkTransport"
+				? FORK_TRANSPORT_LABELS
+				: field === "searchExecution"
+					? { native: "Native Pi", captured: "Captured search (shared fixed search engine)" }
+					: undefined;
 			if (choices) {
-				const choice = await ui.select(label, [...Object.values(choices), BACK]);
-				next = Object.entries(choices).find(([, name]) => name === choice)?.[0];
+				const picked = await ui.select(label, [...Object.values(choices), BACK]);
+				next = Object.entries(choices).find(([, name]) => name === picked)?.[0];
 				if (!next) continue;
 			} else if (typeof value !== "boolean") {
-				const input = await ui.input(
-					label + (bytes ? " (MiB)" : ""),
-					String(bytes ? Number(value) / 1048576 : (value ?? "")),
-				);
+				const input = await ui.input(label + (bytes ? " (MiB)" : ""), String(bytes ? Number(value) / 1048576 : (value ?? "")));
 				if (input === undefined) continue;
-				next =
-					typeof value === "number"
-						? input.trim()
-							? Number(input) * (bytes ? 1048576 : 1)
-							: NaN
-						: input.trim() || undefined;
-				if (bytes && !Number.isSafeInteger(next)) {
-					ui.notify(`Invalid ${label}.`, "warning");
-					continue;
-				}
+				next = typeof value === "number" ? (input.trim() ? Number(input) * (bytes ? 1048576 : 1) : NaN) : input.trim() || undefined;
+				if (bytes && !Number.isSafeInteger(next)) { ui.notify(`Invalid ${label}.`, "warning"); continue; }
 			}
 			const [group, member] = field.split(".");
-			const patch = member ? { ...Reflect.get(draft, group!), [member]: next } : next;
-			const updated = { ...draft, [group!]: patch };
+			const updated = { ...draft, [group!]: member ? { ...Reflect.get(draft, group!), [member]: next } : next };
 			if (typeof next === "number") {
-				if (field === "drafterTemperatureMin" && next > draft.drafterTemperatureMax)
-					updated.drafterTemperatureMax = next;
-				if (field === "drafterTemperatureMax" && next < draft.drafterTemperatureMin)
-					updated.drafterTemperatureMin = next;
+				if (field === "drafterTemperatureMin" && next > draft.drafterTemperatureMax) updated.drafterTemperatureMax = next;
+				if (field === "drafterTemperatureMax" && next < draft.drafterTemperatureMin) updated.drafterTemperatureMin = next;
 			}
 			const normalized = normalizeSpeculativeActionSettings(updated);
 			if (!isDeepStrictEqual(fieldValue(normalized, field), next)) ui.notify(`Invalid ${label}.`, "warning");

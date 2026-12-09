@@ -722,27 +722,18 @@ export class WorkspaceStructureCapture {
 					retained,
 					async (relative, entry) => {
 						options.signal?.throwIfAborted();
-						const target = path.join(absoluteRoot, relative);
-						const capturedEntry = capturedEntries.get(relative)!.captured;
-						const stat = capturedEntry.info;
-						const pool = options.content!.pool;
-						const retained = pool && (await inputs?.borrow(target, stat, pool, view));
-						if (retained) return retained;
-						const settled = options.content!.settledCache;
-						const cached = settled?.get(target, stat, capturedEntry.resolvedPath, entry.size);
-						if (cached) return cached;
-						const capturePool =
-							settled && entry.size <= settled.maxFileBytes ? settled.pool : pool;
-						const takenAtMs = Date.now();
-						const capturedFile = await captureFileContent(
-							target,
-							entry.size,
-							capturePool,
-							{ stat, view, ...(capturedEntry.resolvedPath ? { realPath: capturedEntry.resolvedPath } : {}) },
-							options.signal,
-						);
-						if (settled && capturePool === settled.pool) settled.set(target, capturedFile, takenAtMs);
-						return capturedFile;
+						return (
+							await captureWorkspaceFile(
+								path.join(absoluteRoot, relative),
+								capturedEntries.get(relative)!.captured,
+								entry.size,
+								view,
+								options.content!.pool,
+								options.content!.settledCache,
+								inputs,
+								options.signal,
+							)
+						).file;
 					},
 					{ ...options.content, signal: options.signal },
 				)
@@ -2942,15 +2933,51 @@ export class WorkspaceSandboxService {
 			let captured: WorkspaceCapturedVersions | undefined;
 			let sharedView: FilesystemReadView | undefined;
 			const cachedBaseline = !nextDirectories && reuseWatcher ? this.sourceBaselines.get(watchKey) : undefined;
-			if (
+			let baselinePools: ContentChunkPool[] | undefined;
+			let baselineCapturedAtMs: number | undefined;
+			const baselineUsable =
 				cachedBaseline &&
 				cachedBaseline.maxTreeBytes === configured.maxTreeBytes &&
 				cachedBaseline.excludesKey === excludesKey &&
-				cachedBaseline.pools.every((pool) => !pool.closed) &&
-				verifyUnchangedSourceBaseline(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal)
-			) {
+				cachedBaseline.pools.every((pool) => !pool.closed);
+			const baselineScan = baselineUsable
+				? scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal)
+				: "full";
+			if (baselineUsable && baselineScan === "unchanged") {
 				for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 				captured = cachedBaseline.captured;
+			} else if (baselineUsable && typeof baselineScan === "object" && cachedBaseline.pools.length < 6) {
+				const settledBaseline = await this.retainSettledBaseline(configured.maxTreeBytes);
+				leases.defer(settledBaseline?.release);
+				if (driver !== "overlayfs") {
+					sharedView = await openFilesystemReadView();
+					leases.defer(() => sharedView!.close());
+				}
+				const refreshed = await withFilesystemReadView(sharedView, (view) =>
+					refreshSourceBaseline(
+						sourceRoot,
+						cachedBaseline.captured,
+						baselineScan,
+						configured.excludes,
+						configured.maxTreeEntries,
+						configured.maxTreeBytes,
+						view,
+						contents,
+						settledBaseline?.cache,
+						options.inputs,
+						options.signal,
+					),
+				).catch(() => undefined);
+				options.signal?.throwIfAborted();
+				if (refreshed) {
+					captured = refreshed.captured;
+					baselineCapturedAtMs = refreshed.capturedAtMs;
+					const retainedSet = new Set<ContentChunkPool>(cachedBaseline.pools);
+					if (refreshed.usedContents && contents && !contents.closed) retainedSet.add(contents);
+					if (settledBaseline && !settledBaseline.cache.pool.closed) retainedSet.add(settledBaseline.cache.pool);
+					baselinePools = [...retainedSet];
+					for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
+				}
 			}
 			if (!captured) {
 				if (cachedBaseline) {
@@ -2959,9 +2986,10 @@ export class WorkspaceSandboxService {
 				}
 				const settledBaseline = await this.retainSettledBaseline(configured.maxTreeBytes);
 				leases.defer(settledBaseline?.release);
-				const reuseView = driver !== "overlayfs";
-				sharedView = reuseView ? await openFilesystemReadView() : undefined;
-				if (sharedView) leases.defer(() => sharedView!.close());
+				if (!sharedView && driver !== "overlayfs") {
+					sharedView = await openFilesystemReadView();
+					leases.defer(() => sharedView!.close());
+				}
 				const capturedAtMs = Date.now();
 				const capture = () => new WorkspaceStructureCapture(sourceRoot, {
 					directories: nextDirectories,
@@ -2995,35 +3023,31 @@ export class WorkspaceSandboxService {
 				if (!nextDirectories && this.oversize === prior) this.oversize = undefined;
 				if ((!nextDirectories && !captured.snapshot.complete) || [...captured.files.values()].some((file) => !file))
 					throw new Error("workspace snapshot exceeds configured limits");
-				if (!nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
-					const pools: ContentChunkPool[] = [];
-					const releases: Array<() => Promise<void>> = [];
-					if (contents && !contents.closed) {
-						pools.push(contents);
-						releases.push(contents.retain());
-					}
-					if (settledBaseline && !settledBaseline.cache.pool.closed && settledBaseline.cache.pool !== contents) {
-						pools.push(settledBaseline.cache.pool);
-						releases.push(settledBaseline.cache.pool.retain());
-					}
-					const priorCached = this.sourceBaselines.get(watchKey);
-					if (priorCached) void priorCached.release().catch(() => {});
-					this.sourceBaselines.set(watchKey, {
-						capturedAtMs,
-						maxTreeBytes: configured.maxTreeBytes,
-						excludesKey,
-						captured,
-						pools,
-						release: async () => {
-							await Promise.allSettled(releases.map((fn) => fn()));
-						},
-					});
-					if (this.sourceBaselines.size > 4) {
-						const oldestKey = this.sourceBaselines.keys().next().value!;
-						const evicted = this.sourceBaselines.get(oldestKey);
-						this.sourceBaselines.delete(oldestKey);
-						void evicted?.release().catch(() => {});
-					}
+				baselineCapturedAtMs = capturedAtMs;
+				baselinePools = [];
+				if (contents && !contents.closed) baselinePools.push(contents);
+				if (settledBaseline && !settledBaseline.cache.pool.closed && settledBaseline.cache.pool !== contents)
+					baselinePools.push(settledBaseline.cache.pool);
+			}
+			if (baselinePools && baselineCapturedAtMs !== undefined && !nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
+				const releases = baselinePools.map((pool) => pool.retain());
+				const priorCached = this.sourceBaselines.get(watchKey);
+				if (priorCached) void priorCached.release().catch(() => {});
+				this.sourceBaselines.set(watchKey, {
+					capturedAtMs: baselineCapturedAtMs,
+					maxTreeBytes: configured.maxTreeBytes,
+					excludesKey,
+					captured,
+					pools: baselinePools,
+					release: async () => {
+						await Promise.allSettled(releases.map((fn) => fn()));
+					},
+				});
+				if (this.sourceBaselines.size > 4) {
+					const oldestKey = this.sourceBaselines.keys().next().value!;
+					const evicted = this.sourceBaselines.get(oldestKey);
+					this.sourceBaselines.delete(oldestKey);
+					void evicted?.release().catch(() => {});
 				}
 			}
 			options.signal?.throwIfAborted();
@@ -3556,34 +3580,156 @@ async function preserveSnapshotMetadata(
 		),
 	};
 }
-function verifyUnchangedSourceBaseline(
+type SourceBaselineScan = "unchanged" | "full" | { readonly dirtyDirs: readonly string[]; readonly dirtyFiles: readonly string[] };
+
+function scanSourceBaselineChanges(
 	sourceRoot: string,
 	captured: WorkspaceCapturedVersions,
 	capturedAtMs: number,
 	signal?: AbortSignal,
-): boolean {
+): SourceBaselineScan {
+	const dirtyDirs: string[] = [];
+	const dirtyFiles: string[] = [];
 	let i = 0;
-	for (const [relative, { captured: prior }] of captured.entries) {
+	for (const [relative, { captured: prior, entry }] of captured.entries) {
 		if ((i++ & 63) === 0) signal?.throwIfAborted();
 		const fullPath = relative ? path.join(sourceRoot, relative) : sourceRoot;
-		let current: BigIntStats;
-		try {
-			current = lstatSync(fullPath, { bigint: true });
-		} catch {
-			return false;
+		let current: BigIntStats | undefined;
+		try { current = lstatSync(fullPath, { bigint: true }); } catch {}
+		if (current && sameFilesystemIdentity(prior.info, current)) {
+			if (current.isSymbolicLink()) {
+				try { if (readlinkSync(fullPath) === prior.link) continue; } catch {}
+			} else if (settledFilesystemStat(current, capturedAtMs, fullPath)) continue;
 		}
-		if (!sameFilesystemIdentity(prior.info, current)) return false;
-		if (current.isSymbolicLink()) {
-			try {
-				if (readlinkSync(fullPath) !== prior.link) return false;
-			} catch {
-				return false;
-			}
-		} else if (!settledFilesystemStat(current, capturedAtMs, fullPath)) {
-			return false;
+		if ((!relative && (!current || !current.isDirectory())) || entry.kind === "symlink" || entry.kind === "unsupported")
+			return "full";
+		(entry.kind === "directory" ? dirtyDirs : dirtyFiles).push(relative);
+		if (dirtyDirs.length + dirtyFiles.length > 256) return "full";
+	}
+	return dirtyDirs.length || dirtyFiles.length ? { dirtyDirs, dirtyFiles } : "unchanged";
+}
+
+async function captureWorkspaceFile(
+	target: string,
+	capturedEntry: Awaited<ReturnType<typeof captureFilesystemEntry>>,
+	size: number,
+	view: FilesystemReadView,
+	pool: ContentChunkPool | undefined,
+	settled: WorkspaceSettledFileCache | undefined,
+	inputs: ResourceObjectInputs | undefined,
+	signal?: AbortSignal,
+): Promise<{ readonly file: FileContentVersion; readonly usedPool: boolean }> {
+	const stat = capturedEntry.info;
+	const borrowed = pool && (await inputs?.borrow(target, stat, pool, view));
+	if (borrowed) return { file: borrowed, usedPool: true };
+	const cached = settled?.get(target, stat, capturedEntry.resolvedPath, size);
+	if (cached) return { file: cached, usedPool: false };
+	const capturePool = settled && size <= settled.maxFileBytes ? settled.pool : pool;
+	const takenAtMs = Date.now();
+	const file = await captureFileContent(
+		target, size, capturePool,
+		{ stat, view, ...(capturedEntry.resolvedPath ? { realPath: capturedEntry.resolvedPath } : {}) },
+		signal,
+	);
+	if (settled && capturePool === settled.pool) settled.set(target, file, takenAtMs);
+	return { file, usedPool: !!pool && capturePool === pool };
+}
+
+/** Incrementally refresh only changed directories/files from a settled baseline, failing closed to full capture. */
+async function refreshSourceBaseline(
+	sourceRoot: string,
+	prior: WorkspaceCapturedVersions,
+	scan: { readonly dirtyDirs: readonly string[]; readonly dirtyFiles: readonly string[] },
+	excludes: readonly string[],
+	maxFiles: number,
+	maxTreeBytes: number,
+	view: FilesystemReadView,
+	contents: ContentChunkPool | undefined,
+	settledCache: WorkspaceSettledFileCache | undefined,
+	inputs: ResourceObjectInputs | undefined,
+	signal?: AbortSignal,
+): Promise<{ readonly captured: WorkspaceCapturedVersions; readonly capturedAtMs: number; readonly usedContents: boolean } | undefined> {
+	const capturedAtMs = Date.now();
+	const nextEntries = new Map(prior.entries);
+	const nextFiles = new Map(prior.files);
+	const excludeSet = new Set(excludes);
+	const removed = new Set<string>();
+	const bfsQueue: string[] = [];
+	let usedContents = false;
+	const removeSubtree = (prefix: string) => {
+		const isDir = nextEntries.get(prefix)?.entry.kind === "directory";
+		nextEntries.delete(prefix);
+		nextFiles.delete(prefix);
+		if (!isDir) return;
+		const childPrefix = prefix + path.sep;
+		for (const key of nextEntries.keys())
+			if (key.startsWith(childPrefix)) { nextEntries.delete(key); nextFiles.delete(key); removed.add(key); }
+	};
+	const readFile = async (relative: string, capturedEntry: Awaited<ReturnType<typeof captureFilesystemEntry>>) => {
+		const size = Number(capturedEntry.info.size);
+		if (size > maxTreeBytes) return undefined;
+		const res = await captureWorkspaceFile(path.join(sourceRoot, relative), capturedEntry, size, view, contents, settledCache, inputs, signal);
+		if (res.usedPool) usedContents = true;
+		return res.file;
+	};
+	for (const dir of [...scan.dirtyDirs].sort((a, b) => a.length - b.length)) {
+		signal?.throwIfAborted();
+		if (!nextEntries.has(dir)) continue;
+		const priorDir = prior.entries.get(dir)!;
+		const capturedDir = await captureFilesystemEntry(dir ? path.join(sourceRoot, dir) : sourceRoot, "directory", view).catch(() => undefined);
+		if (!capturedDir?.info.isDirectory() || capturedDir.info.dev !== priorDir.captured.info.dev || capturedDir.info.ino !== priorDir.captured.info.ino)
+			return undefined;
+		nextEntries.set(dir, { captured: capturedDir, entry: captureWorkspaceStructureEntry(capturedDir, excludes) });
+		const newChildren = new Set((capturedDir.entries ?? []).filter((c) => !excludeSet.has(c.name)).map((c) => c.name));
+		for (const oldChild of priorDir.captured.entries ?? []) {
+			if (excludeSet.has(oldChild.name) || newChildren.has(oldChild.name)) continue;
+			const rel = dir ? path.join(dir, oldChild.name) : oldChild.name;
+			removed.add(rel);
+			removeSubtree(rel);
+		}
+		for (const name of newChildren) {
+			const rel = dir ? path.join(dir, name) : name;
+			if (!prior.entries.has(rel)) bfsQueue.push(rel);
 		}
 	}
-	return true;
+	for (let cursor = 0; cursor < bfsQueue.length; cursor++) {
+		signal?.throwIfAborted();
+		const rel = bfsQueue[cursor]!;
+		const capturedEntry = await captureFilesystemEntry(path.join(sourceRoot, rel), "directory", view).catch(() => undefined);
+		if (!capturedEntry) return undefined;
+		const entry = captureWorkspaceStructureEntry(capturedEntry, excludes);
+		if (entry.kind === "unsupported") return undefined;
+		nextEntries.set(rel, { captured: capturedEntry, entry });
+		if (nextEntries.size - 1 > maxFiles) return undefined;
+		if (entry.kind === "file") {
+			const file = await readFile(rel, capturedEntry);
+			if (!file || statChangeDigest(file.stat) !== entry.changeDigest) return undefined;
+			nextFiles.set(rel, file);
+		} else if (entry.kind === "directory") {
+			for (const child of capturedEntry.entries ?? []) if (!excludeSet.has(child.name)) bfsQueue.push(path.join(rel, child.name));
+		}
+	}
+	for (const rel of scan.dirtyFiles) {
+		signal?.throwIfAborted();
+		if (removed.has(rel) || !nextEntries.has(rel)) continue;
+		const capturedEntry = await captureFilesystemEntry(path.join(sourceRoot, rel), "directory", view).catch(() => undefined);
+		if (!capturedEntry?.info.isFile()) return undefined;
+		const entry = captureWorkspaceStructureEntry(capturedEntry, excludes);
+		const file = await readFile(rel, capturedEntry);
+		if (!file || statChangeDigest(file.stat) !== entry.changeDigest) return undefined;
+		nextEntries.set(rel, { captured: capturedEntry, entry });
+		nextFiles.set(rel, file);
+	}
+	if (nextEntries.size - 1 > maxFiles) return undefined;
+	let totalBytes = 0;
+	const structureEntries = new Map<string, WorkspaceStructureEntry>();
+	for (const [rel, { entry }] of nextEntries) {
+		if (entry.kind === "file" && (!nextFiles.get(rel) || (totalBytes += entry.size) > maxTreeBytes)) return undefined;
+		structureEntries.set(rel, entry);
+	}
+	await view.verify();
+	const snapshot = workspaceStructureSnapshot(sourceRoot, structureEntries, true);
+	return snapshot.complete ? { captured: { snapshot, files: nextFiles, entries: nextEntries }, capturedAtMs, usedContents } : undefined;
 }
 function synthesizeInitialSandboxStructure(
 	sandboxRoot: string,
