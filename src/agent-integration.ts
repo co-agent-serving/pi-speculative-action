@@ -1,4 +1,4 @@
-import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
+import type { AgentTool, AgentToolCall, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -84,6 +84,10 @@ export interface DraftOptionsContext {
 export type DraftModelSelection =
 	| Model<Api>
 	| ((actorModel: Model<Api>) => Model<Api> | undefined | Promise<Model<Api> | undefined>);
+export type DrafterCompleteOptions = SimpleStreamOptions & {
+	/** Optional streaming callback invoked as soon as each complete tool call finishes parsing. */
+	readonly onToolCall?: (call: AgentToolCall) => void;
+};
 /** Model services supplied by the host; prediction hints remain private source wiring. */
 export interface DrafterModelOptions {
 	/** Defaults to the Actor model when omitted or unresolved. */
@@ -95,7 +99,7 @@ export interface DrafterModelOptions {
 	readonly complete: (
 		model: Model<Api>,
 		context: Context,
-		options?: SimpleStreamOptions,
+		options?: DrafterCompleteOptions,
 	) => Promise<AssistantMessage>;
 	/** Share usage accounting with other model requests in the same user task. */
 	readonly drafterBudget?: DrafterTaskBudget;
@@ -572,6 +576,7 @@ function assembleAgentExecutionHost(
 			drafterDeterministicCandidates,
 			drafterTemperatureMin,
 			drafterTemperatureMax,
+			drafterMaxOutputTokens,
 			...policy
 		} = normalizeSpeculativeAgentSettings(await options.getSettings?.());
 		inputMaxBytes = options.config?.runtime?.resourceCacheMaxBytes ?? policy.resourceCacheMaxBytes;
@@ -585,6 +590,7 @@ function assembleAgentExecutionHost(
 				drafterDeterministicCandidates,
 				drafterTemperatureMin,
 				drafterTemperatureMax,
+				drafterMaxOutputTokens,
 				patternAware,
 				actorForkActionEnabled:
 					options.actorForkPlanSource !== undefined &&
@@ -744,7 +750,6 @@ function assembleAgentExecutionHost(
 			key: ActionKey;
 			turnID: string;
 			lastDecision: number;
-			startedAt: number;
 			run: SpeculativeRun<ToolSettlement>;
 			after?: string;
 			descriptor?: CandidateEventDescriptor;
@@ -1210,7 +1215,6 @@ function assembleAgentExecutionHost(
 						run,
 						after,
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
-						startedAt: performance.now(),
 						descriptor: owners.get(run.runID),
 						state: {
 							kind: "running",
@@ -1486,18 +1490,6 @@ function assembleAgentExecutionHost(
 		}
 	};
 	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
-		const unbounded = keep.filter((target) => actionSemantics.effect(target) === "unbounded");
-		const allMatched =
-			!unbounded.length ||
-			unbounded.every((target) =>
-				[...predictions.values()].some((p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target)),
-			);
-		// When the Actor has no exact match, keep at most one oldest running unmatched unbounded candidate
-		// that already has a meaningful head start for potential child-process handoff reuse; release
-		// freshly started unmatched sandboxes immediately so they never contend with Actor for CPU or locks.
-		const now = performance.now();
-		const minHeadStartMs = speculativeConfig().runtime.exclusiveJoinWaitBaseMs;
-		let retainedUnmatched = allMatched ? 0 : 1;
 		for (const [id, p] of predictions.entries()) {
 			if (
 				p.state.kind !== "running" ||
@@ -1509,10 +1501,6 @@ function assembleAgentExecutionHost(
 				keep.some((target) => actionKeyMatch(p.key, target))
 			)
 				continue;
-			if (retainedUnmatched > 0 && now - p.startedAt >= minHeadStartMs) {
-				retainedUnmatched--;
-				continue;
-			}
 			void releaseRun(id);
 		}
 	};
@@ -1743,6 +1731,15 @@ function assembleAgentExecutionHost(
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
 			finalizedOutputs.set(turn, finalizedActions);
+			for (const p of predictions.values()) {
+				if (
+					p.turnID === turnID &&
+					!p.after &&
+					(p.prediction.horizon ?? 0) === 0 &&
+					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
+				)
+					p.prediction.onRefuted?.();
+			}
 			releaseUnmatchedUnbounded(finalizedActions, false);
 		},
 		drafterBudgetSnapshot: drafterPlans.snapshot,

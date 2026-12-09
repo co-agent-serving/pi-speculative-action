@@ -10,7 +10,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { ActionKey } from "./action-semantics.ts";
-import type { DrafterModelOptions } from "./agent-integration.ts";
+import type { DrafterCompleteOptions, DrafterModelOptions } from "./agent-integration.ts";
 import type { CallGenerator, CompletedCall, GeneratedCall, GeneratorTurn } from "./call-generators.ts";
 import type { DrafterRequestSettings } from "./config-schema.ts";
 import {
@@ -26,7 +26,6 @@ import { BoundedRecencyMap, immutableSnapshot, stableValueHash } from "./primiti
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 import { predictionLearning } from "./settlement.ts";
 const DRAFTER_POLICY = Object.freeze({
-	maxOutputTokens: 1024,
 	maxPrivateObsChars: 4096,
 	truncateHeadFraction: 0.75,
 });
@@ -42,11 +41,11 @@ export class DrafterTaskBudget {
 	async run(input: {
 		readonly model: Model<Api>;
 		readonly context: Context;
-		readonly options?: SimpleStreamOptions;
+		readonly options?: DrafterCompleteOptions;
 		readonly complete: (
 			model: Model<Api>,
 			context: Context,
-			options?: SimpleStreamOptions,
+			options?: DrafterCompleteOptions,
 		) => Promise<AssistantMessage>;
 	}): Promise<AssistantMessage> {
 		input.options?.signal?.throwIfAborted();
@@ -129,14 +128,17 @@ export function createDrafterPlanSource(
 	const completeRequest = async (
 		batch: DrafterBatch, context: Context, signal: AbortSignal,
 		report: ((tokens: number) => void) | undefined, force?: true | string,
+		onToolCall?: (call: AgentToolCall) => void,
 	) => {
 		signal.throwIfAborted();
-		const options = {
+		const maxOutput = batch.budgetPolicy.drafterMaxOutputTokens;
+		const options: DrafterCompleteOptions = {
 			...batch.options,
-			maxTokens: Math.min(batch.options.maxTokens ?? DRAFTER_POLICY.maxOutputTokens, DRAFTER_POLICY.maxOutputTokens),
+			maxTokens: Math.min(batch.options.maxTokens ?? maxOutput, maxOutput),
 			deferred: false,
 			sessionId: batch.options.sessionId ?? input.sessionID,
 			cacheRetention: batch.options.cacheRetention ?? ("short" as const),
+			...(onToolCall ? { onToolCall } : {}),
 		};
 		const forced = !options.reasoning && force
 			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force) }
@@ -196,16 +198,6 @@ export function createDrafterPlanSource(
 		allowCascade = true,
 	): Promise<void> => {
 		await turn.request("drafter", depth ? "continuation" : "proposal", signal, async (signal, report) => {
-			const message = await completeRequest(
-				batch,
-				batch.context,
-				signal,
-				report,
-				true,
-			);
-			if (!message) return 0;
-			const calls = message.content.filter((item): item is AgentToolCall => item.type === "toolCall");
-			if (!calls.length || new Set(calls.map((call) => call.id)).size !== calls.length) return 0;
 			const members: (DrafterCall & {
 				issued?: GeneratedCall;
 				started: number;
@@ -214,53 +206,90 @@ export function createDrafterPlanSource(
 				onMismatch?: () => void;
 			})[] = [];
 			let previousWrite: string | undefined;
-			for (const [index, call] of calls.entries()) {
-				const bucket = calibrationKey(batch, call.name, depth);
-				const samples = calibration.get(bucket);
-				const stepProb = probability(samples?.matches);
-				const member: (typeof members)[number] = { call, started: performance.now(), stepProb };
-				const issued = await turn.issue(
-					{
-						group,
-						id: String(index),
-						source: "drafter",
-						tool: call.name,
-						input: call.arguments,
-						depth,
-						horizon: depth,
-						latestHorizon: depth,
-						conditionalProbability: stepProb,
-						empiricalProbability: pathProbability * stepProb,
-						adoptionProbability: probability(samples?.adoptions),
-						onFeedback: (settlement, served) => {
-							const result = predictionLearning(settlement, served);
-							const row = calibration.getOrCreate(bucket, () => ({ matches: [], adoptions: [] }));
-							if (result.matched !== undefined) {
-								observe(row.matches, Number(result.matched));
-								if (!result.matched) {
-									member.mismatched = true;
-									member.onMismatch?.();
-								}
-							}
-							if (result.adopted !== undefined) observe(row.adoptions, Number(result.adopted));
-						},
-					},
-					{ after, previousWrite, signal },
-				);
-				member.action = issued?.key;
-				member.issued = issued;
-				members.push(member);
-				if (issued) {
-					// The Drafter owns every run whose arguments depend on this private forecast.
-					const withdraw = () => {
-						const turnDone = depth > 0 ? (turn.continuationSignal ?? turn.signal).aborted : turn.signal.aborted;
-						if (!turnDone) void turn.session.release(issued.run.runID);
-					};
-					if (signal.aborted) withdraw();
-					else signal.addEventListener("abort", withdraw, { once: true });
+			const streamedIDs = new Set<string>();
+			let duplicateStreamedID = false;
+			let issueChain: Promise<void> = Promise.resolve();
+			const enqueueCall = (call: AgentToolCall) => {
+				if (streamedIDs.has(call.id)) {
+					duplicateStreamedID = true;
+					return;
 				}
-				if (issued && issued.effect !== "observation") previousWrite = issued.run.runID;
+				const index = streamedIDs.size;
+				streamedIDs.add(call.id);
+				issueChain = issueChain.then(async () => {
+					if (signal.aborted) return;
+					const bucket = calibrationKey(batch, call.name, depth);
+					const samples = calibration.get(bucket);
+					const stepProb = probability(samples?.matches);
+					const member: (typeof members)[number] = { call, started: performance.now(), stepProb };
+					const issued = await turn.issue(
+						{
+							group,
+							id: String(index),
+							source: "drafter",
+							tool: call.name,
+							input: call.arguments,
+							depth,
+							horizon: depth,
+							latestHorizon: depth,
+							conditionalProbability: stepProb,
+							empiricalProbability: pathProbability * stepProb,
+							adoptionProbability: probability(samples?.adoptions),
+							onRefuted: () => {
+								member.mismatched = true;
+								member.onMismatch?.();
+							},
+							onFeedback: (settlement, served) => {
+								const result = predictionLearning(settlement, served);
+								const row = calibration.getOrCreate(bucket, () => ({ matches: [], adoptions: [] }));
+								if (result.matched !== undefined) {
+									observe(row.matches, Number(result.matched));
+									if (!result.matched) {
+										member.mismatched = true;
+										member.onMismatch?.();
+									}
+								}
+								if (result.adopted !== undefined) observe(row.adoptions, Number(result.adopted));
+							},
+						},
+						{ after, previousWrite, signal },
+					);
+					member.action = issued?.key;
+					member.issued = issued;
+					members.push(member);
+					if (issued) {
+						// The Drafter owns every run whose arguments depend on this private forecast.
+						const withdraw = () => {
+							const turnDone = depth > 0 ? (turn.continuationSignal ?? turn.signal).aborted : turn.signal.aborted;
+							if (!turnDone) void turn.session.release(issued.run.runID);
+						};
+						if (signal.aborted) withdraw();
+						else signal.addEventListener("abort", withdraw, { once: true });
+					}
+					if (issued && issued.effect !== "observation") previousWrite = issued.run.runID;
+				});
+			};
+			const message = await completeRequest(
+				batch,
+				batch.context,
+				signal,
+				report,
+				true,
+				enqueueCall,
+			);
+			if (!message) {
+				await issueChain;
+				return members.filter((m) => m.issued).length;
 			}
+			const calls = message.content.filter((item): item is AgentToolCall => item.type === "toolCall");
+			const uniqueIDs = new Set(calls.map((call) => call.id)).size === calls.length;
+			if (!duplicateStreamedID && uniqueIDs) {
+				for (const call of calls) {
+					if (!streamedIDs.has(call.id)) enqueueCall(call);
+				}
+			}
+			await issueChain;
+			if (!calls.length || !uniqueIDs || duplicateStreamedID) return 0;
 			if (signal.aborted) return 0;
 			const results = members.map(async (member) => {
 				if (!member.issued) return;

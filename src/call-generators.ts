@@ -35,6 +35,7 @@ export interface Prediction
 	readonly mode?: string;
 	readonly feedback?: unknown;
 	onIssued?(): void;
+	onRefuted?(): void;
 	onFeedback?(settlement: PredictionSettlement, served: boolean): void;
 }
 /** Private to the generators and their learning/telemetry; only concrete calls cross the session. */

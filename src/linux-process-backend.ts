@@ -1388,6 +1388,7 @@ export class LinuxProcessReuseBackend {
 				);
 			};
 			const creation = new TimelineInterval(readyAt, performance.now());
+			const validateController = new AbortController();
 			let validating: Promise<ResourceValidation> | undefined;
 			const currentAdmission = () => session.sealing.admission;
 			const admissionFailure = (
@@ -1439,7 +1440,12 @@ export class LinuxProcessReuseBackend {
 						evidence,
 						session.incompleteReasons,
 						await session.hostReads,
-					);
+						validateController.signal,
+					).catch((error: unknown) => {
+						if (validateController.signal.aborted || currentAdmission().kind === "disposed")
+							return admissionFailure("indeterminate", "process_session_disposed");
+						throw error;
+					});
 					if (result.status !== "valid") return result;
 					if (currentAdmission().kind === "disposed")
 						return admissionFailure("indeterminate", "process_session_disposed");
@@ -1477,7 +1483,12 @@ export class LinuxProcessReuseBackend {
 									if (external.proof.kind === "incomplete")
 										throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
 									const changes = [...(await sealSessionEvidence(session, external)), ...external.changes];
-									if (!skipValidate && canReplayObservedProcess()) await validate();
+									if (!skipValidate && canReplayObservedProcess()) {
+										setImmediate(() => {
+											if (!validateController.signal.aborted && currentAdmission().kind === "unverified")
+												void validate().catch(() => undefined);
+										});
+									}
 									return changes;
 								} finally {
 									if (session.inputs && !input.signal?.aborted)
@@ -1595,6 +1606,7 @@ export class LinuxProcessReuseBackend {
 					}),
 				dispose: async () => {
 					setAdmission({ kind: "disposed" });
+					validateController.abort();
 					try {
 						await result.close();
 					} finally {
@@ -2227,6 +2239,7 @@ export class LinuxProcessReuseBackend {
 							traceTail(session.metadata, logicalCwd, { rootPid: () => rootPid, launchPath });
 						const changedInput = async () => {
 							const changes = session.workspace.sourceChanges?.();
+							if (changes?.uncertain) return true;
 							if (!changes?.paths.length || !transaction.readBefore) return false;
 							let inputs: Set<string> | undefined;
 							for (const changed of changes.paths) {
@@ -5076,6 +5089,7 @@ export async function validateTransferredProcessEvidence(
 	evidence: DynamicDependencyCertificate | undefined,
 	incompleteReasons: Iterable<string> = [],
 	readView?: FilesystemReadView,
+	signal?: AbortSignal,
 ): Promise<ResourceValidation> {
 	if (!evidence) {
 		return {
@@ -5087,7 +5101,7 @@ export async function validateTransferredProcessEvidence(
 	const blockingTaints = evidence.taints.filter((taint) => !acceptedReplayTaints().includes(taint));
 	const validation = await validateDynamicDependencyCertificate(
 		{ ...evidence, taints: blockingTaints },
-		{ maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes, readView },
+		{ maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes, readView, signal },
 	);
 	const metrics = {
 		bytesRead: validation.bytesRead,

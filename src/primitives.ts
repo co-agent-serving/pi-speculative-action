@@ -120,10 +120,29 @@ export function normalizeLogicalPath(value: string): string {
 	return normalized === "/" || /^[A-Za-z]:\/$/.test(normalized) ? normalized : normalized.replace(/\/$/, "");
 }
 /** Preserve the spelling of a resolved physical path; the backing volume may distinguish case. */
-/** An absolute POSIX path without an empty, `.` or `..` segment, backslash, or trailing slash. */
-const NORMALIZED_POSIX_KEY = /^\/(?:(?!\.{1,2}(?:\/|$))[^/\\]+(?:\/(?!\.{1,2}(?:\/|$))[^/\\]+)*)?$/;
+/** An absolute POSIX path without an empty, `.` or `..` segment, or trailing slash (optionally disallowing `\`). */
+function isNormalizedAbsolutePosix(value: string, rejectBackslash = false): boolean {
+	const len = value.length;
+	if (len === 0 || value.charCodeAt(0) !== 47) return false;
+	if (len === 1) return rejectBackslash;
+	if (value.charCodeAt(len - 1) === 47) return false;
+	let segStart = 1;
+	for (let i = 1; i <= len; i++) {
+		const ch = i < len ? value.charCodeAt(i) : 47;
+		if (ch === 47) {
+			const segLen = i - segStart;
+			if (segLen === 0) return false;
+			if (segLen === 1 && value.charCodeAt(segStart) === 46) return false;
+			if (segLen === 2 && value.charCodeAt(segStart) === 46 && value.charCodeAt(segStart + 1) === 46) return false;
+			segStart = i + 1;
+		} else if (rejectBackslash && ch === 92) {
+			return false;
+		}
+	}
+	return true;
+}
 export function filesystemPathKey(value: string): string {
-	if (path.sep === "/" && NORMALIZED_POSIX_KEY.test(value)) return value;
+	if (path.sep === "/" && isNormalizedAbsolutePosix(value, true)) return value;
 	return slash(path.resolve(value));
 }
 /** Windows drive letters never distinguish case; directory names may, so they keep their exact spelling. */
@@ -132,13 +151,11 @@ export function sameFilesystemPath(left: string, right: string): boolean {
 		process.platform === "win32" ? value.replace(/^[a-z](?=:)/u, (letter) => letter.toUpperCase()) : value;
 	return drive(left) === drive(right);
 }
-/** An absolute POSIX path without an empty, `.` or `..` segment or a trailing slash: between two, containment is a prefix. */
-const NORMALIZED_ABSOLUTE = /^(?:\/(?!\.{1,2}(?:\/|$))[^/]+)+$/;
 export function relativeFilesystemPath(root: string, target: string): string | undefined {
 	if (path.sep === "/") {
-		if (root === "/" && (target === "/" || NORMALIZED_ABSOLUTE.test(target)))
+		if (root === "/" && (target === "/" || isNormalizedAbsolutePosix(target)))
 			return target === "/" ? "" : target.slice(1);
-		if (NORMALIZED_ABSOLUTE.test(root) && NORMALIZED_ABSOLUTE.test(target))
+		if (isNormalizedAbsolutePosix(root) && isNormalizedAbsolutePosix(target))
 			return target === root ? "" : target.startsWith(`${root}/`) ? target.slice(root.length + 1) : undefined;
 	}
 	const resolvedRoot = path.resolve(root);

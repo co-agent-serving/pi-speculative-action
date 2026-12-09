@@ -388,38 +388,50 @@ async function installController(
 			const auth = await registry.getApiKeyAndHeaders(model);
 			if (!provider || !auth.ok)
 				throw new Error(auth.ok ? `Unknown provider: ${model.provider}` : auth.error);
+			const { onToolCall, ...streamOptions } = options ?? {};
 			let request: Parameters<NonNullable<SpeculativeActionExtensionDependencies["onDrafterResponse"]>>[2];
-			const message = await provider
-				.streamSimple({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl }, llmContext, {
-					...options,
-					apiKey: options?.apiKey ?? auth.apiKey,
-					onPayload: dependencies.onDrafterResponse
-						? async (payload, model) => {
-								const next = await options?.onPayload?.(payload, model);
-								try {
-									const selected = asRecord(next === undefined ? payload : next);
-									request = {
-										...(selected?.tool_choice === undefined ? {} : { toolChoice: selected.tool_choice }),
-										toolNames: Array.isArray(selected?.tools)
-											? selected.tools.flatMap((tool) => {
-													const definition = asRecord(tool);
-													const name = asRecord(definition?.function)?.name ?? definition?.name;
-													return typeof name === "string" ? [name] : [];
-												})
-											: [],
-									};
-								} catch {
-									/* Diagnostics cannot change the provider payload. */
-								}
-								return next;
+			const stream = provider.streamSimple({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl }, llmContext, {
+				...streamOptions,
+				apiKey: streamOptions.apiKey ?? auth.apiKey,
+				onPayload: dependencies.onDrafterResponse
+					? async (payload, model) => {
+							const next = await streamOptions.onPayload?.(payload, model);
+							try {
+								const selected = asRecord(next === undefined ? payload : next);
+								request = {
+									...(selected?.tool_choice === undefined ? {} : { toolChoice: selected.tool_choice }),
+									toolNames: Array.isArray(selected?.tools)
+										? selected.tools.flatMap((tool) => {
+												const definition = asRecord(tool);
+												const name = asRecord(definition?.function)?.name ?? definition?.name;
+												return typeof name === "string" ? [name] : [];
+											})
+										: [],
+								};
+							} catch {
+								/* Diagnostics cannot change the provider payload. */
 							}
-						: options?.onPayload,
-					headers: { ...auth.headers, ...options?.headers },
-					env: { ...auth.env, ...options?.env },
-				})
-				.result();
+							return next;
+						}
+					: streamOptions.onPayload,
+				headers: { ...auth.headers, ...streamOptions.headers },
+				env: { ...auth.env, ...streamOptions.env },
+			});
+			if (onToolCall) {
+				const tracker = new ActorStreamPreviewTracker();
+				for await (const update of stream) {
+					for (const preview of tracker.observe(update)) {
+						try {
+							onToolCall({ type: "toolCall", ...preview.call });
+						} catch {
+							/* Streaming emission cannot abort the underlying drafter completion. */
+						}
+					}
+				}
+			}
+			const message = await stream.result();
 			try {
-				dependencies.onDrafterResponse?.(message, options?.sessionId, request);
+				dependencies.onDrafterResponse?.(message, streamOptions.sessionId, request);
 			} catch {
 				/* Reporting cannot change inference. */
 			}

@@ -62,7 +62,7 @@ const inputPartition = (resource: string, descendants = false) =>
 const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
 	minJoinWaitMs: 30,
-	unseenHeadStartMultiplier: 1.5,
+	unseenHeadStartMultiplier: 1,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
