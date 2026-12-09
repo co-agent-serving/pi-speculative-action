@@ -1524,7 +1524,7 @@ function assembleAgentExecutionHost(
 						settlePrediction(id, p, settlement, served);
 					};
 					if (
-						result.served && result.producerRunID && match.kind === "exact" && relation &&
+						result.served && result.producerRunID && relation &&
 						!p.after && p.state.kind === "running" && id !== result.producerRunID
 					) {
 						// Reserve this observation while the equivalent root handle confirms its physical producer.

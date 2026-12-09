@@ -1565,6 +1565,17 @@ function sameWorkspaceChangeSnapshot(
 }
 // Internal staging files are excluded from the captured workspace.
 const SANDBOX_STAGING_FILE_PREFIX = ".pi-speculative-";
+const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
+	maxWatchers: 8,
+	maxSourceBaselines: 4,
+	maxSettledBaselineBytes: 128 * 1024 * 1024,
+	maxSettledFileBytes: 16 * 1024 * 1024,
+	maxSettledBaselineEntries: 16384,
+	abortCheckIntervalMask: 63,
+	syncMaterializeDirectMaxBytes: 524288,
+	syncMaterializeAsyncChunkMaxBytes: 65536,
+});
+type InMemoryFileOverlay = ReadonlyMap<string, { readonly content: ContentVersion; readonly mode: number }>;
 export interface WorkspaceCheckpoint {
 	readonly token: WorldCheckpoint;
 	readonly sourceRoot: string;
@@ -1637,7 +1648,7 @@ export class WorkspaceSandboxService {
 		}
 		const shared = new ResourceVersionManager(sourceRoot);
 		this.watchers.set(watchKey, shared);
-		if (this.watchers.size > 8) {
+		if (this.watchers.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxWatchers) {
 			const oldestKey = this.watchers.keys().next().value!;
 			this.watchers.get(oldestKey)?.close();
 			this.watchers.delete(oldestKey);
@@ -1765,9 +1776,9 @@ export class WorkspaceSandboxService {
 		  }
 		| undefined
 	> {
-		const maxBaselineBytes = Math.min(maxBytes, 128 * 1024 * 1024);
-		const maxFileBytes = Math.min(maxBaselineBytes, 16 * 1024 * 1024);
-		const maxEntries = 16384;
+		const maxBaselineBytes = Math.min(maxBytes, WORKSPACE_SANDBOX_CACHE_POLICY.maxSettledBaselineBytes);
+		const maxFileBytes = Math.min(maxBaselineBytes, WORKSPACE_SANDBOX_CACHE_POLICY.maxSettledFileBytes);
+		const maxEntries = WORKSPACE_SANDBOX_CACHE_POLICY.maxSettledBaselineEntries;
 		if (
 			!this.baseline ||
 			this.baseline.pool.closed ||
@@ -2465,6 +2476,39 @@ export class WorkspaceSandboxService {
 		options.signal?.throwIfAborted();
 		return Object.freeze(qualified);
 	}
+	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): {
+		readonly overlay: Map<string, { readonly content: ContentVersion; readonly mode: number }>;
+		readonly ancestors: readonly SandboxWorkspaceChange[];
+	} | undefined {
+		const lineage: WorkspaceCheckpoint[] = [];
+		for (let current: WorkspaceCheckpoint | undefined = parent; current; current = current.parent) {
+			if (current.committed) break;
+			lineage.push(current);
+		}
+		const overlay = new Map<string, { readonly content: ContentVersion; readonly mode: number }>();
+		const ancestors: SandboxWorkspaceChange[] = [];
+		for (const ancestor of lineage.reverse()) {
+			for (const change of ancestor.changes) {
+				if (change.validationOnly) continue;
+				// Only pure in-place regular-file content updates keep directory listings, symlinks, modes, and existence intact.
+				if (
+					change.kind === "directory" ||
+					change.operation !== "write_contents" ||
+					change.before === undefined ||
+					change.after === undefined ||
+					change.beforeMode === undefined ||
+					change.object !== undefined ||
+					change.aliases !== undefined ||
+					change.afterMode !== undefined ||
+					change.afterModified !== undefined
+				)
+					return undefined;
+				ancestors.push(change);
+				overlay.set(filesystemPathKey(change.target), { content: change.after, mode: change.beforeMode });
+			}
+		}
+		return { overlay, ancestors };
+	}
 	private async executeMutation(
 		context: SpeculativeToolExecutionContext,
 		options: WorkspaceSandboxOptions,
@@ -2472,17 +2516,26 @@ export class WorkspaceSandboxService {
 		const execute = (context.action.executionContext as ToolInvocation | undefined)?.filesystem;
 		if (!execute) throw new Error("Workspace execution requires an explicitly bound filesystem operation");
 		const sourceRoot = path.resolve(context.cwd);
-		// Root mutations keep writes in memory; hard links and chained actions need a private workspace.
-		if (!context.parentCheckpoint && options.inPlaceMutations !== false)
-			try {
-				return this.createBranch(
-					await this.executeFilesystemMutation(context, execute),
-					sourceRoot,
-					context.action,
-				);
-			} catch (error) {
-				if (error !== LINKED_INPUT) throw error;
+		const parent = this.checkpoint(context.parentCheckpoint, sourceRoot);
+		// Root and pure in-place chained mutations keep writes in memory; hard links and structural ancestors need a private workspace.
+		if (options.inPlaceMutations !== false) {
+			const inherited = parent ? this.inMemoryAncestorOverlay(parent) : { overlay: undefined, ancestors: undefined };
+			if (inherited) {
+				const releaseAncestors = inherited.ancestors?.length ? retainWorkspaceChanges(inherited.ancestors) : undefined;
+				try {
+					return this.createBranch(
+						await this.executeFilesystemMutation(context, execute, undefined, inherited.overlay, inherited.ancestors),
+						sourceRoot,
+						context.action,
+						parent,
+					);
+				} catch (error) {
+					if (error !== LINKED_INPUT) throw error;
+				} finally {
+					await releaseAncestors?.();
+				}
 			}
+		}
 		return this.fork({
 			cwd: sourceRoot,
 			action: context.action,
@@ -2496,6 +2549,8 @@ export class WorkspaceSandboxService {
 		context: SpeculativeToolExecutionContext,
 		execute: NonNullable<ToolInvocation["filesystem"]>,
 		workspace?: SandboxWorkspaceContext,
+		overlay?: InMemoryFileOverlay,
+		ancestors?: readonly SandboxWorkspaceChange[],
 	): Promise<WorkspaceExecutionSnapshot> {
 		const contents = workspace?.contents ?? (await this.createContentPool());
 		const release = contents?.retain();
@@ -2565,12 +2620,19 @@ export class WorkspaceSandboxService {
 				const previous = changes.get(key);
 				if (previous?.kind === "directory") throw new Error("Workspace file input changed type");
 				// Reuse the preimage until a private write requires reading the new physical state.
+				const inherited = !previous && !workspace ? overlay?.get(key) : undefined;
+				if (inherited) {
+					const disk = await view.stat(file).catch(ignoreMissing);
+					if (!disk?.isFile() || disk.nlink > 1n) throw LINKED_INPUT;
+				}
 				const before =
 					previous && (!workspace || previous.validationOnly)
 						? previous.before === undefined
 							? undefined
 							: { content: previous.before, mode: previous.beforeMode! }
-						: await readRegularState(file, undefined, view, contents);
+						: inherited
+							? { content: inherited.content, mode: inherited.mode }
+							: await readRegularState(file, undefined, view, contents);
 				let aliases: readonly string[] | undefined;
 				if (!previous && before && "identity" in before && before.identity && before.identity.nlink > 1n) {
 					if (!workspace) throw LINKED_INPUT;
@@ -2696,11 +2758,12 @@ export class WorkspaceSandboxService {
 								code: "ENOENT",
 							});
 						const known = changes.get(key)!;
-						if (!workspace && known.kind !== "directory" && !known.validationOnly)
+						if (!workspace && known.kind !== "directory" && (!known.validationOnly || overlay?.has(key)))
 							return {
 								isDirectory: () => false,
 								type: "file",
-								size: includeSize ? known.after?.byteLength : undefined,
+								size: includeSize ? (!known.validationOnly ? known.after?.byteLength : known.before?.byteLength) : undefined,
+								realPath: logical,
 							};
 						const info = await view.stat(file, fields !== "entry");
 						const kind = filesystemModeType(info.mode);
@@ -2735,7 +2798,7 @@ export class WorkspaceSandboxService {
 						const target = path.resolve(sourceRoot, logical);
 						const key = filesystemPathKey(target);
 						const known = changes.get(key);
-						if (known && !known.validationOnly) return true;
+						if ((known && !known.validationOnly) || overlay?.has(key)) return true;
 						const descendants = ["names", "entries", "tree_entries", "tree_content"].includes(scope);
 						const overlaps = (change: SandboxWorkspaceChange) =>
 							!change.validationOnly &&
@@ -2745,6 +2808,7 @@ export class WorkspaceSandboxService {
 									: change.aliases?.some((alias) => filesystemPathKey(alias) === key)) ||
 								(descendants && containsFilesystemPath(target, change.target)));
 						for (const change of changes.values()) if (overlaps(change)) return true;
+						if (ancestors?.some(overlaps)) return true;
 						for (
 							let parent = this.checkpoint(context.parentCheckpoint, sourceRoot);
 							parent;
@@ -2859,7 +2923,7 @@ export class WorkspaceSandboxService {
 				changes: workspace ? captured : ownSandboxChanges(captured),
 				readInputs,
 				executionMetrics: {},
-				dispose: workspace ? undefined : retainWorkspaceChanges(captured),
+				dispose: workspace ? undefined : retainWorkspaceChanges(ancestors?.length ? [...captured, ...ancestors] : captured),
 			};
 			if (readInputs) readVersions = [];
 			return snapshot;
@@ -3043,7 +3107,7 @@ export class WorkspaceSandboxService {
 						await Promise.allSettled(releases.map((fn) => fn()));
 					},
 				});
-				if (this.sourceBaselines.size > 4) {
+				if (this.sourceBaselines.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxSourceBaselines) {
 					const oldestKey = this.sourceBaselines.keys().next().value!;
 					const evicted = this.sourceBaselines.get(oldestKey);
 					this.sourceBaselines.delete(oldestKey);
@@ -4783,7 +4847,7 @@ async function materializeWorkspaceTree(
 		signal?.throwIfAborted();
 		if (process.platform === "linux") {
 			for (let i = 0; i < level.length; i++) {
-				if ((i & 63) === 0) signal?.throwIfAborted();
+				if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 				mkdirSync(level[i]!, { recursive: true });
 			}
 		} else {
@@ -4808,10 +4872,10 @@ async function materializeWorkspaceTree(
 	const asyncPrimaryFiles: typeof primaryFiles = [];
 	if (process.platform === "linux") {
 		for (let i = 0; i < primaryFiles.length; i++) {
-			if ((i & 63) === 0) signal?.throwIfAborted();
+			if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 			const item = primaryFiles[i]!;
 			const { target, mode, content } = item;
-			if (content.byteLength <= 524288) {
+			if (content.byteLength <= WORKSPACE_SANDBOX_CACHE_POLICY.syncMaterializeDirectMaxBytes) {
 				const direct =
 					content.byteLength === 0
 						? undefined
@@ -4833,7 +4897,10 @@ async function materializeWorkspaceTree(
 			asyncPrimaryFiles,
 			async ({ target, mode, content }) => {
 				signal?.throwIfAborted();
-				if (process.platform === "linux" && content.byteLength <= 65536) {
+				if (
+					process.platform === "linux" &&
+					content.byteLength <= WORKSPACE_SANDBOX_CACHE_POLICY.syncMaterializeAsyncChunkMaxBytes
+				) {
 					const block = content.byteLength > 0 ? await readContent(content, 0, content.byteLength) : undefined;
 					signal?.throwIfAborted();
 					writeExclusiveSync(target, mode, block);

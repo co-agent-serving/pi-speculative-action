@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { aborted, promisify } from "node:util";
-import { cp, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, link, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { fauxText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -355,6 +355,7 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 	const readTool = createReadTool(cwd);
 	const writeTool = createWriteTool(cwd);
 	const sandbox = new WorkspaceSandboxService();
+	const forkSpy = vi.spyOn(sandbox, "fork");
 	const branches = sandbox.createExecutionWorld();
 	const inputs = resourceWorld();
 	const target = path.join(cwd, "A");
@@ -405,6 +406,24 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 		expect(await late.completion).toMatchObject({ status: "completed", output: content("later") });
 		expect(parents).toEqual([undefined, expect.any(String), undefined]);
 		expect(released).toEqual([parent.runID, child.runID]);
+		expect(forkSpy).not.toHaveBeenCalled();
+
+		// Chained in-place edits and reads stay in memory; hardlinked targets fall back to a private workspace.
+		const e1 = session.speculate({ tool: "write", input: { path: "A", content: "v2" } });
+		const e2 = session.speculate({ tool: "write", input: { path: "A", content: "v3" } }, { after: e1.runID });
+		expect(await e2.completion).toMatchObject({ status: "completed" });
+		const r2 = session.speculate(read("A"), { after: e2.runID });
+		expect(await r2.completion).toMatchObject({ status: "completed", output: content("v3") });
+		expect(forkSpy).not.toHaveBeenCalled();
+		expect(await session.execute({ tool: "write", input: { path: "A", content: "v2" } })).toMatchObject({ served: true });
+		expect(await session.execute({ tool: "write", input: { path: "A", content: "v3" } })).toMatchObject({ served: true });
+		expect(await session.execute(read("A"))).toMatchObject({ served: true, output: content("v3") });
+		expect(await readFile(target, "utf8")).toBe("v3");
+		await link(target, path.join(cwd, "A-alias"));
+		const linked = session.speculate({ tool: "write", input: { path: "A", content: "v4" } });
+		expect(await linked.completion).toMatchObject({ status: "completed" });
+		expect(forkSpy).toHaveBeenCalledTimes(1);
+		session.release(linked.runID);
 
 		await using host = disposable(systemHost(cwd, [readTool], { executionSession: session }));
 		await host.start("producer");
@@ -429,10 +448,14 @@ const okCompletion = (runID: string, text = "ok"): RunCompletion<ToolSettlement>
 	status: "completed", output: output(text), served: false, producerRunID: runID, toolExecution: interval(),
 });
 
-test.each([true, false])("credits two exact predictions by the returned producer (merged: %s)", async (merged) => {
+test.each([
+	[true, "exact"],
+	[true, "inputs"],
+	[false, "exact"],
+] as const)("credits two predictions by the returned producer (merged: %s, reuse: %s)", async (merged, reuseKind) => {
 	const [finished, actorWaiting, bothIssued, aliasReceipt, credited] = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
 	const feedback: Array<[string, string, boolean]> = [];
-	const value = { output: output("file"), toolExecution: interval(), producerRunID: "run-1", reuseKind: "exact" as const };
+	const value = { output: output("file"), toolExecution: interval(), producerRunID: "run-1", reuseKind };
 	let handles = 0;
 	const session: ExecutionSession<ToolSettlement> = {
 		speculate() {
