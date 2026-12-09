@@ -31,7 +31,7 @@ const DRAFTER_POLICY = Object.freeze({
 	maxOutputTokens: 1024,
 	continuationsPerDepth: 2,
 	minContinuationProbability: 0.2,
-	maxObsWaitMs: 1000,
+	maxObsWaitMs: 1500,
 	maxPrivateObsChars: 4096,
 	truncateHeadFraction: 0.75,
 });
@@ -362,10 +362,10 @@ export function createDrafterPlanSource(
 					const reconcile = async () => {
 						const actual = Promise.all(visible.map((m) => results[members.indexOf(m)]!));
 						const forecasts = new Map<string, DrafterObservation>();
-						// Never spend modelMs guessing a tool observation if the real tool finishes within modelMs.
+						// Never spend a forecast round trip (2 * modelMs) if the real tool finishes sooner.
 						const missing = visible.filter((m) => !m.result);
 						const modelMs = latencies.get(latencyKey(batch)) ?? 0;
-						const waitMs = missing.length && modelMs > 0 ? Math.min(modelMs, DRAFTER_POLICY.maxObsWaitMs) : 0;
+						const waitMs = missing.length && modelMs > 0 ? Math.min(modelMs * 2, DRAFTER_POLICY.maxObsWaitMs) : 0;
 						if (waitMs > 0) await waitForCompletion(actual, signal, waitMs);
 						if (signal.aborted) return;
 						const pending = visible.filter((m) => !m.result);

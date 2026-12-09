@@ -3147,18 +3147,37 @@ export class WorkspaceSandboxService {
 					: undefined;
 			if (overlay) sandboxRoot = overlay.root;
 			leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
-			const metadata = await preserveSnapshotMetadata(
-				sourceRoot,
-				live ? overlay!.upperRoot : sandboxRoot,
-				processRoot,
-				process.platform === "linux" && !!options.liveLower,
-				original,
-				pinObject,
-				live ? sandboxRoot : undefined,
-				options.signal,
-				pinObjectSync,
-				!live,
-			);
+			const overlayRootStat = live ? await lstat(sandboxRoot, { bigint: true }) : undefined;
+			const fastLiveOverlay =
+				live &&
+				overlayRootStat !== undefined &&
+				captured.snapshot.complete &&
+				(await canSynthesizeLiveOverlay(sandboxRoot, original, overlayRootStat));
+			const metadata = fastLiveOverlay
+				? await preserveLiveOverlayMetadata(
+						sourceRoot,
+						sandboxRoot,
+						overlay!.upperRoot,
+						processRoot,
+						process.platform === "linux" && !!options.liveLower,
+						original,
+						overlayRootStat!,
+						pinObject,
+						pinObjectSync,
+						options.signal,
+					)
+				: await preserveSnapshotMetadata(
+						sourceRoot,
+						live ? overlay!.upperRoot : sandboxRoot,
+						processRoot,
+						process.platform === "linux" && !!options.liveLower,
+						original,
+						pinObject,
+						live ? sandboxRoot : undefined,
+						options.signal,
+						pinObjectSync,
+						!live,
+					);
 			options.signal?.throwIfAborted();
 			const clock = overlay
 				? {
@@ -3174,7 +3193,15 @@ export class WorkspaceSandboxService {
 			const storage = { sandboxRoot, clock };
 			const sourceChanges = () => versions.changesSince(cursor);
 			let initialStructure: WorkspaceStructureSnapshot | undefined;
-			if (
+			if (fastLiveOverlay) {
+				initialStructure = await synthesizeLiveOverlayStructure(
+					sandboxRoot,
+					captured.snapshot,
+					original,
+					overlayRootStat!,
+					options.signal,
+				);
+			} else if (
 				!live &&
 				process.platform === "linux" &&
 				!!options.liveLower &&
@@ -3186,13 +3213,13 @@ export class WorkspaceSandboxService {
 					captured.snapshot,
 					metadata.pinnedByResource,
 				);
-				if (initialStructure) {
-					const clockHandle = await openWorkspaceChangeClock(storage);
-					try {
-						await advanceWorkspaceChangeClock(clockHandle, initialStructure);
-					} finally {
-						await clockHandle.handle.close();
-					}
+			}
+			if (initialStructure) {
+				const clockHandle = await openWorkspaceChangeClock(storage);
+				try {
+					await advanceWorkspaceChangeClock(clockHandle, initialStructure);
+				} finally {
+					await clockHandle.handle.close();
 				}
 			}
 			if (!initialStructure) {
@@ -3436,6 +3463,165 @@ async function captureSnapshotMetadata(sourceRoot: string, copiedRoot = sourceRo
 		return original;
 	});
 }
+async function canSynthesizeLiveOverlay(
+	sandboxRoot: string,
+	original: ReadonlyMap<string, BigIntStats>,
+	overlayRootStat: BigIntStats,
+): Promise<boolean> {
+	const rootStat = original.get("");
+	if (!rootStat) return false;
+	let sample: [string, BigIntStats] | undefined;
+	for (const [resource, stat] of original) {
+		if (stat.dev !== rootStat.dev) return false;
+		if (!sample && resource && (stat.isFile() || stat.isDirectory())) sample = [resource, stat];
+	}
+	if (!sample) return true;
+	const probed = await lstat(path.join(sandboxRoot, sample[0]), { bigint: true }).catch(() => undefined);
+	return (
+		probed !== undefined &&
+		probed.dev === overlayRootStat.dev &&
+		probed.ino === sample[1].ino &&
+		probed.ctimeNs === sample[1].ctimeNs &&
+		probed.mtimeNs === sample[1].mtimeNs
+	);
+}
+function parseMountAtimePolicy(mounts: string | undefined) {
+	const policies = mounts
+		? mounts
+				.trim()
+				.split("\n")
+				.map((line) => {
+					const fields = line.split(" ");
+					return {
+						root: fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+							String.fromCharCode(Number.parseInt(octal, 8)),
+						),
+						flags: fields[5]!.split(","),
+					};
+				})
+				.sort((a, b) => b.root.length - a.root.length)
+		: [];
+	return (target: string, directory: boolean) => {
+		const flags = policies.find((mount) => containsFilesystemPath(mount.root, target))?.flags ?? [];
+		return flags.includes("noatime") || flags.includes("ro") || (directory && flags.includes("nodiratime"))
+			? 1
+			: flags.includes("relatime")
+				? 2
+				: 0;
+	};
+}
+async function preserveLiveOverlayMetadata(
+	sourceRoot: string,
+	overlayRoot: string,
+	upperRoot: string,
+	processRoot: string,
+	native: boolean,
+	original: ReadonlyMap<string, BigIntStats>,
+	overlayRootStat: BigIntStats,
+	pin?: (target: string) => Promise<BigIntStats>,
+	pinSync?: (target: string) => BigIntStats,
+	signal?: AbortSignal,
+) {
+	signal?.throwIfAborted();
+	const mounts = native ? readFileSync("/proc/self/mountinfo", "utf8") : undefined;
+	const atimePolicy = parseMountAtimePolicy(mounts);
+	const overlayDev = overlayRootStat.dev;
+	const overlayBlksize = overlayRootStat.blksize;
+	const fileAtimePolicy = atimePolicy(sourceRoot, false);
+	const dirAtimePolicy = atimePolicy(sourceRoot, true);
+	const objects = new Map<string, string>();
+	const rows: [BigIntStats, BigIntStats, number][] = [];
+	const modes = new Map<string, number>();
+	let i = 0;
+	for (const [resource, source] of original) {
+		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
+		if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+		i++;
+		modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
+		const physical =
+			resource === ""
+				? overlayRootStat
+				: ({ ...source, dev: overlayDev, blksize: overlayBlksize } as BigIntStats);
+		const physKey = `${physical.dev}:${physical.ino}`;
+		if (objects.has(physKey)) continue;
+		objects.set(physKey, `${source.dev}:${source.ino}`);
+		if (native) rows.push([physical, source, source.isDirectory() ? dirAtimePolicy : fileAtimePolicy]);
+	}
+	const image = native ? path.join(processRoot, "metadata.json") : undefined;
+	if (image) {
+		const upperStat = pinSync ? pinSync(upperRoot) : await pin!(upperRoot);
+		const rootSource = original.get("")!;
+		if (upperStat.dev !== overlayRootStat.dev || upperStat.ino !== overlayRootStat.ino) {
+			objects.set(`${upperStat.dev}:${upperStat.ino}`, `${rootSource.dev}:${rootSource.ino}`);
+			rows.push([upperStat, rootSource, dirAtimePolicy]);
+		}
+		rows.push([
+			pinSync ? pinSync(path.dirname(overlayRoot)) : await pin!(path.dirname(overlayRoot)),
+			await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot))),
+			atimePolicy(path.dirname(sourceRoot), true),
+		]);
+		await writeFile(
+			image,
+			JSON.stringify(
+				rows.map(([physical, source, policy]) => [
+					...[physical, source].map((stat) => SNAPSHOT_METADATA_FIELDS.map((field) => String(stat[field]))),
+					policy,
+				]),
+			),
+			{ flag: "wx", mode: 0o600 },
+		);
+	}
+	const mappings = new Map(rows.map((row) => [`${row[0].dev}:${row[0].ino}`, row]));
+	return { image, mounts, objects, mappings, pinnedByResource: undefined, modes };
+}
+async function synthesizeLiveOverlayStructure(
+	sandboxRoot: string,
+	baseline: WorkspaceStructureSnapshot,
+	original: ReadonlyMap<string, BigIntStats>,
+	overlayRootStat: BigIntStats,
+	signal?: AbortSignal,
+): Promise<WorkspaceStructureSnapshot> {
+	const overlayDev = overlayRootStat.dev;
+	const entries = new Map<string, WorkspaceStructureEntry>();
+	let i = 0;
+	for (const [relative, baseEntry] of baseline.entries) {
+		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
+		if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+		i++;
+		const source = original.get(relative);
+		if (!source) return baseline;
+		const projected = relative === "" ? overlayRootStat : ({ ...source, dev: overlayDev } as BigIntStats);
+		const change = {
+			changeDigest: statChangeDigest(projected),
+			changeTimeMs: statMilliseconds(projected, "ctime"),
+		};
+		if (baseEntry.kind === "file") {
+			entries.set(relative, {
+				...baseEntry,
+				...change,
+				object: `${overlayDev}:${source.ino}`,
+			});
+		} else if (baseEntry.kind === "directory") {
+			entries.set(relative, {
+				...baseEntry,
+				...change,
+				...(baseEntry.observed
+					? {
+							observed:
+								relative === ""
+									? (Object.fromEntries(
+											FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, overlayRootStat[field]]),
+										) as FilesystemObservationEvidence)
+									: { ...baseEntry.observed, dev: overlayDev, blksize: overlayRootStat.blksize },
+						}
+					: {}),
+			});
+		} else {
+			entries.set(relative, { ...baseEntry, ...change });
+		}
+	}
+	return workspaceStructureSnapshot(sandboxRoot, entries, baseline.complete);
+}
 async function preserveSnapshotMetadata(
 	sourceRoot: string,
 	sandboxRoot: string,
@@ -3452,29 +3638,7 @@ async function preserveSnapshotMetadata(
 	const original = captured ?? (await captureSnapshotMetadata(sourceRoot));
 	const names = [...original.keys()].sort((a, b) => a.length - b.length);
 	const mounts = native ? readFileSync("/proc/self/mountinfo", "utf8") : undefined;
-	const policies = mounts
-		? mounts
-				.trim()
-				.split("\n")
-				.map((line) => {
-					const fields = line.split(" ");
-					return {
-						root: fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-							String.fromCharCode(Number.parseInt(octal, 8)),
-						),
-						flags: fields[5]!.split(","),
-					};
-				})
-				.sort((a, b) => b.root.length - a.root.length)
-		: [];
-	const atimePolicy = (target: string, directory: boolean) => {
-		const flags = policies.find((mount) => containsFilesystemPath(mount.root, target))?.flags ?? [];
-		return flags.includes("noatime") || flags.includes("ro") || (directory && flags.includes("nodiratime"))
-			? 1
-			: flags.includes("relatime")
-				? 2
-				: 0;
-	};
+	const atimePolicy = parseMountAtimePolicy(mounts);
 	// Check each parent before populating its children: a stale checkout may contain a symlink in its place.
 	const resourceDepth = (resource: string) => (resource ? slash(resource).split("/").length : 0);
 	const directoryLevels = new Map<number, string[]>();
