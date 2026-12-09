@@ -298,6 +298,8 @@ interface Entry<Output> extends CandidateStoreEntry {
 	phase: EntryPhase;
 	preparing?: boolean;
 	executionReadyAt?: number;
+	unadoptable?: string;
+	unadoptableAbort?: AbortController;
 	joinAborted?: boolean;
 	disposed?: boolean;
 	inputSource?: object;
@@ -763,6 +765,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								entry.preparing = false;
 								entry.executionReadyAt ??= performance.now();
 							},
+							onUnadoptable: (reason) => {
+								entry.unadoptable ??= reason;
+								entry.unadoptableAbort?.abort();
+							},
 						},
 						parent,
 					),
@@ -859,10 +865,34 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					lease = entry.work.acquire(this.nextID());
 					if (!lease) continue;
 				}
+				if (
+					actor &&
+					entry.route.reuse === "exclusive_branch" &&
+					entry.work.execution.status === "running" &&
+					entry.unadoptable
+				) {
+					entry.joinAborted = true;
+					if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
+					skipped?.add(entry);
+					this.hooks.rejection?.(call, {
+						candidateID: entry.id,
+						match,
+						cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
+					});
+					continue;
+				}
 				let waitSignal = signal;
 				let joinController: AbortController | undefined;
 				let joinTimer: ReturnType<typeof setTimeout> | undefined;
+				let unadoptableController: AbortController | undefined;
 				const runtimeCfg = speculativeConfig().runtime;
+				if (
+					actor &&
+					entry.route.reuse === "exclusive_branch" &&
+					entry.work.execution.status === "running"
+				) {
+					unadoptableController = entry.unadoptableAbort ??= new AbortController();
+				}
 				if (
 					actor &&
 					entry.route.reuse === "exclusive_branch" &&
@@ -898,13 +928,28 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), joinBudgetMs);
 					joinTimer.unref?.();
-					waitSignal = AbortSignal.any([signal, joinController.signal]);
 				}
+				const extraSignals = [
+					...(joinController ? [joinController.signal] : []),
+					...(unadoptableController ? [unadoptableController.signal] : []),
+				];
+				if (extraSignals.length) waitSignal = AbortSignal.any([signal, ...extraSignals]);
 				let waiting: Awaited<ReturnType<typeof waitForCompletion<typeof entry.work.completion extends Promise<infer T> ? T : never>>>;
 				try {
 					waiting = await waitForCompletion(entry.work.completion, waitSignal);
 				} finally {
 					if (joinTimer !== undefined) clearTimeout(joinTimer);
+				}
+				if (unadoptableController?.signal.aborted && !signal.aborted) {
+					entry.joinAborted = true;
+					if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
+					skipped?.add(entry);
+					this.hooks.rejection?.(call, {
+						candidateID: entry.id,
+						match,
+						cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
+					});
+					continue;
 				}
 				if (joinController?.signal.aborted && !signal.aborted) {
 					entry.joinAborted = true;

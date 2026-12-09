@@ -277,7 +277,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		exclusiveJoinWaitMinHeadStartMs: 25,
 		exclusiveJoinWaitBaseMs: 1200,
 		exclusiveJoinWaitHeadStartMultiplier: 10,
-		exclusiveJoinWaitMaxMs: 15000,
+		exclusiveJoinWaitMaxMs: 4000,
 		logCharacters: 120,
 		sourceFailureCharacters: 200,
 	},

@@ -1348,6 +1348,7 @@ export class ProvenanceCertificateStore {
 				this.inputEntrySummaries.clear();
 				this.lastInputCatalogs.clear();
 				this.lastPreparedCatalogs.clear();
+				clearDecodedCertificateCache();
 				return {
 					removedCertificates: before.roots.filter((record) => record.kind !== "input").length,
 					removedInputVersions: before.roots.filter((record) => record.kind === "input").length,
@@ -1965,9 +1966,64 @@ async function publishImmutable(
 		if (!renamed) await rm(temporary, { force: true });
 	}
 }
+const DECODED_CERT_CACHE_MAX_ENTRIES = 128;
+const DECODED_CERT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const decodedCertificateCache = new Map<
+	string,
+	{
+		readonly cert: ProcessProvenanceCertificate;
+		readonly maxManifestChunks: number;
+		readonly bytes: number;
+	}
+>();
+let decodedCertificateCacheBytes = 0;
+function clearDecodedCertificateCache(): void {
+	decodedCertificateCache.clear();
+	decodedCertificateCacheBytes = 0;
+}
+function certificateMaxManifestChunks(cert: ProcessProvenanceCertificate): number {
+	let max = 0;
+	for (const event of cert.result.journal) {
+		if (event.kind !== "workspace") continue;
+		for (const state of [event.before, event.after]) {
+			if (state.kind === "file" && "chunks" in state.data && state.data.chunks.length > max)
+				max = state.data.chunks.length;
+		}
+	}
+	return max;
+}
 function decodeCertificate(value: unknown): ProcessProvenanceCertificate | undefined {
+	if (typeof value !== "string") return undefined;
+	const cached = decodedCertificateCache.get(value);
+	if (cached) {
+		if (cached.maxManifestChunks <= speculativeConfig().filesystem.maxManifestChunks) {
+			decodedCertificateCache.delete(value);
+			decodedCertificateCache.set(value, cached);
+			return cached.cert;
+		}
+		return undefined;
+	}
 	try {
-		return typeof value === "string" ? parseProcessCertificate(JSON.parse(value)) : undefined;
+		const parsed = parseProcessCertificate(JSON.parse(value));
+		if (parsed && value.length <= DECODED_CERT_CACHE_MAX_BYTES / 2) {
+			const entry = {
+				cert: parsed,
+				maxManifestChunks: certificateMaxManifestChunks(parsed),
+				bytes: value.length,
+			};
+			while (
+				decodedCertificateCache.size >= DECODED_CERT_CACHE_MAX_ENTRIES ||
+				decodedCertificateCacheBytes + entry.bytes > DECODED_CERT_CACHE_MAX_BYTES
+			) {
+				const oldest = decodedCertificateCache.entries().next().value;
+				if (!oldest) break;
+				decodedCertificateCache.delete(oldest[0]);
+				decodedCertificateCacheBytes -= oldest[1].bytes;
+			}
+			decodedCertificateCache.set(value, entry);
+			decodedCertificateCacheBytes += entry.bytes;
+		}
+		return parsed;
 	} catch {
 		return undefined;
 	}

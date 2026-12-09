@@ -1761,3 +1761,94 @@ test("fast-aborts runtime_sandbox still in preparation and counts head start onl
 			}
 		});
 });
+
+test("immediately wakes Actor and skips join wait when exclusive_branch signals onUnadoptable", async () => {
+	const route: SpeculativeExecutionRoute = {
+		isolation: "runtime_sandbox",
+		reuse: "exclusive_branch",
+		scope: "runtime",
+		backend: "linux_process_reuse",
+		fingerprint: "sandbox-unadoptable-v1",
+	};
+	const cfg = new SpeculativeConfiguration({
+		runtime: {
+			exclusiveJoinWaitMinHeadStartMs: 0,
+			exclusiveJoinWaitBaseMs: 3000,
+			exclusiveJoinWaitHeadStartMultiplier: 2,
+			exclusiveJoinWaitMaxMs: 5000,
+		},
+	});
+	const preGate = gated();
+	const midGate = gated();
+	let triggerMidUnadoptable: ((reason: string) => void) | undefined;
+	const rejections: Array<{ code: string; detail?: string }> = [];
+	await cfg.run(async () => {
+		const session = new LocalExecutionSession<string>({
+			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+			key: async (call) =>
+				PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, {
+					fingerprint: "sandbox-unadoptable-v1",
+				}),
+			route: async () => route,
+			authorize: async () => ({ ok: true }),
+			capture: async () => undefined,
+			native: async (call) => `native:${(call.input as { command: string }).command}`,
+			fork: async (call, _key, _route, _runID, signal, resources) => {
+				const cmd = (call.input as { command: string }).command;
+				resources.onExecutionReady?.();
+				if (cmd === "already-unadoptable") {
+					resources.onUnadoptable?.("top_evidence:mutable:/tmp/lock");
+					await Promise.race([preGate.wait(), aborted(signal, preGate)]);
+					signal.throwIfAborted();
+				} else {
+					triggerMidUnadoptable = (reason) => resources.onUnadoptable?.(reason);
+					await Promise.race([midGate.wait(), aborted(signal, midGate)]);
+					signal.throwIfAborted();
+				}
+				return {
+					...capturedText(`spec:${cmd}`, async () => `spec:${cmd}`),
+					backend: route.backend,
+					compatibility: { status: "compatible", backend: route.backend, executionFingerprint: route.fingerprint },
+					resources: [],
+					commit: async () => `spec:${cmd}`,
+					dispose: async () => {},
+				};
+			},
+			rejection: (_call, rejection) => {
+				rejections.push({ code: rejection.cause.code, detail: rejection.cause.detail });
+			},
+		});
+		try {
+			// Case 1: Already marked unadoptable before Actor arrives -> 0ms skip-wait!
+			const preCall: ExecutionCall = { tool: "bash", input: { command: "already-unadoptable" } };
+			const runPre = session.speculate(preCall);
+			await preGate.entered;
+			const t0 = performance.now();
+			const preRes = await session.execute(preCall);
+			const preWait = performance.now() - t0;
+			expect(preRes).toMatchObject({ output: "native:already-unadoptable", served: false });
+			expect(preWait).toBeLessThan(200);
+			await runPre.completion;
+
+			// Case 2: Marked unadoptable mid-join -> wakes Actor immediately instead of waiting 3000ms!
+			const midCall: ExecutionCall = { tool: "bash", input: { command: "mid-unadoptable" } };
+			const runMid = session.speculate(midCall);
+			await midGate.entered;
+			const t1 = performance.now();
+			setTimeout(() => triggerMidUnadoptable?.("nested_trace:output_status_changed_during_execution"), 40);
+			const midRes = await session.execute(midCall);
+			const midWait = performance.now() - t1;
+			expect(midRes).toMatchObject({ output: "native:mid-unadoptable", served: false });
+			expect(midWait).toBeLessThan(400);
+			expect(rejections).toEqual([
+				{ code: "process_provenance_indeterminate", detail: "top_evidence:mutable:/tmp/lock" },
+				{ code: "process_provenance_indeterminate", detail: "nested_trace:output_status_changed_during_execution" },
+			]);
+			await runMid.completion;
+		} finally {
+			preGate.release();
+			midGate.release();
+			await session.close();
+		}
+	});
+});

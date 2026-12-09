@@ -415,6 +415,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												signal: context.signal,
 												onOperationAdopted: context.onOperationAdopted,
 												acceptOperationScope: context.acceptOperationScope,
+												onUnadoptable: context.onUnadoptable,
 											});
 											context.onExecutionReady?.();
 											try {
@@ -490,6 +491,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							context.signal.throwIfAborted();
 							if (
 								preparation.kind === "full" ||
+								session?.unadoptable?.() ||
 								isPoisonedEffectCommit(error) ||
 								!(error instanceof UnprovenWorkspaceRead) ||
 								error.plan.kind === "unrecoverable"

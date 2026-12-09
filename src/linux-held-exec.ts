@@ -293,15 +293,29 @@ export function executionDomainProof(
 				{
 					dev: bigint;
 					ino: bigint;
+					hasSymlink: boolean;
 				}
 			>();
 			let supported = since !== undefined;
-			const observe = (target: string, contents: boolean) => {
+			const observe = (target: string, contents: boolean): boolean => {
 				let first = true;
+				const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
+				let ancestorHasSymlink = false;
 				for (;;) {
+					const previous = lookedUp.get(target);
+					if (previous) {
+						const key = `${previous.dev}:${previous.ino}`;
+						bindings.set(key, {
+							dev: previous.dev,
+							ino: previous.ino,
+							contents: bindings.get(key)?.contents || (first && contents),
+						});
+						if (first && contents) objects.set(key, { dev: previous.dev, ino: previous.ino, path: target });
+						ancestorHasSymlink = previous.hasSymlink;
+						break;
+					}
 					try {
-						const previous = lookedUp.get(target);
-						const info = previous ?? lstatSync(target, { bigint: true });
+						const info = lstatSync(target, { bigint: true });
 						const key = `${info.dev}:${info.ino}`;
 						bindings.set(key, {
 							dev: info.dev,
@@ -309,16 +323,23 @@ export function executionDomainProof(
 							contents: bindings.get(key)?.contents || (first && contents),
 						});
 						if (first && contents) objects.set(key, { dev: info.dev, ino: info.ino, path: target });
-						if (previous) break;
-						lookedUp.set(target, { dev: info.dev, ino: info.ino });
+						visited.push({ path: target, dev: info.dev, ino: info.ino, isSymlink: info.isSymbolicLink() });
 					} catch (error) {
 						if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+						ancestorHasSymlink = true;
 					}
 					const parent = path.dirname(target);
 					if (target === parent) break;
 					target = parent;
 					first = false;
 				}
+				let hasSymlink = ancestorHasSymlink;
+				for (let index = visited.length - 1; index >= 0; index--) {
+					const item = visited[index]!;
+					hasSymlink = hasSymlink || item.isSymlink;
+					lookedUp.set(item.path, { dev: item.dev, ino: item.ino, hasSymlink });
+				}
+				return hasSymlink;
 			};
 			try {
 				for (const input of dependencies) {
@@ -350,12 +371,15 @@ export function executionDomainProof(
 								}
 							}
 						}
-						observe(target, true);
+						const mayHaveSymlink = observe(target, true);
 						// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
-						try {
-							observe(realpathSync.native(target), true);
-						} catch (error) {
-							if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+						if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
+							try {
+								const resolved = realpathSync.native(target);
+								if (resolved !== target) observe(resolved, true);
+							} catch (error) {
+								if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+							}
 						}
 					}
 				}

@@ -269,8 +269,15 @@ export function processWeakKey(prototype: ExecPrototype): Sha256Digest {
 	return digestObject({ prototype: normalizePrototype(prototype) });
 }
 export function dependencyPathsetKey(certificate: DynamicDependencyCertificate): Sha256Digest {
-	return digestObject(
-		normalizeDependencies(certificate.dependencies).map((dependency) => {
+	if (normalizedDependencyCertificates.has(certificate)) {
+		const cached = cachedPathsetKeys.get(certificate);
+		if (cached) return cached;
+	}
+	const dependencies = normalizedDependencyCertificates.has(certificate)
+		? certificate.dependencies
+		: normalizeDependencies(certificate.dependencies);
+	const key = digestObject(
+		dependencies.map((dependency) => {
 			const identity = { kind: dependency.kind, path: dependency.path };
 			switch (dependency.kind) {
 				case "file":
@@ -306,6 +313,8 @@ export function dependencyPathsetKey(certificate: DynamicDependencyCertificate):
 			}
 		}),
 	);
+	if (normalizedDependencyCertificates.has(certificate)) cachedPathsetKeys.set(certificate, key);
+	return key;
 }
 export function processStrongKey(
 	weakKey: Sha256Digest,
@@ -332,6 +341,7 @@ export function sealProcessCertificate(input: ProcessCertificateInput): ProcessP
 		dependencies: normalizeDependencies(evidence.dependencies),
 		taints: [...new Set(evidence.taints)].sort(),
 	});
+	normalizedDependencyCertificates.add(dependencyCertificate);
 	const result = normalizeResult(input.result, prototype);
 	// These records are already captured and validated; public key functions still normalize raw callers.
 	const weakKey = digestObject({ prototype });
@@ -419,7 +429,15 @@ export function certificateReplayable(
 }
 // Only this module's owned, validated records may skip capture, never arbitrary frozen inputs.
 const normalizedCertificates = new WeakSet<object>();
+const normalizedDependencyCertificates = new WeakSet<DynamicDependencyCertificate>();
+const cachedPathsetKeys = new WeakMap<DynamicDependencyCertificate, Sha256Digest>();
 const normalizedPrototypes = new WeakSet<ExecPrototype>();
+export function isNormalizedCertificate(value: unknown): value is ProcessProvenanceCertificate {
+	return typeof value === "object" && value !== null && normalizedCertificates.has(value);
+}
+export function isNormalizedDependencyCertificate(value: DynamicDependencyCertificate): boolean {
+	return normalizedDependencyCertificates.has(value);
+}
 const standardDescriptorFields = new Set<string>([
 	"fd", "type", "flagsDigest", "endpointDigest", "contentDigest", "eof",
 ] satisfies (keyof InheritedFileDescriptor)[]);

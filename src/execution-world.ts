@@ -744,6 +744,8 @@ export interface ExecutionResourceContext {
 	readonly onPreparationStart?: () => void;
 	/** Optional lifecycle hook: sandbox preparation completed and actual tool execution is starting. */
 	readonly onExecutionReady?: () => void;
+	/** Optional lifecycle hook: backend already proved this exclusive branch cannot be adopted whole. */
+	readonly onUnadoptable?: (reason: string) => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =

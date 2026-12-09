@@ -289,6 +289,8 @@ export interface LinuxProcessSession {
 	}>;
 	readonly ownership: ProcessHandoffOwnership;
 	readonly metrics: () => LinuxProcessReuseMetrics;
+	/** True once the session already recorded an irrecoverable whole-branch provenance failure. */
+	readonly unadoptable?: () => boolean;
 	/** Seal the session's owned workspace interval before validation. */
 	readonly seal: (
 		changes: readonly SandboxWorkspaceChange[],
@@ -834,6 +836,7 @@ export class LinuxProcessReuseBackend {
 							reusableTopLevel = { prototype, scheduling };
 							plan = await this.planPrototype(prototype, projection, acceptProducer, {
 								signal: request.signal,
+								skipInitialValidate: true,
 							});
 							if (this.disposal || !plan?.certificate.result.exit) return;
 							request.signal?.throwIfAborted();
@@ -1295,7 +1298,7 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope"> & {
+		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable"> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly sourceRoot: string;
@@ -1441,23 +1444,26 @@ export class LinuxProcessReuseBackend {
 					phase = {
 						kind: "sealing",
 						dispatch,
-						promise: this.withProducer(async () => {
-							await session.lifecycle.drain();
-							try {
-								const external = await privateCommits(
-									session,
-									session.sealing.privateSince ?? 0,
-									sessionWriters(session),
-								);
-								if (external.proof.kind === "incomplete")
-									throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
-								const changes = [...(await sealSessionEvidence(session, external)), ...external.changes];
-								if (!skipValidate && canReplayObservedProcess()) await validate();
-								return changes;
-							} finally {
-								if (session.inputs) await this.publishFileInputs(session.inputs, session);
-							}
-						}),
+						promise: this.withProducer(() =>
+							withRetainedFilesystemReadView(async () => {
+								await session.lifecycle.drain();
+								try {
+									const external = await privateCommits(
+										session,
+										session.sealing.privateSince ?? 0,
+										sessionWriters(session),
+									);
+									if (external.proof.kind === "incomplete")
+										throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
+									const changes = [...(await sealSessionEvidence(session, external)), ...external.changes];
+									if (!skipValidate && canReplayObservedProcess()) await validate();
+									return changes;
+								} finally {
+									if (session.inputs && !input.signal?.aborted)
+										await this.publishFileInputs(session.inputs, session);
+								}
+							}),
+						),
 					};
 				}
 				return phase.promise;
@@ -1466,6 +1472,7 @@ export class LinuxProcessReuseBackend {
 				ownership: session.ownership,
 				computationDependencies: () => Object.freeze([...session.computations]),
 				executionBindings: () => orderedBindings(session.executionBindings),
+				unadoptable: () => session.incompleteReasons.size > 0,
 				executor: {
 					execute: (request) =>
 						execute("tool", async () => {
@@ -1705,6 +1712,7 @@ export class LinuxProcessReuseBackend {
 			// One physical session setup, shared by every result that depended on it.
 			preparation: undefined as TimelineDependency | undefined,
 			incompleteReasons: new Set<string>(),
+			onUnadoptable: input.onUnadoptable,
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
@@ -2442,7 +2450,7 @@ export class LinuxProcessReuseBackend {
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
 								for (const reason of observation.incompleteReasons)
-									session.incompleteReasons.add(`nested_trace:${reason}`);
+									markSessionUnadoptable(session, `nested_trace:${reason}`);
 							}
 							if (!delta.complete) {
 								stage = "transaction_capture";
@@ -2554,8 +2562,19 @@ export class LinuxProcessReuseBackend {
 								sources.flatMap((child) => child.evidence ?? []),
 								privateBefore,
 							);
-							if (evidence.incompleteReasons.length)
+							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
+								if (outlet) {
+									for (const reason of evidence.incompleteReasons) {
+										if (
+											reason.startsWith("mutable:") ||
+											reason.startsWith("denied:") ||
+											reason.startsWith("external_write:")
+										)
+											markSessionUnadoptable(session, `top_evidence:${reason}`);
+									}
+								}
+							}
 							const taints = new Set<ProvenanceTaint>(evidence.taints);
 							dependencyCertificate = {
 								complete: evidence.complete,
@@ -2697,7 +2716,7 @@ export class LinuxProcessReuseBackend {
 							// Its command captures the effects whole: what it observed joins the command's evidence, measured from the command's start.
 							if (unattributed?.complete && !unattributed.incompleteReasons.length)
 								writer!.observation = unattributed;
-							else session.incompleteReasons.add(`nested_capture:${detail}`);
+							else markSessionUnadoptable(session, `nested_capture:${detail}`);
 						}
 						const exit = exitOutcome(outcome);
 						return {
@@ -2813,12 +2832,14 @@ export class LinuxProcessReuseBackend {
 			artifacts,
 			excludedCertificates,
 			signal = session?.signal,
+			skipInitialValidate = false,
 		}: {
 			session?: ActiveSession;
 			live?: readonly ProcessProvenanceCertificate[];
 			artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>;
 			excludedCertificates?: ReadonlySet<Sha256Digest>;
 			signal?: AbortSignal;
+			skipInitialValidate?: boolean;
 		} = {},
 	): Promise<ReadyProcessPlan | undefined> {
 		if (!live && !(await this.store.hasWeakKey(weakKey, executablePath, signal))) return;
@@ -2883,7 +2904,7 @@ export class LinuxProcessReuseBackend {
 				proof?.seal(plan.certificate.dependencyCertificate.dependencies, (target) =>
 					projection.toPhysical(target),
 				) ?? (() => true);
-			if (!validate()) {
+			if (!skipInitialValidate && !validate()) {
 				this.setError(session, `input_admission:${proof?.reason}`);
 				await plan.artifacts.dispose();
 				return;
@@ -3315,6 +3336,10 @@ function reusedComputation(
 		TimelineInterval.unknownReuse(`${certificate.id}:${certificate.createdAt}`);
 	return { computation, shared: acquired?.waiting, reused: true };
 }
+function markSessionUnadoptable(session: ActiveSession, reason: string): void {
+	session.incompleteReasons.add(reason);
+	if (session.adoptable) session.onUnadoptable?.(reason);
+}
 async function sealSessionEvidence(
 	session: ActiveSession,
 	external: Awaited<ReturnType<typeof privateCommits>>,
@@ -3326,16 +3351,16 @@ async function sealSessionEvidence(
 		taints: ["trace_incomplete"],
 	};
 	if (!capture.complete) {
-		session.incompleteReasons.add(`top_capture:${capture.reason}`);
+		markSessionUnadoptable(session, `top_capture:${capture.reason}`);
 		return [];
 	}
 	const effects = diffWorkspaceStructures(capture.before, capture.after, capture.changes, session.projection);
 	if (!effects.complete) {
-		session.incompleteReasons.add(`top_effects:${effects.reason ?? "incomplete"}`);
+		markSessionUnadoptable(session, `top_effects:${effects.reason ?? "incomplete"}`);
 		throw new Error(`top-level workspace effects are incomplete: ${effects.reason ?? "unknown"}`);
 	}
 	const committedChanges = sandboxWorkspaceChanges(session.sourceRoot, effects);
-	if (!session.adoptable) {
+	if (!session.adoptable || session.incompleteReasons.size > 0) {
 		if (committedChanges.length || external.changes.length) session.workspace.processCoverage?.observeWrite();
 		return committedChanges;
 	}
@@ -3349,13 +3374,13 @@ async function sealSessionEvidence(
 			external,
 			writers.flatMap((writer) => writer.evidence ?? []),
 		);
-		for (const reason of evidence.incompleteReasons) session.incompleteReasons.add(`top_evidence:${reason}`);
+		for (const reason of evidence.incompleteReasons) markSessionUnadoptable(session, `top_evidence:${reason}`);
 		session.sealing.topLevelEvidence = {
 			...evidence,
 			complete: evidence.complete && session.incompleteReasons.size === 0,
 		};
 	} catch (error) {
-		session.incompleteReasons.add(`top_seal:${errorMessage(error)}`);
+		markSessionUnadoptable(session, `top_seal:${errorMessage(error)}`);
 	}
 	return committedChanges;
 }

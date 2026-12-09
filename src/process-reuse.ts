@@ -39,6 +39,8 @@ import type {
 import {
 	certificateReplayable,
 	dependencyPathsetKey,
+	isNormalizedCertificate,
+	isNormalizedDependencyCertificate,
 	processStrongKey,
 	referencedArtifacts,
 	sealProcessCertificate,
@@ -85,6 +87,7 @@ export type ProvenanceValidation = ValidatedProcessInputs | Exclude<DynamicDepen
 export function observeProcessInputs(
 	weakKey: Sha256Digest,
 	capture: (evidence: DynamicDependencyCertificate) => Promise<DynamicDependencyValidation | undefined>,
+	knownStrongKey?: (evidence: DynamicDependencyCertificate) => Sha256Digest | undefined,
 ) {
 	const observe = sharedWalk(
 		(evidence: DynamicDependencyCertificate) =>
@@ -92,11 +95,13 @@ export function observeProcessInputs(
 				result && result.status !== "indeterminate"
 					? {
 							status: "valid" as const,
-							strongKey: processStrongKey(weakKey, {
-								complete: true,
-								dependencies: result.dependencies,
-								taints: [],
-							}),
+							strongKey:
+								(result.status === "valid" ? knownStrongKey?.(evidence) : undefined) ??
+								processStrongKey(weakKey, {
+									complete: true,
+									dependencies: result.dependencies,
+									taints: [],
+								}),
 							dependencies: result.dependencies,
 							filesRead: result.filesRead,
 							bytesRead: result.bytesRead,
@@ -147,7 +152,9 @@ export async function validateDynamicDependencyCertificate(
 			const current: DynamicDependency[] = [];
 			const changed: string[] = [];
 			// Independent observations: checked concurrently, settled in certificate order (the strong key hashes that order).
-			const expectations = structuredClone(certificate.dependencies);
+			const expectations = isNormalizedDependencyCertificate(certificate)
+				? certificate.dependencies
+				: structuredClone(certificate.dependencies);
 			// Names missing from one directory, or its own entries, share one listing of it within a validation.
 			const readView = (target: string) =>
 				(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
@@ -529,19 +536,24 @@ export class ProcessReusePlanner {
 			: this.store.candidatesByWeakKey(weakKey, request.executablePath, request.excludedCertificates, signal);
 		const reasons = new Set<ProcessReuseMissReason>();
 		const changedDependencies = new Set<string>();
-		const currentInputs = observeProcessInputs(weakKey, async (evidence) => {
-			metrics.pathsetsValidated++;
-			const observation = await validateDynamicDependencyCertificate(evidence, {
-				...request.validation,
-				acceptedTaints,
-				signal,
-			});
-			metrics.filesRead += observation.filesRead;
-			metrics.bytesRead += observation.bytesRead;
-			if (observation.status === "stale")
-				for (const changed of observation.changed) changedDependencies.add(changed);
-			return observation;
-		});
+		const knownStrongKeys = new WeakMap<DynamicDependencyCertificate, Sha256Digest>();
+		const currentInputs = observeProcessInputs(
+			weakKey,
+			async (evidence) => {
+				metrics.pathsetsValidated++;
+				const observation = await validateDynamicDependencyCertificate(evidence, {
+					...request.validation,
+					acceptedTaints,
+					signal,
+				});
+				metrics.filesRead += observation.filesRead;
+				metrics.bytesRead += observation.bytesRead;
+				if (observation.status === "stale")
+					for (const changed of observation.changed) changedDependencies.add(changed);
+				return observation;
+			},
+			(evidence) => knownStrongKeys.get(evidence),
+		);
 		for await (const certificate of certificates) {
 			signal.throwIfAborted();
 			metrics.candidateCertificates++;
@@ -558,6 +570,12 @@ export class ProcessReusePlanner {
 				continue;
 			}
 			metrics.eligibleCertificates++;
+			if (
+				isNormalizedCertificate(certificate) &&
+				isNormalizedDependencyCertificate(certificate.dependencyCertificate) &&
+				certificate.weakKey === weakKey
+			)
+				knownStrongKeys.set(certificate.dependencyCertificate, certificate.strongKey);
 			const validation = await currentInputs(certificate.dependencyCertificate);
 			if (!validation) {
 				reasons.add("validation_indeterminate");
