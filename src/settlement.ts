@@ -41,26 +41,16 @@ export interface ValidationMetrics {
 	readonly filesRead: number;
 	readonly mode: "watcher" | "exact";
 }
-export type ResourceValidation = {
-	readonly metrics: ValidationMetrics;
-} & (
-	| {
-			readonly status: "valid";
-	  }
-	| ({
-			readonly cause: ResolutionCause & {
-				readonly stage: "freshness";
-			};
-	  } & (
-			| {
-					readonly status: "stale";
-					/** Changed inputs were revoked while independent computations survived; one observation rebuild may help. */
-					readonly reconstruct?: true;
-			  }
-			| {
-					readonly status: "indeterminate";
-			  }
-	  ))
+export type ResourceValidation = { readonly metrics: ValidationMetrics } & (
+	| { readonly status: "valid" }
+	| ({ readonly cause: ResolutionCause & { readonly stage: "freshness" } } & (
+		| {
+			readonly status: "stale";
+			/** Changed inputs were revoked while independent computations survived; one observation rebuild may help. */
+			readonly reconstruct?: true;
+		}
+		| { readonly status: "indeterminate" }
+	))
 );
 export interface PredictionIdentity {
 	readonly id: string;
@@ -121,34 +111,9 @@ export function predictionLearning(settlement: PredictionSettlement, served?: bo
 	};
 }
 export type SourceRequestSettlement =
-	| {
-			readonly status: "produced";
-			readonly proposalCount: number;
-	  }
-	| {
-			readonly status: "empty";
-			readonly cause?: ResolutionCause & {
-				readonly stage: "source";
-			};
-	  }
-	| {
-			readonly status: "timeout";
-			readonly cause: ResolutionCause & {
-				readonly stage: "source";
-			};
-	  }
-	| {
-			readonly status: "error";
-			readonly cause: ResolutionCause & {
-				readonly stage: "source";
-			};
-	  }
-	| {
-			readonly status: "aborted";
-			readonly cause: ResolutionCause & {
-				readonly stage: "source";
-			};
-	  };
+	| { readonly status: "produced"; readonly proposalCount: number }
+	| { readonly status: "empty"; readonly cause?: ResolutionCause & { readonly stage: "source" } }
+	| { readonly status: "timeout" | "error" | "aborted"; readonly cause: ResolutionCause & { readonly stage: "source" } };
 export type SourceRequestKind = "proposal" | "continuation" | "observation";
 export interface SourceRequestIdentity {
 	readonly source: string;
@@ -545,39 +510,16 @@ export class RuntimeSubscriptions<Events> {
 	}
 }
 export type CandidateExecutionState<Output> =
-	| {
-			readonly status: "created";
-	  }
-	| {
-			readonly status: "running";
-			readonly startedAt: number;
-	  }
-	| {
-			readonly status: "succeeded";
-			readonly output: Output;
-			readonly toolExecution: TimelineInterval;
-			readonly executionMs: number;
-	  }
-	| {
-			readonly status: "failed" | "cancelled";
-			readonly cause: ResolutionCause;
-			readonly executionMs: number;
-	  };
+	| { readonly status: "created" }
+	| { readonly status: "running"; readonly startedAt: number }
+	| { readonly status: "succeeded"; readonly output: Output; readonly toolExecution: TimelineInterval; readonly executionMs: number }
+	| { readonly status: "failed" | "cancelled"; readonly cause: ResolutionCause; readonly executionMs: number };
 export type CandidateReservation =
-	| {
-			readonly kind: "shared";
-			readonly owners: readonly string[];
-	  }
-	| {
-			readonly kind: "exclusive";
-			readonly status: "available" | "reserved" | "consumed";
-			readonly turnID?: string;
-	  };
+	| { readonly kind: "shared"; readonly owners: readonly string[] }
+	| { readonly kind: "exclusive"; readonly status: "available" | "reserved" | "consumed"; readonly turnID?: string };
 export type CandidateExecutionSettlement<Output> = Extract<
 	CandidateExecutionState<Output>,
-	{
-		readonly status: "succeeded" | "failed" | "cancelled";
-	}
+	{ readonly status: "succeeded" | "failed" | "cancelled" }
 >;
 type CandidateReservationLeaseState = "active" | "released" | "consumed";
 /** One acquired reservation. Every exit can safely call `release`; adoption makes it a no-op. */

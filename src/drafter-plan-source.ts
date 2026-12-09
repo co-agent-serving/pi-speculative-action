@@ -73,32 +73,18 @@ export class DrafterTaskBudget {
 }
 /** Probability calibration follows actual tool context and workflow shape, never argument churn. */
 export function drafterOpportunityKey(
-	model: Model<Api>,
-	context: Context,
-	schemas?: Readonly<Record<string, string>>,
-	hints: readonly {
-		readonly tool: string;
-		readonly horizon?: number;
-	}[] = [],
-	kind = "root",
+	model: Model<Api>, context: Context, schemas?: Readonly<Record<string, string>>,
+	hints: readonly { readonly tool: string; readonly horizon?: number }[] = [], kind = "root",
 ): string {
-	const previous = [...context.messages]
-		.reverse()
-		.find(
-			(message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall"),
-		);
-	const calls =
-		previous?.role === "assistant"
-			? [...new Set(previous.content.flatMap((part) => (part.type === "toolCall" ? [part.name] : [])))].sort()
-			: [];
+	const previous = [...context.messages].reverse().find(
+		(m) => m.role === "assistant" && m.content.some((part) => part.type === "toolCall"),
+	);
+	const calls = previous?.role === "assistant"
+		? [...new Set(previous.content.flatMap((part) => (part.type === "toolCall" ? [part.name] : [])))].sort()
+		: [];
 	return JSON.stringify([
-		model.provider,
-		model.api,
-		model.baseUrl,
-		model.id,
-		kind,
-		stableValueHash(schemas ?? context.tools ?? []),
-		calls,
+		model.provider, model.api, model.baseUrl, model.id, kind,
+		stableValueHash(schemas ?? context.tools ?? []), calls,
 		[...new Set(hints.map((hint) => JSON.stringify([hint.tool, hint.horizon ?? 0])))].sort(),
 	]);
 }
@@ -161,34 +147,21 @@ export function createDrafterPlanSource(
 		if (samples.length > speculativeConfig().prediction.calibrationWindow) samples.shift();
 	};
 	const completeRequest = async (
-		batch: DrafterBatch,
-		context: Context,
-		signal: AbortSignal,
-		report: ((tokens: number) => void) | undefined,
-		force?: true | string,
+		batch: DrafterBatch, context: Context, signal: AbortSignal,
+		report: ((tokens: number) => void) | undefined, force?: true | string,
 	) => {
 		signal.throwIfAborted();
 		const options = {
-			...batch.options,
-			deferred: false,
+			...batch.options, deferred: false,
 			sessionId: batch.options.sessionId ?? input.sessionID,
 			cacheRetention: batch.options.cacheRetention ?? ("short" as const),
 		};
-		const forced =
-			!options.reasoning && force
-				? {
-						onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force),
-					}
-				: {};
+		const forced = !options.reasoning && force
+			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force) }
+			: {};
 		const started = performance.now();
 		const response = await waitForCompletion(
-			budget
-				.run({
-					model: batch.model,
-					context,
-					options: { ...options, ...forced, signal },
-					complete: input.complete,
-				})
+			budget.run({ model: batch.model, context, options: { ...options, ...forced, signal }, complete: input.complete })
 				.then((message) => {
 					if (!message) return undefined;
 					report?.(calculateContextTokens(message.usage));
@@ -241,30 +214,18 @@ export function createDrafterPlanSource(
 							],
 						}
 					: selected;
-			const model =
-				(typeof draftModel === "function" ? await draftModel(actorModel) : draftModel) ?? actorModel;
+			const model = (typeof draftModel === "function" ? await draftModel(actorModel) : draftModel) ?? actorModel;
 			if (signal.aborted) return undefined;
 			const key = drafterOpportunityKey(model, startInput.context, data.schemaHashes, hints);
 			const configuredDraftOptions = getDraftOptions
-				? await getDraftOptions({
-						actorModel,
-						draftModel: model,
-						actorOptions,
-						signal,
-					})
+				? await getDraftOptions({ actorModel, draftModel: model, actorOptions, signal })
 				: actorOptions;
 			if (signal.aborted) return undefined;
 			const { reasoning: requestedReasoning, ...requestOptions } = configuredDraftOptions ?? {};
 			const reasoning = clampThinkingLevel(model, getDraftOptions ? (requestedReasoning ?? "off") : "off");
 			return {
-				model,
-				context,
-				options: {
-					...requestOptions,
-					reasoning: reasoning === "off" ? undefined : reasoning,
-				},
-				key,
-				budgetPolicy: drafter,
+				model, context, key, budgetPolicy: drafter,
+				options: { ...requestOptions, reasoning: reasoning === "off" ? undefined : reasoning },
 				skipRoot: hints?.some(coversDrafterRoot) ?? false,
 			};
 		})();
@@ -503,22 +464,12 @@ export function createDrafterPlanSource(
 				controllers.map((controller, index) =>
 					draft(
 						turn,
-						{
-							...batch,
-							options: {
-								...batch.options,
-								temperature: drafterRequestTemperature(index, count, batch.budgetPolicy),
-							},
-						},
+						{ ...batch, options: { ...batch.options, temperature: drafterRequestTemperature(index, count, batch.budgetPolicy) } },
 						AbortSignal.any([turn.signal, controller.signal]),
 						"drafter:" + turn.startInput.turnID + ":" + index,
-						0,
-						undefined,
+						0, undefined,
 						() => {
-							if (
-								!controller.signal.aborted &&
-								speculativeConfig().prediction.concurrentProposalPolicy === "first_produced"
-							)
+							if (!controller.signal.aborted && speculativeConfig().prediction.concurrentProposalPolicy === "first_produced")
 								for (const peer of controllers) if (peer !== controller) peer.abort();
 						},
 					),
@@ -530,31 +481,16 @@ export function createDrafterPlanSource(
 			const batch = await prepare(turn);
 			if (!batch || turn.signal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
 			const calls = peers.map(({ key }, index) => ({
-				type: "toolCall" as const,
-				id: "peer:" + index,
-				name: key.tool,
-				arguments: { ...key.input },
+				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
 			const context = continuationContext(
 				batch.context,
-				{
-					...fauxAssistantMessage(calls, { stopReason: "toolUse" }),
-					api: batch.model.api,
-					provider: batch.model.provider,
-					model: batch.model.id,
-				},
+				{ ...fauxAssistantMessage(calls, { stopReason: "toolUse" }), api: batch.model.api, provider: batch.model.provider, model: batch.model.id },
 				peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key).message),
 			);
 			const writers = peers.filter((p) => p.effect !== "observation");
 			if (writers.length <= 1)
-				await draft(
-					turn,
-					{ ...batch, context },
-					turn.signal,
-					"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
-					1,
-					writers[0]?.run.runID,
-				);
+				await draft(turn, { ...batch, context }, turn.signal, "drafter:peer:" + peers.map((p) => p.run.runID).join(","), 1, writers[0]?.run.runID);
 		},
 	};
 	return {

@@ -18,7 +18,7 @@ import {
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -677,6 +677,22 @@ async function prepareGrepEngine() {
 			...(glob ? ["--glob", glob] : []),
 			...(directory ? ["--glob", "!.git/"] : []),
 		];
+		const withinRawEntryBudget = (dirRoot: string, limit: number): boolean => {
+			const stack = [dirRoot];
+			let entries = 1;
+			try {
+				while (stack.length) {
+					const dir = stack.pop()!;
+					for (const entry of readdirSync(dir, { withFileTypes: true })) {
+						if (++entries > limit) return false;
+						if (entry.name !== ".git" && entry.isDirectory()) stack.push(path.join(dir, entry.name));
+					}
+				}
+				return true;
+			} catch {
+				return false;
+			}
+		};
 		const checkCaptureBudget = async (cwd: string, query: GrepInput, signal: AbortSignal) => {
 			signal.throwIfAborted();
 			const target = resolvePiToolPath(query.path || ".", cwd);
@@ -684,6 +700,7 @@ async function prepareGrepEngine() {
 			const { maxDirectoryEntries, maxEntries } = speculativeConfig().search;
 			const limit = Math.min(maxDirectoryEntries, maxEntries);
 			if (!limit) throw resourceBudgetError("search entry budget");
+			if (withinRawEntryBudget(target, limit)) return;
 			// The captured walk prunes directories only on negative or positive multi-segment globs;
 			// single-segment positive globs still inspect all non-ignored directories.
 			let entries = 1;
