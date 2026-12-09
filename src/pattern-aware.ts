@@ -494,6 +494,11 @@ type PatternPool = {
 	readonly samples: PatternSample[];
 	patternID?: string;
 };
+const PATTERN_LEARNING_POLICY = Object.freeze({
+	minSuffixGainLift: 0.15,
+	supportSampleNumerator: 2,
+	supportSampleDenominator: 3,
+});
 const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settingsParser(
 	DEFAULT_SPECULATIVE_CONFIG.pattern,
 	{ presets: presetSelection, maxFutureGap: nonNegativeInteger, futureGapCoverage: probabilitySetting },
@@ -1188,7 +1193,10 @@ export class PatternAwareStore {
 		const local = this.evidence(transitionContext(context, gap), tool);
 		const suffix = this.evidence(transitionContext(context.slice(1), gap), tool);
 		if (local && suffix)
-			return (local.hits + 1) / (local.total + 2) - (suffix.hits + 1) / (suffix.total + 2) >= 0.15;
+			return (
+				(local.hits + 1) / (local.total + 2) - (suffix.hits + 1) / (suffix.total + 2) >=
+				PATTERN_LEARNING_POLICY.minSuffixGainLift
+			);
 	}
 	private persistedPattern(pattern: MutablePattern) {
 		const { dependencies: _derived, ...fields } = this.measured(pattern);
@@ -1271,7 +1279,14 @@ export class PatternAwareStore {
 			const { samples: support, rowCounts, inputCoverage } = this.supportingSamples(bindings, pool);
 			const { dependencies } = analyzeBindings(bindings);
 			if (
-				support.length < Math.max(this.settings.minOccurrences, Math.ceil((2 * pool.samples.length) / 3)) ||
+				support.length <
+					Math.max(
+						this.settings.minOccurrences,
+						Math.ceil(
+							(PATTERN_LEARNING_POLICY.supportSampleNumerator * pool.samples.length) /
+								PATTERN_LEARNING_POLICY.supportSampleDenominator,
+						),
+					) ||
 				!hasSufficientBindingProvenance(bindings, support, constantSupport) ||
 				(context.length > 1 && !lift && !usesOldest(dependencies, context.length))
 			) {

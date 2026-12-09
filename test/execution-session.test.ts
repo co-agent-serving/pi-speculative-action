@@ -112,17 +112,13 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 		native,
 	});
 	try {
-		const first = session.speculate(read("A"));
-		const second = session.speculate(read("A"));
-		await gate.entered;
+		const first = session.speculate(read("A")); const second = session.speculate(read("A")); await gate.entered;
 		expect(await session.speculate(read("B")).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
 		expect(await session.speculate(read("dependent"), { after: first.runID }).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
-		session.release(first.runID);
-		session.release(first.runID);
+		session.release(first.runID); session.release(first.runID);
 		expect(await first.completion).toMatchObject({ status: "cancelled" });
 		expect(await session.execute(read("B"))).toMatchObject({ served: false });
-		const actor = session.execute(read("A"));
-		gate.release();
+		const actor = session.execute(read("A")); gate.release();
 		expect(await second.completion).toMatchObject({ status: "completed", output: "original" });
 		const produced = await actor;
 		expect(produced).toMatchObject({ served: true, reuseKind: "exact", output: "original" });
@@ -130,13 +126,10 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 		for (let i = 0; i < 12; i++) await session.execute(read(String(i)));
 		expect(await session.execute(read("A"))).toMatchObject({ served: true, producerRunID: produced.producerRunID });
 		expect(await session.speculate(read("B")).completion).toMatchObject({ status: "completed", served: true, reuseKind: "exact" });
-		const authoritative = session.execute(read("actor-first"));
-		await captureGate.entered;
+		const authoritative = session.execute(read("actor-first")); await captureGate.entered;
 		const secondActor = session.execute(read("actor-first"));
 		const follower = session.speculate(read("actor-first"));
-		captureGate.release();
-		await actorGate.entered;
-		actorGate.release();
+		captureGate.release(); await actorGate.entered; actorGate.release();
 		expect(await authoritative).toMatchObject({ served: false });
 		expect(await secondActor).toMatchObject({ served: true, reuseKind: "exact" });
 		expect(native.mock.calls.filter(([call]) => call.input.path === "actor-first")).toHaveLength(1);
@@ -145,12 +138,7 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 		await writeFile(path.join(cwd, "A"), "changed");
 		expect(await session.execute(read("A"))).toMatchObject({ served: false, output: "changed" });
 		expect(await session.speculate(read("A")).completion).toMatchObject({ status: "completed", served: true, output: "changed" });
-	} finally {
-		gate.release();
-		captureGate.release();
-		actorGate.release();
-		await session.close();
-	}
+	} finally { gate.release(); captureGate.release(); actorGate.release(); await session.close(); }
 });
 
 test("closing a session drains late Actor acquisitions and finalizes shared resources once", async () => {
@@ -802,45 +790,30 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 			} else expect(await parent.completion).toMatchObject({ status: "rejected", reason: "candidate_failed" });
 			session.release(parent.runID);
 		}
-		await session.flush();
-		disposed.length = 0;
-		maxEntries = 1;
-
+		await session.flush(); disposed.length = 0; maxEntries = 1;
 		const h1 = session.speculate({ tool: "write", input: { path: "shared.txt", content: "v1" } });
 		expect((await h1.completion).status).toBe("completed");
 		const h2 = session.speculate({ tool: "write", input: { path: "shared.txt", content: "v1" } });
 		expect(await h2.completion).toMatchObject({ status: "completed", served: true });
 		const detour = session.speculate({ tool: "write", input: { path: "detour.txt", content: "v1" } });
 		expect((await detour.completion).status).toBe("completed");
-		expect(session.snapshot().branchEntries).toBe(1);
-		expect(disposed).not.toContain(detour.runID);
+		expect(session.snapshot().branchEntries).toBe(1); expect(disposed).not.toContain(detour.runID);
 		const fromDetour = session.speculate({ tool: "write", input: { path: "detour-2.txt", content: "v2" } }, { after: detour.runID });
 		expect(await fromDetour.completion).toMatchObject({ status: "completed", output: "v2" });
 		const childFromFirst = session.speculate({ tool: "write", input: { path: "shared.txt", content: "v2" } }, { after: h1.runID });
 		expect(await childFromFirst.completion).toMatchObject({ status: "completed", output: "v2" });
-		session.release(fromDetour.runID);
-		session.release(detour.runID);
+		for (const h of [fromDetour, detour]) session.release(h.runID);
+		await session.flush(); expect(disposed).toContain(detour.runID);
+		for (const h of [childFromFirst, h1, h2]) session.release(h.runID);
 		await session.flush();
-		expect(disposed).toContain(detour.runID);
-		session.release(childFromFirst.runID);
-		session.release(h1.runID);
-		session.release(h2.runID);
-		await session.flush();
-
-		const flight = session.speculate(read("oversize-flight.txt"));
-		await flightGate.entered;
-		const joined = session.execute(read("oversize-flight.txt"));
-		await authGate.entered;
-		flightGate.release();
-		expect((await flight.completion).status).toBe("completed");
-		session.release(flight.runID);
-		expect(session.snapshot()).toMatchObject({ resultEntries: 0, resultBytes: 0 });
-		authGate.release();
-		expect(await joined).toMatchObject({ output: "x".repeat(32768), served: true });
+		const flight = session.speculate(read("oversize-flight.txt")); await flightGate.entered;
+		const joined = session.execute(read("oversize-flight.txt")); await authGate.entered;
+		flightGate.release(); expect((await flight.completion).status).toBe("completed");
+		session.release(flight.runID); expect(session.snapshot()).toMatchObject({ resultEntries: 0, resultBytes: 0 });
+		authGate.release(); expect(await joined).toMatchObject({ output: "x".repeat(32768), served: true });
 		expect(flightBuilds).toBe(1);
 		expect((await session.execute(read("oversize-flight.txt"))).served).toBe(false);
 		expect(flightBuilds).toBe(2);
-
 		maxEntries = 4;
 		for (const p of ["small-1.txt", "snap-good.txt", "snap-exhausted.txt"]) {
 			await session.speculate(read(p)).completion;
@@ -848,17 +821,10 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		}
 		expect(await session.execute(read("derived-small.txt"))).toMatchObject({ output: "small derived file", served: true });
 		expect((await session.execute(read("huge-view.txt"))).served).toBe(true);
-		const bigSpec = session.speculate(read("oversize.txt"));
-		await bigSpec.completion;
-		session.release(bigSpec.runID);
+		const bigSpec = session.speculate(read("oversize.txt")); await bigSpec.completion; session.release(bigSpec.runID);
 		expect(await session.execute(read("small-1.txt"))).toMatchObject({ output: "small original", served: true });
 		expect(await session.execute(read("derived-small.txt"))).toMatchObject({ output: "small derived file", served: true, reusedInterval: true });
-	} finally {
-		bash.release();
-		flightGate.release();
-		authGate.release();
-		await session.close();
-	}
+	} finally { bash.release(); flightGate.release(); authGate.release(); await session.close(); }
 
 	const dir = await directories.create();
 	const names = ["alpha", "beta"];

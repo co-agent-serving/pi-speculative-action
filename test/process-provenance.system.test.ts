@@ -572,12 +572,10 @@ linux.for([false, true])("public speculative execution survives memory eviction 
 		const command = exposeToControlledProcesses ? "./subcompute-process" : "cat input.txt";
 		expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
 		const nativeCalls = host.fallbacks.length;
-		await host.preview("bash", { command });
-		await host.ready();
+		await host.preview("bash", { command }); await host.ready();
 		expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
 		expect(host.fallbacks.length, JSON.stringify(host.events)).toBe(nativeCalls);
-		await host.preview("bash", { command: "printf second" });
-		await host.ready(2);
+		await host.preview("bash", { command: "printf second" }); await host.ready(2);
 		expect(textOutput(await host.execute("bash", { command: "printf second" }))).toBe("second");
 		await world.storage!.maintain("gc");
 		const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), { readOnly: true });
@@ -585,17 +583,12 @@ linux.for([false, true])("public speculative execution survives memory eviction 
 			const rows = database.prepare("SELECT value FROM certificates").all();
 			expect(rows.length).toBeGreaterThan(0);
 			expect(rows.some((row) => JSON.parse(String(row.value)).producer.execution.authority === "speculative")).toBe(true);
-		} finally {
-			database.close();
-		}
+		} finally { database.close(); }
 		const before = backend.actorMetrics().wholeCommandHits;
 		expect(textOutput(await host.execute("bash", { command }))).toBe("published by speculation\n");
 		expect(backend.actorMetrics().wholeCommandHits, backend.actorMetrics().lastError).toBe(before + 1);
 		expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
-	} finally {
-		await host.dispose();
-		await rm(root, { recursive: true, force: true });
-	}
+	} finally { await host.dispose(); await rm(root, { recursive: true, force: true }); }
 });
 
 linux("samples mutable self memory nodes, isolates concurrent child scheduling probes, and matches kernel SCHED_BATCH reset-on-fork inheritance", async () => {

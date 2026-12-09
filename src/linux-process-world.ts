@@ -340,6 +340,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							? initialProcessPreparation(sourceRoot, invocation)
 							: { kind: "full" };
 					let observedRetries = 0;
+					let lastObserved: WorkspaceDirectoryReads | undefined;
 					for (;;) {
 						context.onPreparationStart?.();
 						await using inputs = !parent ? backend.fileInputs(sourceRoot, context.signal, context.inputs) : undefined;
@@ -447,41 +448,58 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							await session?.dispose?.();
 							context.signal.throwIfAborted();
 							if (
+								preparation.kind === "full" &&
+								lastObserved &&
+								observedRetries <= PROCESS_PREP_POLICY.oversizeObservedRetries &&
+								error instanceof Error &&
+								error.message.includes("workspace snapshot exceeds configured limits")
+							) {
+								preparation = { kind: "observed", directories: lastObserved };
+								lastObserved = undefined;
+								continue;
+							}
+							if (
 								preparation.kind === "full" ||
 								isPoisonedEffectCommit(error) ||
 								!(error instanceof UnprovenWorkspaceRead) ||
 								error.plan.kind === "unrecoverable"
 							)
 								throw error;
-							if (error.plan.kind === "directories" && ++observedRetries <= PROCESS_PREP_POLICY.maxObservedRetries) {
+							if (error.plan.kind === "directories") {
 								const next = new Map(error.plan.directories);
-								let newDirs = 0;
-								for (const name of next.keys()) {
-									if (!preparation.directories.has(name)) newDirs++;
-								}
-								// A single run discovering many unseeded directories is a broad tree walk: jump directly to full capture.
-								if (
-									newDirs >= PROCESS_PREP_POLICY.fullCaptureNewDirsThreshold ||
-									next.size >= PROCESS_PREP_POLICY.fullCaptureTotalDirsThreshold
-								) {
-									preparation = { kind: "full" };
-								} else {
-									// Promote small shallow parents of newly discovered directories to subtrees to avoid multi-hop retries
-									// without expanding huge build/dependency directories into full-subtree captures.
-									for (const name of [...next.keys()]) {
-										if (preparation.directories.has(name)) continue;
-										const parentDir = path.posix.dirname(name);
-										if (
-											parentDir &&
-											parentDir !== "." &&
-											next.get(parentDir) === "entries" &&
-											canPromoteDirectorySubtree(path.join(sourceRoot, parentDir))
-										)
-											next.set(parentDir, "subtree");
+								lastObserved = next;
+								if (++observedRetries <= PROCESS_PREP_POLICY.maxObservedRetries) {
+									let newDirs = 0;
+									for (const name of next.keys()) {
+										if (!preparation.directories.has(name)) newDirs++;
 									}
-									preparation = { kind: "observed", directories: next };
+									// A single run discovering many unseeded directories is a broad tree walk: jump directly to full capture.
+									if (
+										newDirs >= PROCESS_PREP_POLICY.fullCaptureNewDirsThreshold ||
+										next.size >= PROCESS_PREP_POLICY.fullCaptureTotalDirsThreshold
+									) {
+										preparation = { kind: "full" };
+									} else {
+										// Promote small shallow parents of newly discovered directories to subtrees to avoid multi-hop retries
+										// without expanding huge build/dependency directories into full-subtree captures.
+										for (const name of [...next.keys()]) {
+											if (preparation.directories.has(name)) continue;
+											const parentDir = path.posix.dirname(name);
+											if (
+												parentDir &&
+												parentDir !== "." &&
+												next.get(parentDir) === "entries" &&
+												canPromoteDirectorySubtree(path.join(sourceRoot, parentDir))
+											)
+												next.set(parentDir, "subtree");
+										}
+										preparation = { kind: "observed", directories: next };
+									}
+								} else {
+									preparation = { kind: "full" };
 								}
 							} else {
+								lastObserved = undefined;
 								preparation = { kind: "full" };
 							}
 						}
@@ -530,7 +548,8 @@ function processInvocation(value: unknown): ToolInvocation["process"] | undefine
 	return processValue;
 }
 const PROCESS_PREP_POLICY = Object.freeze({
-	maxObservedRetries: 3,
+	maxObservedRetries: 2,
+	oversizeObservedRetries: 4,
 	fullCaptureNewDirsThreshold: 48,
 	fullCaptureTotalDirsThreshold: 192,
 	maxSeededDirectories: 24,

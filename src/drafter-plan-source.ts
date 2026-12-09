@@ -45,7 +45,7 @@ const DRAFTER_POLICY = Object.freeze({
 	obsWaitMaxMs: 1000,
 	minObsForecastProbability: 0.3,
 	maxPeerContinuationsPerTurn: 1,
-	peerPathPriorProbability: 0.5,
+	minPeerContinuationProbability: 0.35,
 	maxPrivateObsChars: 4096,
 	estimatedCharsPerToken: 4,
 	truncateHeadFraction: 0.75,
@@ -173,6 +173,7 @@ export function createDrafterPlanSource(
 	>(speculativeConfig().prediction.calibrationBuckets);
 	const obsCalibration = new BoundedRecencyMap<string, number[]>(speculativeConfig().prediction.calibrationBuckets);
 	const scopeCalibration = new BoundedRecencyMap<string, number[]>(speculativeConfig().prediction.calibrationBuckets);
+	const peerCalibration = new BoundedRecencyMap<string, number[]>(speculativeConfig().prediction.calibrationBuckets);
 	const calibrationKey = (batch: DrafterBatch, tool: string, depth = 0) =>
 		JSON.stringify([batch.key, tool, depth > 0 ? 1 : 0]);
 	const probability = (samples: readonly number[] = []) =>
@@ -284,6 +285,7 @@ export function createDrafterPlanSource(
 		admitted?: () => void,
 		pathProbability = 1,
 		allowCascade = true,
+		peerBucket?: string,
 	): Promise<void> => {
 		await turn.request("drafter", depth ? "continuation" : "proposal", signal, async (signal, report) => {
 			const message = await completeRequest(
@@ -318,7 +320,11 @@ export function createDrafterPlanSource(
 						onFeedback: (settlement, served) => {
 							const result = predictionLearning(settlement, served);
 							const row = calibration.getOrCreate(bucket, () => ({ matches: [], adoptions: [] }));
-							if (result.matched !== undefined) observe(row.matches, Number(result.matched));
+							if (result.matched !== undefined) {
+								observe(row.matches, Number(result.matched));
+								if (peerBucket)
+									observe(peerCalibration.getOrCreate(peerBucket, () => []), Number(result.matched));
+							}
 							if (result.adopted !== undefined) observe(row.adoptions, Number(result.adopted));
 						},
 					},
@@ -611,6 +617,9 @@ export function createDrafterPlanSource(
 				tState.continuations >= maxContinuations
 			)
 				return;
+			const peerBucket = JSON.stringify([batch.key, source, ...peers.map((p) => p.key.tool).sort()]);
+			const peerProb = probability(peerCalibration.get(peerBucket));
+			if (peerProb < DRAFTER_POLICY.minPeerContinuationProbability) return;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
@@ -630,7 +639,7 @@ export function createDrafterPlanSource(
 			await draft(
 				turn, { ...batch, context }, turn.signal,
 				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
-				1, writers[0]?.run.runID, undefined, DRAFTER_POLICY.peerPathPriorProbability, false,
+				1, writers[0]?.run.runID, undefined, peerProb, false, peerBucket,
 			);
 		},
 	};

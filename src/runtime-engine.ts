@@ -65,8 +65,8 @@ const JOIN_WAIT_POLICY = Object.freeze({
 	minHeadStartExpectedFraction: 0.25,
 	extensionMinConfiguredMaxMs: 1000,
 	extensionMinHeadStartMs: 200,
-	headStartCapMultiplier: 9,
-	headStartCapMaxMs: 5000,
+	headStartCapMultiplier: 4,
+	headStartCapMaxMs: 2500,
 	observedCapMultiplier: 1.25,
 	observedCapMaxMs: 8000,
 	fastToolAdmissionSkipMs: 25,
@@ -957,7 +957,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							)
 						: 0;
 					const maxWaitMs = Math.max(runtimeCfg.exclusiveJoinWaitMaxMs, extended);
-					const budget = maxWaitMs > 0 ? Math.min(maxWaitMs, Math.max(scaled, extended)) : scaled;
+					let budget = maxWaitMs > 0 ? Math.min(maxWaitMs, Math.max(scaled, extended)) : scaled;
+					if (expectedMs > 0 && runtimeCfg.exclusiveJoinWaitBaseMs >= JOIN_WAIT_POLICY.fastWaitClampMinBaseMs) {
+						const observedRemainingMs = Math.max(
+							effectiveBase,
+							Math.min(
+								JOIN_WAIT_POLICY.observedCapMaxMs,
+								Math.round(expectedMs * JOIN_WAIT_POLICY.observedCapMultiplier) - Math.round(headStartMs),
+							),
+						);
+						budget = Math.min(budget, observedRemainingMs);
+					}
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();
