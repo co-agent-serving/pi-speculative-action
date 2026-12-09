@@ -636,6 +636,8 @@ static __always_inline unsigned call_layout(unsigned long nr) {
   case __NR_fchown:
   case __NR_fallocate:
   case __NR_fadvise64:
+  case __NR_fsync:
+  case __NR_fdatasync:
   case __NR_fcntl:
   case __NR_flock:
   case __NR_ioctl:

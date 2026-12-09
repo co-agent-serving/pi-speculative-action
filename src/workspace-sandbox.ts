@@ -1871,7 +1871,8 @@ export class WorkspaceSandboxService {
 		return { cache, release };
 	}
 	private async resolveDriver(options: WorkspaceSandboxOptions): Promise<QualifiedWorkspaceSandboxDriver> {
-		if (options.driver !== "overlayfs")
+		const requested = options.driver ?? speculativeConfig().filesystem.sandboxDriver;
+		if (requested !== "overlayfs")
 			return { driver: "in_memory", fingerprint: "immutable-cas-workspace" };
 		const capability = await this.overlayfsCapabilities.capability(options);
 		if (!capability.available) throw new Error(capability.detail);
@@ -1885,7 +1886,7 @@ export class WorkspaceSandboxService {
 		// Generic mutations retain an immutable workspace. Process routes
 		// qualify a live lower from their invocation cwd to preserve native metadata.
 		const resolvedOptions: WorkspaceSandboxOptions =
-			options.driver === "overlayfs" ? options : { ...options, driver: "in_memory" };
+			options.driver === undefined || options.driver === "overlayfs" ? options : { ...options, driver: "in_memory" };
 		return {
 			id: "workspace_branch",
 			scope: "fallback",

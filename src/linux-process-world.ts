@@ -1,6 +1,6 @@
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import path from "node:path";
 import type { ActionKey } from "./action-semantics.ts";
 import type { SpeculativeAgentExecutionWorld } from "./agent-execution-world.ts";
@@ -16,7 +16,7 @@ import {
 } from "./execution-world.ts";
 import type { LinuxProcessBackendOptions, LinuxProcessSession } from "./linux-process-backend.ts";
 import { LinuxProcessReuseBackend } from "./linux-process-backend.ts";
-import { BoundedRecencyMap, isRecord } from "./primitives.ts";
+import { isRecord } from "./primitives.ts";
 import type { ProcessExecutionBinding } from "./process-reuse.ts";
 import { spawnControlled } from "./process-startup.mjs";
 import { controlledRuntimeEnvironment } from "./subcompute.ts";
@@ -143,14 +143,14 @@ export function definedProcessEnvironment(environment: Readonly<Record<string, s
 }
 type HostProcessWorldOptions = Pick<
 	LinuxProcessExecutionWorldOptions,
-	"coordinator" | "backend" | "workspaceSandbox" | "tools" | "storeRoot" | "store" | "sandlockBinary" | "heldExecBinary" | "deniedPaths"
+	"coordinator" | "backend" | "workspaceSandbox" | "tools" | "storeRoot" | "store" | "sandlockBinary" | "heldExecBinary" | "deniedPaths" | "driver"
 >;
 /** Public Host route for finished, validated branches; it cannot observe or restore Actor processes. */
 export const createCompletedProcessExecutionWorld = (options: HostProcessWorldOptions): SpeculativeAgentExecutionWorld =>
-	createLinuxProcessExecutionWorld({ ...options, driver: "in_memory", completedOnly: true });
+	createLinuxProcessExecutionWorld({ ...options, completedOnly: true });
 /** Native operations are admitted only through owned bindings and revalidated effects, inputs and handles. */
 export const createRestorableProcessExecutionWorld = (options: HostProcessWorldOptions) =>
-	createLinuxProcessExecutionWorld({ ...options, driver: "in_memory", completedOnly: false });
+	createLinuxProcessExecutionWorld({ ...options, completedOnly: false });
 export interface LinuxProcessExecutionWorldOptions
 	extends LinuxProcessBackendOptions, WorkspaceSandboxOptions {
 	readonly coordinator: ProcessExecutionCoordinator;
@@ -228,8 +228,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		return binding;
 	};
 	const qualifiedDrivers = new Map<string, Awaited<ReturnType<WorkspaceSandboxService["qualify"]>>>();
-	// Remember workspace seed signatures that escalated observed -> full so repeated broad commands skip the wasted retry.
-	const fullCaptureSeeds = new BoundedRecencyMap<string, true>(PROCESS_PREP_POLICY.fullCaptureSeedCacheEntries);
 	let backendChecked = false;
 	const qualify = async (sourceRoot: string) => {
 		const root = path.resolve(sourceRoot);
@@ -342,16 +340,10 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 						!operation && selected.driver === "in_memory"
 							? initialProcessPreparation(sourceRoot, invocation, parent)
 							: ({ kind: "full" } as const);
-					const seedKey =
-						!parent && !operation && initialPrep.kind === "observed"
-							? `${sourceRoot}\0${[...initialPrep.directories.keys()].sort().join("\0")}`
-							: undefined;
-					let preparation: { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } =
-						seedKey && fullCaptureSeeds.has(seedKey) ? { kind: "full" } : initialPrep;
+					let preparation: { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } = initialPrep;
 					let observedRetries = 0;
 					let lastObserved: WorkspaceDirectoryReads | undefined =
 						initialPrep.kind === "observed" ? initialPrep.directories : undefined;
-					let escalatedFromObserved = false;
 					let triedObservedOperation = false;
 					for (;;) {
 						context.onPreparationStart?.();
@@ -426,7 +418,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									directories,
 								),
 							);
-							if (seedKey && escalatedFromObserved && preparation.kind === "full") fullCaptureSeeds.set(seedKey, true);
 							const branch = workspaceSandbox.branch(
 								{
 									cwd: sourceRoot,
@@ -465,7 +456,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								error instanceof Error &&
 								error.message.includes("workspace snapshot exceeds configured limits")
 							) {
-								if (seedKey) fullCaptureSeeds.delete(seedKey);
 								if (lastObserved && observedRetries <= PROCESS_PREP_POLICY.oversizeObservedRetries) {
 									preparation = { kind: "observed", directories: lastObserved };
 									lastObserved = undefined;
@@ -496,40 +486,12 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								const next = new Map(error.plan.directories);
 								lastObserved = next;
 								if (++observedRetries <= PROCESS_PREP_POLICY.maxObservedRetries) {
-									let newDirs = 0;
-									for (const name of next.keys()) {
-										if (!preparation.directories.has(name)) newDirs++;
-									}
-									// A single run discovering many unseeded directories is a broad tree walk: jump directly to full capture.
-									if (
-										newDirs >= PROCESS_PREP_POLICY.fullCaptureNewDirsThreshold ||
-										next.size >= PROCESS_PREP_POLICY.fullCaptureTotalDirsThreshold
-									) {
-										escalatedFromObserved = true;
-										preparation = { kind: "full" };
-									} else {
-										// Promote small shallow parents of newly discovered directories to subtrees to avoid multi-hop retries
-										// without expanding huge build/dependency directories into full-subtree captures.
-										for (const name of [...next.keys()]) {
-											if (preparation.directories.has(name)) continue;
-											const parentDir = path.posix.dirname(name);
-											if (
-												parentDir &&
-												parentDir !== "." &&
-												next.get(parentDir) === "entries" &&
-												canPromoteDirectorySubtree(path.join(sourceRoot, parentDir))
-											)
-												next.set(parentDir, "subtree");
-										}
-										preparation = { kind: "observed", directories: next };
-									}
+									preparation = { kind: "observed", directories: next };
 								} else {
-									escalatedFromObserved = true;
 									preparation = { kind: "full" };
 								}
 							} else {
 								lastObserved = undefined;
-								escalatedFromObserved = true;
 								preparation = { kind: "full" };
 							}
 						}
@@ -538,7 +500,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			},
 			dispose: async () => {
 				qualifiedDrivers.clear();
-				fullCaptureSeeds.clear();
 				try {
 					await backend.dispose();
 				} finally {
@@ -581,29 +542,10 @@ function processInvocation(value: unknown): ToolInvocation["process"] | undefine
 const PROCESS_PREP_POLICY = Object.freeze({
 	maxObservedRetries: 2,
 	oversizeObservedRetries: 4,
-	fullCaptureSeedCacheEntries: 64,
-	fullCaptureNewDirsThreshold: 48,
-	fullCaptureTotalDirsThreshold: 192,
 	maxSeededDirectories: 24,
 	maxPathStatProbes: 32,
-	maxTokenLength: 260,
-	subtreePromoteMaxEntries: 128,
-	subtreePromoteMaxSubdirs: 16,
 });
-function canPromoteDirectorySubtree(fullPath: string): boolean {
-	try {
-		const dirents = readdirSync(fullPath, { withFileTypes: true });
-		const subdirs = dirents.filter((entry) => entry.isDirectory() && entry.name !== ".git").length;
-		return (
-			dirents.length <= PROCESS_PREP_POLICY.subtreePromoteMaxEntries &&
-			subdirs > 0 &&
-			subdirs <= PROCESS_PREP_POLICY.subtreePromoteMaxSubdirs
-		);
-	} catch {
-		return false;
-	}
-}
-/** Universally seed cwd ancestors, pure-file parent checkpoints, and workspace paths referenced in command arguments. */
+/** Seed cwd ancestors, pure-file parent checkpoints, and workspace paths referenced in command arguments for in-memory mode. */
 function initialProcessPreparation(
 	sourceRoot: string,
 	invocation: NonNullable<ToolInvocation["process"]> | ProcessExecutionBinding,
@@ -660,7 +602,6 @@ function initialProcessPreparation(
 		if (
 			!token ||
 			token.startsWith("-") ||
-			token.length > PROCESS_PREP_POLICY.maxTokenLength ||
 			!/^[A-Za-z0-9_@.+/*?[\]-]+$/.test(token)
 		)
 			continue;
@@ -677,8 +618,6 @@ function initialProcessPreparation(
 					const fullProbe = path.join(sourceRoot, probe);
 					if (lstatSync(fullProbe).isDirectory()) {
 						seedAncestors(probe);
-						if (probe === rel && canPromoteDirectorySubtree(fullProbe))
-							directories.set(probe, "subtree");
 						break;
 					}
 					const parent = path.posix.dirname(probe);

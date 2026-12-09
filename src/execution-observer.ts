@@ -104,7 +104,7 @@ const syscallNames: Readonly<Record<number, string>> = Object.fromEntries(
 48 shutdown bind listen getsockname getpeername socketpair setsockopt getsockopt
 56 clone fork vfork execve
 61 wait4 kill uname
-64 semget semop semctl shmdt msgget msgsnd msgrcv msgctl fcntl flock
+64 semget semop semctl shmdt msgget msgsnd msgrcv msgctl fcntl flock fsync fdatasync
 76 truncate ftruncate getdents
 80 chdir fchdir rename mkdir rmdir creat link unlink symlink readlink chmod
 91 fchmod chown fchown lchown
@@ -1115,7 +1115,7 @@ export async function observeExecution(
 		const socketQuery = ["getsockname", "getpeername", "getsockopt"].includes(name);
 		if (
 			(destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))) &&
-			(isStat(name) || ["ioctl", "fcntl", "lseek", "setsockopt", "fadvise64"].includes(name) || socketQuery)
+			(isStat(name) || ["ioctl", "fcntl", "lseek", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) || socketQuery)
 		)
 			streamMetadataObserved = true;
 		if (isOpen(name) && ok) {
@@ -1196,7 +1196,7 @@ export async function observeExecution(
 				unsupported(name);
 		}
 		if (
-			name === "fadvise64" &&
+			(name === "fadvise64" || name === "fsync" || name === "fdatasync") &&
 			!opened.has(objectKey(file) ?? "") &&
 			!(channel && (fd <= 2 || privateChannels.has(channel)))
 		)
@@ -1319,7 +1319,7 @@ export async function observeExecution(
 						? "ENOTDIR"
 						: undefined
 				: undefined;
-		if (name === "fcntl" || name === "flock" || name === "statfs" || name === "fstatfs") continue;
+		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
 		for (const file of paths ?? []) {
 			add(file, isExec(name) ? "executable" : "input", failure);
 			if (

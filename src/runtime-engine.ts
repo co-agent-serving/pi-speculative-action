@@ -61,9 +61,7 @@ const inputPartition = (resource: string, descendants = false) =>
 	`inputs:${descendants ? "tree" : "path"}:` + filesystemPathKey(resource);
 const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
-	safetyFactor: 1.25,
 	minJoinWaitMs: 30,
-	headStartWaitMultiplier: 2,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -904,8 +902,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const floorWait = effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : JOIN_WAIT_POLICY.minJoinWaitMs;
 					const budget =
 						expectedMs > 0
-							? Math.min(maxWait, Math.max(floorWait, Math.round(expectedMs * JOIN_WAIT_POLICY.safetyFactor - headStartMs)))
-							: Math.min(maxWait, Math.max(runtimeCfg.exclusiveJoinWaitBaseMs, Math.round(headStartMs * JOIN_WAIT_POLICY.headStartWaitMultiplier)));
+							? Math.min(maxWait, Math.max(floorWait, Math.round(expectedMs - headStartMs) + floorWait))
+							: headStartMs >= runtimeCfg.exclusiveJoinWaitBaseMs
+								? maxWait
+								: runtimeCfg.exclusiveJoinWaitBaseMs;
 					joinController = new AbortController();
 					joinTimer = setTimeout(() => joinController!.abort(), budget);
 					joinTimer.unref?.();
