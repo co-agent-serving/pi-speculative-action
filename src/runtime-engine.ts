@@ -70,6 +70,9 @@ const JOIN_WAIT_POLICY = Object.freeze({
 	observedCapMultiplier: 1.25,
 	observedCapMaxMs: 8000,
 	fastToolAdmissionSkipMs: 25,
+	fastToolMinJoinWaitMs: 30,
+	fastToolJoinWaitMultiplier: 3,
+	fastWaitClampMinBaseMs: 100,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -913,12 +916,28 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										Math.round(expectedMs * JOIN_WAIT_POLICY.minHeadStartExpectedFraction),
 									)
 								: runtimeCfg.exclusiveJoinWaitMinHeadStartMs;
-					if (minHeadStart > 0 && headStartMs < minHeadStart) {
+					if (
+						(minHeadStart > 0 && headStartMs < minHeadStart) ||
+						(entry.preparing &&
+							entry.executionReadyAt === undefined &&
+							expectedMs > 0 &&
+							expectedMs < JOIN_WAIT_POLICY.fastToolAdmissionSkipMs)
+					) {
 						rejectRunning(cause("control", "join_budget_exceeded"));
 						continue;
 					}
+					const effectiveBase =
+						expectedMs > 0 && runtimeCfg.exclusiveJoinWaitBaseMs >= JOIN_WAIT_POLICY.fastWaitClampMinBaseMs
+							? Math.min(
+									runtimeCfg.exclusiveJoinWaitBaseMs,
+									Math.max(
+										JOIN_WAIT_POLICY.fastToolMinJoinWaitMs,
+										Math.round(expectedMs * JOIN_WAIT_POLICY.fastToolJoinWaitMultiplier),
+									),
+								)
+							: runtimeCfg.exclusiveJoinWaitBaseMs;
 					const scaled =
-						runtimeCfg.exclusiveJoinWaitBaseMs +
+						effectiveBase +
 						Math.round(headStartMs * runtimeCfg.exclusiveJoinWaitHeadStartMultiplier);
 					const canExtend =
 						runtimeCfg.exclusiveJoinWaitMaxMs >= JOIN_WAIT_POLICY.extensionMinConfiguredMaxMs &&

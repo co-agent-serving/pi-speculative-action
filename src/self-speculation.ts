@@ -22,9 +22,8 @@ import {
 	asRecord as record,
 	stableStringify,
 } from "./primitives.ts";
-import type { MaterializedSpeculativeCandidate, PredictionFeedback } from "./settlement.ts";
+import { predictionLearning, type ActorActionSettlement, type MaterializedSpeculativeCandidate, type PredictionFeedback } from "./settlement.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
-import type { ActorActionSettlement } from "./settlement.ts";
 interface EvidenceState {
 	observations: number;
 	trials: number;
@@ -155,6 +154,7 @@ const FORK_PROBING_POLICY = Object.freeze({
 	toolNameProbWeight: 0.25,
 	meanLogprobWeight: 0.75,
 	batchIdHashLength: 32,
+	prewarmWaitMaxMs: 3500,
 });
 interface PendingFork {
 	readonly schedule: ActorProbeSchedule;
@@ -904,7 +904,7 @@ export class SelfSpeculationCoordinator {
 					},
 					options: {
 						...forkPayload(settings),
-						...(prewarmWait ? { prewarm_wait_ms: Math.min(3500, settings.timeoutMs) } : {}),
+						...(prewarmWait ? { prewarm_wait_ms: Math.min(FORK_PROBING_POLICY.prewarmWaitMaxMs, settings.timeoutMs) } : {}),
 					},
 				},
 				settings,
@@ -1028,7 +1028,8 @@ export class SelfSpeculationCoordinator {
 		if (settlement.observation !== "observed") return;
 		const model = this.actionModels.get(settlement.actorAction.turnID);
 		if (!model) return;
-		const adopted = settlement.match.matched && settlement.match.adoption.status === "adopted";
+		const { adopted } = predictionLearning(settlement, feedback.served);
+		if (adopted === undefined) return;
 		this.actionEvidence.observe(
 			{ model, tool: feedback.tool, source: settlement.prediction.source },
 			1,
@@ -1409,6 +1410,7 @@ function forkPayload(settings: SelfSpeculationSettings) {
 		...(settings.forkForcedPrefix === "auto" ? {} : { forced_prefix: settings.forkForcedPrefix }),
 		require_logprobs: requiresForkLogprobs(settings),
 		max_draft_tokens: settings.maxDraftTokens,
+		...(settings.forkMaxTokens > 0 ? { max_tokens: settings.forkMaxTokens } : {}),
 		...(settings.forkMaxCalls > 0 ? { max_calls: settings.forkMaxCalls } : {}),
 		...(settings.forkActionEnabled ? { async_feedback: true } : {}),
 		...(settings.draftBoundary === "auto" ? {} : { draft_boundary: settings.draftBoundary }),

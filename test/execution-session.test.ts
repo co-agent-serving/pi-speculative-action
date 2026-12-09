@@ -503,24 +503,21 @@ test.each([true, false])("credits two exact predictions by the returned producer
 });
 
 test("session close awaits async or rejecting release before close and drains source-request delivery", async () => {
-	const entered = Promise.withResolvers<void>();
-	const finish = Promise.withResolvers<void>();
-	const crossDone = Promise.withResolvers<RunCompletion<ToolSettlement>>();
-	const releaseGate = Promise.withResolvers<void>();
-	const sessionClosed = Promise.withResolvers<void>();
+	const [entered, finish, crossDone, releaseGate, sessionClosed] = [
+		Promise.withResolvers<void>(), Promise.withResolvers<void>(), Promise.withResolvers<RunCompletion<ToolSettlement>>(),
+		Promise.withResolvers<void>(), Promise.withResolvers<void>(),
+	];
 	const order: string[] = [];
 	const fork = createActorForkPlanSource();
 	vi.spyOn(fork.source, "start").mockImplementation((turn) => {
 		if (turn.startInput.turnID === "t-first")
 			void turn.issue({ source: "self-speculation", group: "g", id: "c", tool: "read", input: { path: "hold-cross.txt" }, horizon: 2 });
-		if (turn.startInput.turnID === "turn")
-			void turn.request("drafter", "continuation", turn.signal, async () => 1);
+		if (turn.startInput.turnID === "turn") void turn.request("drafter", "continuation", turn.signal, async () => 1);
 	});
 	let activeSlot: string | undefined;
 	const slotAttempts = new Map<string, number>();
 	const host = systemHost("/virtual", [createReadTool("/virtual")], {
-		actorForkPlanSource: fork,
-		complete: vi.fn(),
+		actorForkPlanSource: fork, complete: vi.fn(),
 		executionSession: {
 			speculate(call) {
 				const runID = String(call.input.path);
@@ -533,6 +530,7 @@ test("session close awaits async or rejecting release before close and drains so
 			},
 			execute: vi.fn(),
 			async release(id) {
+				if (id === "reject.txt") throw new Error("release transport closed");
 				if (id.startsWith("slot-")) {
 					if (id === "slot-later.txt" || id === "slot-old.txt") {
 						const n = (slotAttempts.get(id) ?? 0) + 1;
@@ -545,36 +543,21 @@ test("session close awaits async or rejecting release before close and drains so
 				if (id === "retry-hang.txt") {
 					const n = (slotAttempts.get(id) ?? 0) + 1;
 					slotAttempts.set(id, n);
-					if (n === 1) {
-						order.push("retry_1");
-						throw new Error("first release failed");
-					}
-					order.push("retry_2_start");
-					await releaseGate.promise;
-					order.push("retry_2_end");
+					if (n === 1) { order.push("retry_1"); throw new Error("first release failed"); }
+					order.push("retry_2_start"); await releaseGate.promise; order.push("retry_2_end");
 					return;
 				}
-				if (id === "reject.txt") {
-					throw new Error("release transport closed");
-				}
-				order.push("release_start");
-				await releaseGate.promise;
-				order.push("release_end");
+				order.push("release_start"); await releaseGate.promise; order.push("release_end");
 			},
 			async flush() {},
-			async close() {
-				order.push("close");
-				sessionClosed.resolve();
-			},
+			async close() { order.push("close"); sessionClosed.resolve(); },
 		},
 		getSettings: () => ({ enabled: true, drafterEnabled: false }),
 	});
 	host.host.runtime.subscribe({
 		source_request: async ({ request }) => {
 			if (request.request.kind !== "continuation" || request.request.turnID !== "turn") return;
-			entered.resolve();
-			await finish.promise;
-			order.push("continuation");
+			entered.resolve(); await finish.promise; order.push("continuation");
 		},
 		turn_finished: ({ startInput }) => {
 			if (startInput.turnID === "t-second") order.push("finish_second");
@@ -584,55 +567,32 @@ test("session close awaits async or rejecting release before close and drains so
 	});
 	const preview = async (name: string, id: string) => (await host.preview("read", { path: name }, undefined, id))?.completion;
 	try {
-		await host.start("t-retry-1");
-		await preview("slot-later.txt", "pr");
-		await host.finish();
+		await host.start("t-retry-1"); await preview("slot-later.txt", "pr"); await host.finish();
 		expect(slotAttempts.get("slot-later.txt")).toBe(1);
-		await host.start("t-retry-2");
-		expect((await preview("slot-probe.txt", "pr2"))?.status).toBe("rejected");
-		await host.finish();
+		await host.start("t-retry-2"); expect((await preview("slot-probe.txt", "pr2"))?.status).toBe("rejected"); await host.finish();
 		expect(slotAttempts.get("slot-later.txt")).toBe(2);
-
 		await host.start("t-slot");
 		expect((await preview("slot-old.txt", "ps"))?.status).toBe("completed");
 		expect((await preview("slot-repl.txt", "ps"))?.status).toBe("rejected");
 		await expect.poll(() => slotAttempts.get("slot-old.txt")).toBe(1);
-		await host.finish();
-		expect(slotAttempts.get("slot-old.txt")).toBe(2);
-
-		await host.start("t-hang-1");
-		await preview("retry-hang.txt", "ph");
-		await host.finish();
-		await host.start("t-hang-2");
-		await host.finish();
+		await host.finish(); expect(slotAttempts.get("slot-old.txt")).toBe(2);
+		await host.start("t-hang-1"); await preview("retry-hang.txt", "ph"); await host.finish();
+		await host.start("t-hang-2"); await host.finish();
 		expect(order).toEqual(["retry_1", "retry_2_start", "finish_hang_2"]);
-
-		await host.start("t-first");
-		await host.finish(true);
-		await host.start("t-second");
-		crossDone.resolve(okCompletion("hold-cross.txt"));
-		await expect.poll(() => order).toContain("release_start");
-		await host.finish();
+		await host.start("t-first"); await host.finish(true);
+		await host.start("t-second"); crossDone.resolve(okCompletion("hold-cross.txt"));
+		await expect.poll(() => order).toContain("release_start"); await host.finish();
 		expect(order).toEqual(["retry_1", "retry_2_start", "finish_hang_2", "release_start", "finish_second"]);
-
-		await host.start("turn");
-		await entered.promise;
+		await host.start("turn"); await entered.promise;
 		expect((await preview("slot-next.txt", "pn"))?.status).toBe("completed");
 		await preview("reject.txt", "rej");
-		const closed = host.dispose();
-		expect(order).not.toContain("close");
-		releaseGate.resolve();
-		await sessionClosed.promise;
-		finish.resolve();
-		await closed;
+		const closed = host.dispose(); expect(order).not.toContain("close");
+		releaseGate.resolve(); await sessionClosed.promise; finish.resolve(); await closed;
 		expect(order.indexOf("close")).toBeGreaterThan(order.indexOf("retry_2_end"));
 		expect(order.indexOf("close")).toBeGreaterThan(order.indexOf("release_end"));
 		expect(order.slice(-2)).toEqual(["continuation", "closed"]);
 	} finally {
-		crossDone.resolve({ status: "cancelled", reason: "closed" });
-		releaseGate.resolve();
-		finish.resolve();
-		await host.dispose();
+		crossDone.resolve({ status: "cancelled", reason: "closed" }); releaseGate.resolve(); finish.resolve(); await host.dispose();
 	}
 });
 
@@ -936,19 +896,13 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		await host.start("turn-1");
 		const previewSignal = new AbortController();
 		for (const name of names) expect((await (await host.preview("read", { path: name }, previewSignal.signal, `p-${name}`))?.completion)?.status).toBe("completed");
-		previewSignal.abort();
-		await host.finish();
+		previewSignal.abort(); await host.finish();
 		expect(host.events.at(-1)?.cache).toMatchObject({ resultEntries: 0, resultBytes: 0 });
 		await host.start("turn-2");
 		for (const name of names) await host.execute("read", { path: name }, undefined, `a-${name}`);
-		expect(host.fallbacks).toHaveLength(2);
-		await host.finish();
-
-		hostBytes = 65536;
-		readSpy.mockClear();
-		host.fallbacks.length = 0;
-		fork.startTurn("t-wr");
-		await host.start("t-wr");
+		expect(host.fallbacks).toHaveLength(2); await host.finish();
+		hostBytes = 65536; readSpy.mockClear(); host.fallbacks.length = 0;
+		fork.startTurn("t-wr"); await host.start("t-wr");
 		fork.publish("t-wr", [{ id: "g", calls: [{ id: "w", index: 0, tool: "write", input: { path: "note.txt", content: "fresh\n" } }] }]);
 		await host.ready(["note.txt"]);
 		await host.execute("write", { path: "note.txt", content: "fresh\n" }, undefined, "aw");
@@ -956,17 +910,11 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(readSpy).not.toHaveBeenCalled();
 		expect(host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "inputs" } });
 		await host.finish();
-
-		hostCap = 512;
-		fork.startTurn("t-roots");
-		await host.start("t-roots");
-		fork.publish("t-roots", [{
-			id: "roots",
-			calls: [
-				{ id: "w1", index: 0, tool: "write", input: { path: "r1.txt", content: "one\n" } },
-				{ id: "w2", index: 1, tool: "write", input: { path: "r2.txt", content: "two\n" } },
-			],
-		}]);
+		hostCap = 512; fork.startTurn("t-roots"); await host.start("t-roots");
+		fork.publish("t-roots", [{ id: "roots", calls: [
+			{ id: "w1", index: 0, tool: "write", input: { path: "r1.txt", content: "one\n" } },
+			{ id: "w2", index: 1, tool: "write", input: { path: "r2.txt", content: "two\n" } },
+		] }]);
 		await host.ready(["r1.txt", "r2.txt"]);
 		await host.execute("write", { path: "r1.txt", content: "one\n" }, undefined, "aw1");
 		expect((await (await host.preview("read", { path: "small.txt" }, undefined, "ps"))?.completion)?.status).toBe("completed");
@@ -978,23 +926,14 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(host.fallbacks).toEqual([]);
 		expect(host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "exact" } });
 		await host.finish();
-
-		useDrafter = true;
-		await host.start("t-dep");
-		await host.ready(2, "drafter");
-		await host.finish();
+		useDrafter = true; await host.start("t-dep"); await host.ready(2, "drafter"); await host.finish();
 		expect(host.events.at(-1)?.cache.branchEntries).toBe(2);
-		useDrafter = false;
-		await host.start("t-dep-2");
+		useDrafter = false; await host.start("t-dep-2");
 		await host.execute("write", { path: "dep.txt", content: "chained\n" }, undefined, "adw");
 		await host.execute("read", { path: "dep.txt" }, undefined, "adr");
 		expect(host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "exact" } });
 		expect(host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
-
-	} finally {
-		await host.dispose();
-		await sandbox.dispose();
-	}
+	} finally { await host.dispose(); await sandbox.dispose(); }
 });
 test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, and peer dedup", async () => {
 	const route: SpeculativeExecutionRoute = {
@@ -1007,12 +946,12 @@ test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, a
 	const cfg = new SpeculativeConfiguration({
 		runtime: {
 			exclusiveJoinWaitMinHeadStartMs: 0,
-			exclusiveJoinWaitBaseMs: 60,
+			exclusiveJoinWaitBaseMs: 250,
 			exclusiveJoinWaitHeadStartMultiplier: 2,
-			exclusiveJoinWaitMaxMs: 200,
+			exclusiveJoinWaitMaxMs: 400,
 		},
 	});
-	const gates = { slow: gated(), unadopt: gated() };
+	const gates = { slow: gated(), unadopt: gated(), prep: gated() };
 	const rejections: string[] = [];
 	let abortedSlow = false;
 	await cfg.run(async () => {
@@ -1025,6 +964,11 @@ test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, a
 			native: async (call) => `native:${(call.input as { command: string }).command}`,
 			fork: async (call, _key, _route, _runID, signal, resources) => {
 				const cmd = (call.input as { command: string }).command;
+				if (cmd === "prep-fast") {
+					resources.onPreparationStart?.();
+					await Promise.race([gates.prep.wait(), aborted(signal, gates.prep)]);
+					signal.throwIfAborted();
+				}
 				resources.onExecutionReady?.();
 				if (cmd === "slow") {
 					signal.addEventListener("abort", () => { abortedSlow = true; }, { once: true });
@@ -1039,11 +983,23 @@ test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, a
 			rejection: (_call, r) => { rejections.push(r.cause.code); },
 		});
 		try {
+			// Seed a fast observed duration (~1ms) so fast-tool join-wait clamping and preparing-skip activate.
+			expect(await session.execute({ tool: "bash", input: { command: "seed-fast" } })).toMatchObject({ output: "native:seed-fast", served: false });
+			const prepCall: ExecutionCall = { tool: "bash", input: { command: "prep-fast" } };
+			const hp = session.speculate(prepCall);
+			await gates.prep.entered;
+			const tp0 = performance.now();
+			expect(await session.execute(prepCall)).toMatchObject({ output: "native:prep-fast", served: false });
+			expect(performance.now() - tp0).toBeLessThan(120);
+			await hp.completion;
+
 			const slowCall: ExecutionCall = { tool: "bash", input: { command: "slow" } };
 			const h1 = session.speculate(slowCall);
 			const h2 = session.speculate(slowCall);
 			await gates.slow.entered;
+			const ts0 = performance.now();
 			expect(await session.execute(slowCall)).toMatchObject({ output: "native:slow", served: false });
+			expect(performance.now() - ts0).toBeLessThan(160);
 			expect(abortedSlow).toBe(true);
 			expect(rejections).toContain("join_budget_exceeded");
 			await Promise.all([h1.completion, h2.completion]);
@@ -1057,6 +1013,7 @@ test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, a
 			expect(rejections).toContain("process_provenance_indeterminate");
 			await h3.completion;
 		} finally {
+			gates.prep.release();
 			gates.slow.release();
 			gates.unadopt.release();
 			await session.close();

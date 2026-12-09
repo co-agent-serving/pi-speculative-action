@@ -466,11 +466,17 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								) {
 									preparation = { kind: "full" };
 								} else {
-									// Promote shallow parents of newly discovered directories to subtrees immediately to avoid multi-hop retries.
+									// Promote small shallow parents of newly discovered directories to subtrees to avoid multi-hop retries
+									// without expanding huge build/dependency directories into full-subtree captures.
 									for (const name of [...next.keys()]) {
 										if (preparation.directories.has(name)) continue;
 										const parentDir = path.posix.dirname(name);
-										if (parentDir && parentDir !== "." && next.get(parentDir) === "entries")
+										if (
+											parentDir &&
+											parentDir !== "." &&
+											next.get(parentDir) === "entries" &&
+											canPromoteDirectorySubtree(path.join(sourceRoot, parentDir))
+										)
 											next.set(parentDir, "subtree");
 									}
 									preparation = { kind: "observed", directories: next };
@@ -524,7 +530,7 @@ function processInvocation(value: unknown): ToolInvocation["process"] | undefine
 	return processValue;
 }
 const PROCESS_PREP_POLICY = Object.freeze({
-	maxObservedRetries: 2,
+	maxObservedRetries: 3,
 	fullCaptureNewDirsThreshold: 48,
 	fullCaptureTotalDirsThreshold: 192,
 	maxSeededDirectories: 24,
@@ -533,6 +539,19 @@ const PROCESS_PREP_POLICY = Object.freeze({
 	subtreePromoteMaxEntries: 128,
 	subtreePromoteMaxSubdirs: 16,
 });
+function canPromoteDirectorySubtree(fullPath: string): boolean {
+	try {
+		const dirents = readdirSync(fullPath, { withFileTypes: true });
+		const subdirs = dirents.filter((entry) => entry.isDirectory() && entry.name !== ".git").length;
+		return (
+			dirents.length <= PROCESS_PREP_POLICY.subtreePromoteMaxEntries &&
+			subdirs > 0 &&
+			subdirs <= PROCESS_PREP_POLICY.subtreePromoteMaxSubdirs
+		);
+	} catch {
+		return false;
+	}
+}
 /** Universally seed cwd ancestors and existing workspace paths referenced in command arguments. */
 function initialProcessPreparation(
 	sourceRoot: string,
@@ -578,20 +597,8 @@ function initialProcessPreparation(
 					const fullProbe = path.join(sourceRoot, probe);
 					if (lstatSync(fullProbe).isDirectory()) {
 						seedAncestors(probe);
-						if (probe === rel) {
-							try {
-								const dirents = readdirSync(fullProbe, { withFileTypes: true });
-								const subdirs = dirents.filter((e) => e.isDirectory() && e.name !== ".git").length;
-								if (
-									dirents.length <= PROCESS_PREP_POLICY.subtreePromoteMaxEntries &&
-									subdirs > 0 &&
-									subdirs <= PROCESS_PREP_POLICY.subtreePromoteMaxSubdirs
-								)
-									directories.set(probe, "subtree");
-							} catch {
-								/* Ignore unreadable directory; keep shallow entries. */
-							}
-						}
+						if (probe === rel && canPromoteDirectorySubtree(fullProbe))
+							directories.set(probe, "subtree");
 						break;
 					}
 					const parent = path.posix.dirname(probe);

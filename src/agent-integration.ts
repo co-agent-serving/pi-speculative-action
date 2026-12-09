@@ -1108,7 +1108,7 @@ function assembleAgentExecutionHost(
 			ownerTurn.signal.addEventListener("abort", retire, { once: true });
 		else retire();
 		p.prediction.onFeedback?.(settlement, served);
-		const info = { sessionID, turnID: p.turnID, tool: p.prediction.tool, action: p.key, settlement };
+		const info = { sessionID, turnID: p.turnID, tool: p.prediction.tool, action: p.key, settlement, served };
 		void subscriptions.publish("prediction_settled", info);
 		void subscriptions.publish("prediction_feedback", {
 			actionID: p.prediction.id,

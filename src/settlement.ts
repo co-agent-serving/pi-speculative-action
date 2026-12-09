@@ -252,6 +252,7 @@ export interface PredictionFeedback<SessionID> extends TurnIdentity<SessionID> {
 	readonly tool: string;
 	readonly action?: ActionKey;
 	readonly settlement: PredictionSettlement;
+	readonly served?: boolean;
 }
 export interface TurnInput<SessionID> {
 	readonly sessionID: SessionID;
