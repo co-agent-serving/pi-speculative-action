@@ -50,6 +50,9 @@ import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
 import { directoryEntriesDigest } from "./workspace-sandbox.ts";
+const HANDOFF_JOIN_POLICY = Object.freeze({
+	headStartBreakevenMultiplier: 4,
+});
 export interface ProvenanceValidationContext {
 	readonly signal?: AbortSignal;
 	/** Map a stable logical path from the certificate into the current physical execution world. */
@@ -1048,7 +1051,13 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				const budgetFor = (record: HandoffRecord) => {
 					if (exclusiveJoinWaitMaxMs <= 0) return undefined;
 					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
-					return Math.min(exclusiveJoinWaitMaxMs, Math.max(exclusiveJoinWaitBaseMs, Math.round(headStartMs)));
+					return Math.min(
+						exclusiveJoinWaitMaxMs,
+						Math.max(
+							exclusiveJoinWaitBaseMs,
+							Math.round(headStartMs * HANDOFF_JOIN_POLICY.headStartBreakevenMultiplier),
+						),
+					);
 				};
 				const eligible = records.filter((record) => {
 					if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;

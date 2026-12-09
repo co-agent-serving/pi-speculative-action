@@ -668,11 +668,17 @@ export interface TracedWrite {
 	readonly mapped?: true;
 	readonly pid?: number;
 }
+export interface TraceTailIndex {
+	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
+	readonly parents: ReadonlyMap<number, number>;
+	readonly replaced: ReadonlySet<number>;
+}
 export interface TraceTail extends AsyncDisposable {
 	readonly writes: readonly TracedWrite[];
 	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
 	readonly records: readonly TraceFile[];
+	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
 	read(): Promise<TraceTail>;
 }
@@ -726,6 +732,8 @@ export function traceTail(
 ): TraceTail {
 	const positions = new Map<number, number>();
 	const files = new Map<number, BinaryRecord[]>();
+	const parents = new Map<number, number>();
+	const replaced = new Set<number>();
 	const seen = new Map<string, number>();
 	const writes: TracedWrite[] = [];
 	const cwds = new Map<number, { value: string }>();
@@ -857,6 +865,9 @@ export function traceTail(
 				if (record.child) members.add(record.child);
 			}
 			appendGrouped(files, record.pid, record);
+			if (record.child) parents.set(record.child, record.pid);
+			if (record.name === "image" && record.previous && record.previous !== record.pid)
+				replaced.add(record.previous);
 			if (!record.pending) ready.push(record);
 			else pending.add(record);
 		}
@@ -882,6 +893,7 @@ export function traceTail(
 		get records() {
 			return [...files].map(([pid, lines]) => ({ pid, lines }));
 		},
+		index: { byPid: files, parents, replaced },
 		journal(pid) {
 			return files.get(pid);
 		},
@@ -929,38 +941,46 @@ export async function observeExecution(
 	cwd: string,
 	options: ExecutionObservationOptions = {},
 ): Promise<ExecutionObservation> {
-	const { records } = await source.read();
-	const parents = new Map<number, number>();
-	const byPid = new Map(records.map((file) => [file.pid, file.lines]));
-	const replaced = new Set(
-		records.flatMap(({ lines }) =>
-			lines.flatMap((record) =>
-				record.name === "image" && record.previous && record.previous !== record.pid ? [record.previous] : [],
-			),
-		),
-	);
-	for (const file of records)
-		for (const record of file.lines) if (record.child) parents.set(record.child, file.pid);
+	const snap = await source.read();
+	let byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
+	let parents: ReadonlyMap<number, number>;
+	let replaced: ReadonlySet<number>;
+	if (snap.index) {
+		({ byPid, parents, replaced } = snap.index);
+	} else {
+		const builtParents = new Map<number, number>();
+		const builtReplaced = new Set<number>();
+		byPid = new Map(snap.records.map((file) => [file.pid, file.lines]));
+		for (const file of snap.records)
+			for (const record of file.lines) {
+				if (record.child) builtParents.set(record.child, file.pid);
+				if (record.name === "image" && record.previous && record.previous !== record.pid)
+					builtReplaced.add(record.previous);
+			}
+		parents = builtParents;
+		replaced = builtReplaced;
+	}
 	const target = options.launchPath ?? path.posix.resolve(cwd, executable);
 	let root = options.execution;
 	if (!root) {
-		const candidates = records
-			.flatMap(({ pid, lines }) => {
-				const start = lines.findIndex(
-					(record) =>
-						record.name === "image" &&
-						!record.broker &&
-						(record.paths?.includes(target) || record.image === target),
-				);
-				let parent = pid;
-				const visited = new Set<number>();
-				while (parents.has(parent) && !visited.has(parent)) {
-					visited.add(parent);
-					parent = parents.get(parent)!;
-				}
-				return start < 0 ? [] : [{ pid, start, depth: visited.size }];
-			})
-			.sort((a, b) => a.depth - b.depth);
+		const candidates: { pid: number; start: number; depth: number }[] = [];
+		for (const [pid, lines] of byPid) {
+			const start = lines.findIndex(
+				(record) =>
+					record.name === "image" &&
+					!record.broker &&
+					(record.paths?.includes(target) || record.image === target),
+			);
+			if (start < 0) continue;
+			let parent = pid;
+			const visited = new Set<number>();
+			while (parents.has(parent) && !visited.has(parent)) {
+				visited.add(parent);
+				parent = parents.get(parent)!;
+			}
+			candidates.push({ pid, start, depth: visited.size });
+		}
+		candidates.sort((a, b) => a.depth - b.depth);
 		if (candidates[0]?.depth !== candidates[1]?.depth) root = candidates[0];
 	}
 	if (!root || !byPid.has(root.pid))

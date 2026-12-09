@@ -22,6 +22,7 @@ import {
 	mkdir,
 	mkdtemp,
 	open,
+	readdir,
 	realpath,
 	rename,
 	rm,
@@ -131,7 +132,7 @@ import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import type { ResourceValidation } from "./settlement.ts";
 interface WorkspaceEntryChange {
-	readonly changeDigest: Sha256Digest;
+	readonly changeDigest: string;
 	readonly changeTimeMs: number;
 }
 export interface WorkspaceDirectoryState {
@@ -1205,17 +1206,8 @@ function statMilliseconds(stat: Stats | BigIntStats, field: "ctime" | "mtime"): 
 	const remainder = ((ns % 1000000000n) + 1000000000n) % 1000000000n;
 	return Number((ns - remainder) / 1000000000n) * 1000 + Number(remainder) / 1000000;
 }
-export function statChangeDigest(stat: Stats | BigIntStats): Sha256Digest {
-	return digestObject({
-		dev: Number(stat.dev),
-		ino: Number(stat.ino),
-		ctimeMs: statMilliseconds(stat, "ctime"),
-		mtimeMs: statMilliseconds(stat, "mtime"),
-		mode: Number(stat.mode),
-		size: Number(stat.size),
-		links: Number(stat.nlink),
-		type: filesystemModeType(stat.mode),
-	});
+export function statChangeDigest(stat: Stats | BigIntStats): string {
+	return `${stat.dev}:${stat.ino}:${statMilliseconds(stat, "ctime")}:${statMilliseconds(stat, "mtime")}:${stat.mode}:${stat.size}:${stat.nlink}:${filesystemModeType(stat.mode)}`;
 }
 interface SandboxChangeTarget {
 	readonly root: string;
@@ -3131,10 +3123,32 @@ export class WorkspaceSandboxService {
 			const watchKey = filesystemPathKey(sourceRoot);
 			const excludesKey = configured.excludes.join("\0");
 			if (!nextDirectories && reuseWatcher && live) {
-				const warmup = this.baselineWarmups.get(watchKey);
-				if (warmup) await waitForCompletion(warmup, options.signal);
-				options.signal?.throwIfAborted();
+				let warmup = this.baselineWarmups.get(watchKey);
+				while (warmup) {
+					await waitForCompletion(warmup, options.signal);
+					options.signal?.throwIfAborted();
+					const next = this.baselineWarmups.get(watchKey);
+					warmup = next && next !== warmup ? next : undefined;
+				}
 			}
+			let baselineRefreshResolve: (() => void) | undefined;
+			let baselineRefreshTask: Promise<void> | undefined;
+			const registerBaselineRefresh = () => {
+				if (baselineRefreshTask || nextDirectories || !reuseWatcher || !live || this.lifetime.sealed) return;
+				const { promise, resolve } = Promise.withResolvers<void>();
+				baselineRefreshTask = promise;
+				baselineRefreshResolve = resolve;
+				this.baselineWarmups.set(watchKey, promise);
+			};
+			const finishBaselineRefresh = () => {
+				if (!baselineRefreshTask) return;
+				if (this.baselineWarmups.get(watchKey) === baselineRefreshTask) this.baselineWarmups.delete(watchKey);
+				const resolve = baselineRefreshResolve;
+				baselineRefreshTask = undefined;
+				baselineRefreshResolve = undefined;
+				resolve?.();
+			};
+			leases.defer(finishBaselineRefresh);
 			let captured: WorkspaceCapturedVersions | undefined;
 			let original: ReadonlyMap<string, BigIntStats> | undefined;
 			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
@@ -3216,6 +3230,7 @@ export class WorkspaceSandboxService {
 				typeof baselineScan === "object" &&
 				cachedBaseline.pools.length < WORKSPACE_SANDBOX_CACHE_POLICY.maxBaselinePoolChain
 			) {
+				registerBaselineRefresh();
 				await acquireNextBaselineCursor();
 				const captureContent = !live;
 				const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
@@ -3253,6 +3268,7 @@ export class WorkspaceSandboxService {
 				}
 			}
 			if (!captured) {
+				registerBaselineRefresh();
 				await acquireNextBaselineCursor();
 				if (cachedBaseline && (!live || !cachedBaseline.hasContent)) {
 					this.sourceBaselines.delete(watchKey);
@@ -3328,6 +3344,7 @@ export class WorkspaceSandboxService {
 					pools: baselinePools,
 				});
 			}
+			finishBaselineRefresh();
 			if (nextBaselineCursor) {
 				const orphan = nextBaselineCursor;
 				nextBaselineCursor = undefined;
@@ -3358,6 +3375,9 @@ export class WorkspaceSandboxService {
 				overlayRootStat !== undefined &&
 				captured.snapshot.complete &&
 				(await canSynthesizeLiveOverlay(sandboxRoot, original, overlayRootStat));
+			const preseededOverlayStats = fastLiveOverlay
+				? await collectPreseededOverlayStats(sandboxRoot, overlay!.upperRoot, original, options.signal)
+				: undefined;
 			const metadata = fastLiveOverlay
 				? await preserveLiveOverlayMetadata(
 						sourceRoot,
@@ -3368,6 +3388,7 @@ export class WorkspaceSandboxService {
 						original,
 						overlayRootStat!,
 						liveOverlayCache!,
+						preseededOverlayStats,
 						pinObject,
 						pinObjectSync,
 						options.signal,
@@ -3408,6 +3429,13 @@ export class WorkspaceSandboxService {
 					liveOverlayCache!,
 					options.signal,
 				);
+				if (preseededOverlayStats) {
+					initialStructure = await createOverlayStructureCapture(sandboxRoot, {
+						baseline: initialStructure,
+						device: String(overlayRootStat!.dev),
+						upperRoot: overlay!.upperRoot,
+					})();
+				}
 			} else if (
 				!live &&
 				process.platform === "linux" &&
@@ -3728,7 +3756,6 @@ interface LiveOverlayMetaTemplate {
 	readonly srcJson: string;
 }
 interface LiveOverlayDigestTemplate {
-	readonly prefix: string;
 	readonly suffix: string;
 	readonly changeTimeMs: number;
 }
@@ -3779,12 +3806,39 @@ function buildLiveOverlayCache(
 		const mtimeMs = statMilliseconds(source, "mtime");
 		const type = filesystemModeType(source.mode);
 		digestTemplates.set(relative, {
-			prefix: `{"ctimeMs":${JSON.stringify(ctimeMs)},"dev":`,
-			suffix: `,"ino":${JSON.stringify(Number(source.ino))},"links":${JSON.stringify(Number(source.nlink))},"mode":${JSON.stringify(Number(source.mode))},"mtimeMs":${JSON.stringify(mtimeMs)},"size":${JSON.stringify(Number(source.size))},"type":${JSON.stringify(type)}}`,
+			suffix: `:${source.ino}:${ctimeMs}:${mtimeMs}:${source.mode}:${source.size}:${source.nlink}:${type}`,
 			changeTimeMs: ctimeMs,
 		});
 	}
 	return { modes, nonRootRows, byIno, digestTemplates };
+}
+async function collectPreseededOverlayStats(
+	sandboxRoot: string,
+	upperRoot: string,
+	original: ReadonlyMap<string, BigIntStats>,
+	signal?: AbortSignal,
+): Promise<ReadonlyMap<bigint, BigIntStats> | undefined> {
+	const top = await readdir(upperRoot);
+	if (!top.length) return undefined;
+	const bySourceIno = new Map<bigint, BigIntStats>();
+	const queue = top.slice();
+	while (queue.length) {
+		signal?.throwIfAborted();
+		const rel = queue.pop()!;
+		const upperPath = path.join(upperRoot, rel);
+		const info = await lstat(upperPath, { bigint: true }).catch(() => undefined);
+		if (!info) continue;
+		const src = original.get(rel);
+		if (src && !bySourceIno.has(src.ino)) {
+			const ovl = await lstat(path.join(sandboxRoot, rel), { bigint: true }).catch(() => undefined);
+			if (ovl) bySourceIno.set(src.ino, ovl);
+		}
+		if (info.isDirectory()) {
+			for (const child of await readdir(upperPath).catch(() => [] as string[]))
+				queue.push(path.join(rel, child));
+		}
+	}
+	return bySourceIno;
 }
 async function preserveLiveOverlayMetadata(
 	sourceRoot: string,
@@ -3795,6 +3849,7 @@ async function preserveLiveOverlayMetadata(
 	original: ReadonlyMap<string, BigIntStats>,
 	overlayRootStat: BigIntStats,
 	cache: LiveOverlayBaselineCache,
+	preseededBySourceIno?: ReadonlyMap<bigint, BigIntStats>,
 	pin?: (target: string) => Promise<BigIntStats>,
 	pinSync?: (target: string) => BigIntStats,
 	signal?: AbortSignal,
@@ -3825,6 +3880,18 @@ async function preserveLiveOverlayMetadata(
 		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
 		if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 		const row = cache.nonRootRows[i]!;
+		const preseeded = preseededBySourceIno?.get(row.ino);
+		if (preseeded) {
+			const physKey = `${preseeded.dev}:${preseeded.ino}`;
+			if (physKey === `${overlayDevStr}:${overlayRootStat.ino}`) continue;
+			const policy = row.isDir ? dirAtimePolicy : fileAtimePolicy;
+			objects.set(physKey, row.srcDevIno);
+			if (native) {
+				extraMappings.set(physKey, [preseeded, row.source, policy]);
+				jsonParts.push(serializeMetadataRow(preseeded, row.source, policy));
+			}
+			continue;
+		}
 		const physKey = `${overlayDevStr}:${row.ino}`;
 		if (physKey === `${overlayDevStr}:${overlayRootStat.ino}`) continue;
 		objects.set(physKey, row.srcDevIno);
@@ -3874,7 +3941,6 @@ async function synthesizeLiveOverlayStructure(
 ): Promise<WorkspaceStructureSnapshot> {
 	const overlayDev = overlayRootStat.dev;
 	const overlayDevStr = String(overlayDev);
-	const overlayDevNumStr = JSON.stringify(Number(overlayDev));
 	const overlayBlksize = overlayRootStat.blksize;
 	const entries = new Map<string, WorkspaceStructureEntry>();
 	let i = 0;
@@ -3908,7 +3974,7 @@ async function synthesizeLiveOverlayStructure(
 		const tpl = cache.digestTemplates.get(relative);
 		if (!source || !tpl) return baseline;
 		const change = {
-			changeDigest: sha256Digest(`${tpl.prefix}${overlayDevNumStr}${tpl.suffix}`),
+			changeDigest: `${overlayDevStr}${tpl.suffix}`,
 			changeTimeMs: tpl.changeTimeMs,
 		};
 		if (baseEntry.kind === "file") {

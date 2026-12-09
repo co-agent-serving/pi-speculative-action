@@ -15,7 +15,7 @@ import { testModel } from "./model.ts";
 
 afterEach(() => vi.unstubAllEnvs());
 
-const defaults = normalizeSelfSpeculationSettings({ enabled: true, forkTransport: "sidecar", forkMaxAttempts: 1 });
+const defaults = normalizeSelfSpeculationSettings({ enabled: true, forkTransport: "sidecar", forkMaxAttempts: 1, forkInitialStreamUpdates: 1 });
 const delta = { type: "text_delta" as const, contentIndex: 0, delta: "Inspect the file.", partial: undefined as never };
 
 type SidecarRequest<T> = { path: string; auth?: string; body: T };
@@ -257,7 +257,7 @@ test.each(["resolve", "reject"])(
 	const cwd = await roots.create();
 	const settings = normalizeSelfSpeculationSettings({
 		enabled: true, endpoint: http.endpoint, forkTransport: "sidecar",
-		forkMaxAttempts: 4, forkRetryStreamUpdates: 2, forkBoundaryStreamUpdates: 1, forkActionMinConfidence: 0.85,
+		forkMaxAttempts: 4, forkInitialStreamUpdates: 1, forkRetryStreamUpdates: 2, forkBoundaryStreamUpdates: 1, forkActionMinConfidence: 0.85,
 	});
 	const coordinator = new SelfSpeculationCoordinator({ settings: () => settings, requestID: () => "req-c" });
 	const host = systemHost(cwd, [createReadTool(cwd)], { actorForkPlanSource: coordinator.actorForkPlanSource }, { selfSpeculation: settings });

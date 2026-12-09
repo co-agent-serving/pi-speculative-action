@@ -1594,26 +1594,7 @@ function assembleAgentExecutionHost(
 					(knownActions || !turn || (previews.get(turn)?.size ?? 0) <= 1)
 				)
 					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action], true);
-				const lookaheadTimer =
-					turn && action && !turn.continuationSignal?.aborted && generators.some((g) => g.inflight)
-						? setTimeout(() => {
-								if (closed || turn.continuationSignal?.aborted) return;
-								const actions = (knownActions?.length ? knownActions : [action]).map((k) => ({
-									key: k,
-									effect: actionSemantics.effect(k) ?? "unbounded",
-								}));
-								for (const generator of generators)
-									if (generator.inflight)
-										void pending.track(Promise.resolve(generator.inflight(turn, actions))).catch(() => {});
-							}, speculativeConfig().runtime.exclusiveJoinWaitBaseMs)
-						: undefined;
-				lookaheadTimer?.unref?.();
-				let result: Awaited<ReturnType<typeof session.execute>>;
-				try {
-					result = await measured(call, () => session.execute(call, { signal }));
-				} finally {
-					if (lookaheadTimer) clearTimeout(lookaheadTimer);
-				}
+				const result = await measured(call, () => session.execute(call, { signal }));
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());

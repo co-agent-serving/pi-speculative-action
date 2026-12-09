@@ -29,7 +29,6 @@ const DRAFTER_POLICY = Object.freeze({
 	maxOutputTokens: 1024,
 	maxPrivateObsChars: 4096,
 	truncateHeadFraction: 0.75,
-	maxInflightCandidates: 2,
 });
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
@@ -396,40 +395,6 @@ export function createDrafterPlanSource(
 				stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key])),
 				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
 				writers[0]?.run.runID,
-			);
-		},
-		async inflight(turn, actions) {
-			// While a long-running Actor tool executes on an idle GPU, speculatively predict the next step assuming success.
-			if (!enabled(turn) || !actions.length) return;
-			const calls = actions.map(({ key }, index) => ({
-				type: "toolCall" as const, id: "inflight:" + index, name: key.tool, arguments: { ...key.input },
-			}));
-			const results: ToolResultMessage[] = calls.map((call) => ({
-				role: "toolResult",
-				toolCallId: call.id,
-				toolName: call.name,
-				content: [{ type: "text", text: "OK (exit code 0)" }],
-				isError: false,
-				timestamp: Date.now(),
-			}));
-			const count = Math.min(
-				DRAFTER_POLICY.maxInflightCandidates,
-				clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit),
-			);
-			const policy = normalizeDrafterRequestSettings(turn.settings.sourceConfig);
-			const baseKey = "inflight:" + stableValueHash(actions.map((a) => a.key.key));
-			await Promise.all(
-				Array.from({ length: count }, (_, index) =>
-					continueFrom(
-						turn,
-						calls,
-						results,
-						`${baseKey}:${index}`,
-						`drafter:inflight:${turn.startInput.turnID}:${index}`,
-						undefined,
-						drafterRequestTemperature(index, count, policy),
-					),
-				),
 			);
 		},
 	};
