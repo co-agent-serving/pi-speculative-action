@@ -22,27 +22,21 @@ import { spawnControlled } from "./process-startup.mjs";
 import { controlledRuntimeEnvironment } from "./subcompute.ts";
 import type { WorkspaceDirectoryReads, WorkspaceSandboxOptions } from "./workspace-sandbox.ts";
 import { UnprovenWorkspaceRead, WorkspaceSandboxService } from "./workspace-sandbox.ts";
+let cachedProcessHelpers: Promise<[any, any]> | undefined;
+const loadProcessHelpers = () =>
+	(cachedProcessHelpers ??= Promise.all([
+		import(new URL("./utils/shell.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href),
+		import(new URL("./utils/child-process.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href),
+	]));
 /** Public BashOperations outlet with explicit process interception. */
-export function createControlledBashOperations(
-	options: {
-		readonly shellPath?: string;
-	} = {},
-): BashOperations {
+export function createControlledBashOperations(options: { readonly shellPath?: string } = {}): BashOperations {
 	return {
 		exec: async (command, cwd, { onData, signal, timeout, env }) => {
 			signal?.throwIfAborted();
-			if (
-				timeout !== undefined &&
-				(!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 0x7fffffff)
-			) {
+			if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 0x7fffffff))
 				throw new Error("Invalid timeout");
-			}
 			const shell = getShellConfig(options.shellPath);
-			const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
-			const [shellHelpers, childHelpers] = await Promise.all([
-				import(new URL("./utils/shell.js", sdk).href),
-				import(new URL("./utils/child-process.js", sdk).href),
-			]);
+			const [shellHelpers, childHelpers] = await loadProcessHelpers();
 			const fromStdin = shell.commandTransport === "stdin";
 			const environment = env ?? shellHelpers.getShellEnv();
 			const transport = await controlledRuntimeEnvironment(environment);
@@ -66,17 +60,9 @@ export function createControlledBashOperations(
 			child.stdout?.on("data", onData);
 			child.stderr?.on("data", onData);
 			if (child.pid) shellHelpers.trackDetachedChildPid(child.pid);
-			const abort = () => {
-				if (child.pid) shellHelpers.killProcessTree(child.pid);
-			};
+			const abort = () => { if (child.pid) shellHelpers.killProcessTree(child.pid); };
 			let timedOut = false;
-			const timer =
-				timeout === undefined
-					? undefined
-					: setTimeout(() => {
-							timedOut = true;
-							abort();
-						}, timeout * 1000);
+			const timer = timeout === undefined ? undefined : setTimeout(() => { timedOut = true; abort(); }, timeout * 1000);
 			signal?.addEventListener("abort", abort, { once: true });
 			if (signal?.aborted) abort();
 			try {
@@ -149,51 +135,22 @@ export class ProcessExecutionCoordinator implements ProcessExecutor {
 export function adaptProcessToolOperations(operations: ProcessToolOperations): ProcessExecutor {
 	return {
 		execute: ({ command, cwd, onData, signal, timeout, environment }) =>
-			operations.exec(command, cwd, {
-				onData,
-				signal,
-				timeout,
-				env: definedProcessEnvironment(environment),
-			}),
+			operations.exec(command, cwd, { onData, signal, timeout, env: definedProcessEnvironment(environment) }),
 	};
 }
-export function definedProcessEnvironment(
-	environment: Readonly<Record<string, string | undefined>>,
-): Record<string, string> {
-	return Object.fromEntries(
-		Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined),
-	);
+export function definedProcessEnvironment(environment: Readonly<Record<string, string | undefined>>): Record<string, string> {
+	return Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined));
 }
 type HostProcessWorldOptions = Pick<
 	LinuxProcessExecutionWorldOptions,
-	| "coordinator"
-	| "backend"
-	| "workspaceSandbox"
-	| "tools"
-	| "storeRoot"
-	| "store"
-	| "sandlockBinary"
-	| "heldExecBinary"
-	| "deniedPaths"
+	"coordinator" | "backend" | "workspaceSandbox" | "tools" | "storeRoot" | "store" | "sandlockBinary" | "heldExecBinary" | "deniedPaths"
 >;
 /** Public Host route for finished, validated branches; it cannot observe or restore Actor processes. */
-export function createCompletedProcessExecutionWorld(
-	options: HostProcessWorldOptions,
-): SpeculativeAgentExecutionWorld {
-	return createLinuxProcessExecutionWorld({
-		...options,
-		driver: "in_memory",
-		completedOnly: true,
-	});
-}
+export const createCompletedProcessExecutionWorld = (options: HostProcessWorldOptions): SpeculativeAgentExecutionWorld =>
+	createLinuxProcessExecutionWorld({ ...options, driver: "in_memory", completedOnly: true });
 /** Native operations are admitted only through owned bindings and revalidated effects, inputs and handles. */
-export function createRestorableProcessExecutionWorld(options: HostProcessWorldOptions) {
-	return createLinuxProcessExecutionWorld({
-		...options,
-		driver: "in_memory",
-		completedOnly: false,
-	});
-}
+export const createRestorableProcessExecutionWorld = (options: HostProcessWorldOptions) =>
+	createLinuxProcessExecutionWorld({ ...options, driver: "in_memory", completedOnly: false });
 export interface LinuxProcessExecutionWorldOptions
 	extends LinuxProcessBackendOptions, WorkspaceSandboxOptions {
 	readonly coordinator: ProcessExecutionCoordinator;

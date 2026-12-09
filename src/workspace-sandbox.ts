@@ -3950,8 +3950,16 @@ async function createWorkspaceTransactionDriver(
 	return { begin, dispose };
 }
 /** Remove a tree this process owns, whatever modes a command left in it: a directory without owner write or search keeps its entries. */
-const removeOwnedTree = (target: string): Promise<void> =>
-	rm(target, { recursive: true, force: true }).catch(async (error: unknown) => {
+const removeOwnedTree = async (target: string): Promise<void> => {
+	if (process.platform !== "win32") {
+		try {
+			await execHostFile("/bin/rm", ["-rf", "--", target], { windowsHide: true });
+			return;
+		} catch {
+			/* Fall back to permission grant + fs.rm when /bin/rm fails (e.g. read-only dir) or is absent. */
+		}
+	}
+	await rm(target, { recursive: true, force: true }).catch(async (error: unknown) => {
 		if (!hasErrorCode(error, "EACCES")) throw error;
 		const grant = async (directory: string): Promise<void> => {
 			if (!(await lstat(directory).catch(() => undefined))?.isDirectory()) return;
@@ -3962,6 +3970,7 @@ const removeOwnedTree = (target: string): Promise<void> =>
 		await grant(target);
 		await rm(target, { recursive: true, force: true });
 	});
+};
 function throwIfAborted(signal?: AbortSignal): void {
 	if (!signal?.aborted) return;
 	throw signal.reason instanceof Error ? signal.reason : new Error("sandbox preparation aborted");
@@ -4509,6 +4518,7 @@ async function replaceFile(temporary: string, target: string, mode?: number): Pr
 	await rename(temporary, target);
 	if (mode !== undefined && process.platform !== "win32") await chmod(target, mode);
 }
+let cachedCodingAgent: Promise<typeof import("@earendil-works/pi-coding-agent")> | undefined;
 /** Root and every proven file name share the native queue; resolved keys give all transactions one strict order. */
 async function withCommitLocks<T>(
 	changes: readonly SandboxWorkspaceChange[],
@@ -4538,7 +4548,7 @@ async function withCommitLocks<T>(
 				}),
 			);
 		const keys = await resolve();
-		const { withFileMutationQueue } = await import("@earendil-works/pi-coding-agent");
+		const { withFileMutationQueue } = await (cachedCodingAgent ??= import("@earendil-works/pi-coding-agent"));
 		const apply = async () => {
 			if ((await resolve()).some((key, index) => key !== keys[index]))
 				throw new Error("commit file names changed while waiting");

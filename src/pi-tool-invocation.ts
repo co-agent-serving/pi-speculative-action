@@ -107,6 +107,9 @@ export interface PiToolInvocationOptions {
 	readonly autoResizeImages?: boolean;
 	readonly modelSupportsImages?: boolean;
 }
+let cachedMimeModule: Promise<{ detectSupportedImageMimeType(buf: Buffer): string | null }> | undefined;
+const loadMimeModule = () =>
+	(cachedMimeModule ??= import(new URL("./utils/mime.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href));
 /** Exact stock-Pi process identity shared by K(a) construction and isolated replay. */
 export function resolvePiToolInvocation(
 	tool: string,
@@ -130,14 +133,10 @@ export function resolvePiToolInvocation(
 				readdir: view.readdir ?? denied,
 				writeFile: view.writeFile ?? denied,
 				mkdir: view.mkdir ?? denied,
-				detectImageMimeType: async (target: string) => {
-					const mime = await import(
-						new URL("./utils/mime.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href
-					);
-					return mime.detectSupportedImageMimeType(
+				detectImageMimeType: async (target: string) =>
+					(await loadMimeModule()).detectSupportedImageMimeType(
 						await view.readFile(target, speculativeConfig().search.imageSniffBytes),
-					);
-				},
+					),
 			};
 			const definition = toolFactories[tool as PiToolName](cwd, { autoResizeImages, operations } as never);
 			// The qualified stock read executor consults only model.input, never other context fields.

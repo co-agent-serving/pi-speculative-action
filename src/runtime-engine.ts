@@ -876,7 +876,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							? 0
 							: Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
 					if (
-						entry.route.isolation === "runtime_sandbox" &&
 						runtimeCfg.exclusiveJoinWaitMinHeadStartMs > 0 &&
 						headStartMs < runtimeCfg.exclusiveJoinWaitMinHeadStartMs
 					) {
