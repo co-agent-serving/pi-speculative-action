@@ -1398,7 +1398,7 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable"> & {
+		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait"> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly sourceRoot: string;
@@ -1829,6 +1829,7 @@ export class LinuxProcessReuseBackend {
 			invocation,
 			scope: snapshotExecutionScope(input.scope),
 			interposition: undefined as string | undefined,
+			controller,
 			signal: AbortSignal.any([controller.signal, ...(input.signal ? [input.signal] : [])]),
 			lifecycle: new RuntimeLifecycleLane(),
 			ownership: new ProcessHandoffOwnership(input.onOperationAdopted, input.acceptOperationScope),
@@ -1840,6 +1841,7 @@ export class LinuxProcessReuseBackend {
 			preparation: undefined as TimelineDependency | undefined,
 			incompleteReasons: new Set<string>(),
 			onUnadoptable: input.onUnadoptable,
+			liveAdoptability: new Set<() => Promise<string | undefined>>(),
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
@@ -1872,6 +1874,19 @@ export class LinuxProcessReuseBackend {
 			resources,
 			privateStructure,
 		};
+		input.onActorWait?.((waitSignal) =>
+			watchLiveAdoptability(
+				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
+				async () => {
+					for (const probe of [...session.liveAdoptability]) {
+						const reason = await probe();
+						if (reason) return markSessionUnadoptable(session, reason), true;
+					}
+					return false;
+				},
+				waitSignal,
+			),
+		);
 		return { session, ready, readyAt, controller };
 	}
 	dispose(): Promise<void> {
@@ -2368,18 +2383,48 @@ export class LinuxProcessReuseBackend {
 							}
 							return false;
 						};
+						let stopLiveHandoffWatch: (() => void) | undefined;
+						const probeLiveUnadoptable = async (): Promise<string | undefined> => {
+							if (session.signal.aborted || work.signal.aborted) return undefined;
+							try {
+								const accepted = acceptedReplayTaints();
+								const blocking = [...((await tail.read()).blockingTaints ?? [])].filter((t) => !accepted.includes(t));
+								return blocking.length ? `taint:${blocking.join(",")}` : undefined;
+							} catch (error) {
+								return `trace:${errorMessage(error)}`;
+							}
+						};
+						session.liveAdoptability.add(probeLiveUnadoptable);
+						const failRunningHandoff = (reason: string) => {
+							stopLiveHandoffWatch?.();
+							stopLiveHandoffWatch = undefined;
+							if (session.invocation) markSessionUnadoptable(session, reason);
+							this.handoffs.complete(weakKey, work);
+							if (!domain && reason.startsWith("trace:")) session.controller.abort();
+						};
 						const advancing = (advance = async () => true) =>
-							this.handoffs.observeRunning(
-								weakKey,
-								work,
-								async () =>
-									!(await (inputCheck ??= changedInput()
-										.catch(() => true)
-										.finally(() => {
-											inputCheck = undefined;
-										}))) && advance(),
-							);
-						releaseRunning = advancing();
+							this.handoffs.observeRunning(weakKey, work, async () => {
+								const reason = await probeLiveUnadoptable();
+								if (reason) return failRunningHandoff(reason), false;
+								const stale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
+								if (stale) return false;
+								stopLiveHandoffWatch ??= watchLiveAdoptability(
+									() => !session.signal.aborted && !work.signal.aborted,
+									async () => {
+										const liveReason = await probeLiveUnadoptable();
+										if (liveReason) return failRunningHandoff(liveReason), true;
+										return false;
+									},
+								);
+								return advance();
+							});
+						const releaseAdvance = advancing();
+						releaseRunning = () => {
+							stopLiveHandoffWatch?.();
+							stopLiveHandoffWatch = undefined;
+							session.liveAdoptability.delete(probeLiveUnadoptable);
+							releaseAdvance();
+						};
 						const command: [string, ...string[]] = [
 							ready.sandlock,
 							// A nested child's own children are brokered as the top level's are: a build tool's compilers run in its trace otherwise.
@@ -3612,6 +3657,30 @@ function reusedComputation(
 function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 	session.incompleteReasons.add(reason);
 	if (session.adoptable) session.onUnadoptable?.(reason);
+}
+function watchLiveAdoptability(
+	active: () => boolean,
+	probe: () => Promise<boolean>,
+	signal?: AbortSignal,
+): () => void {
+	let stopped = !active();
+	let checking = false;
+	const tick = () => {
+		if (stopped || checking || !active()) return;
+		checking = true;
+		void probe().then((hit) => { if (hit) stop(); }).finally(() => { checking = false; });
+	};
+	const timer = stopped ? undefined : setInterval(tick, speculativeConfig().nativeBuild.domainPollMs);
+	timer?.unref?.();
+	const stop = () => {
+		stopped = true;
+		if (timer) clearInterval(timer);
+	};
+	if (!stopped) {
+		tick();
+		signal?.addEventListener("abort", stop, { once: true });
+	}
+	return stop;
 }
 async function sealSessionEvidence(
 	session: ActiveSession,

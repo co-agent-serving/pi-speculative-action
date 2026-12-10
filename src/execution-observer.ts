@@ -677,6 +677,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly writes: readonly TracedWrite[];
 	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
+	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
@@ -740,6 +741,8 @@ export function traceTail(
 	const names = new Map<string, string>();
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
+	const blockingTaints = new Set<ProvenanceTaint>();
+	let targetStarted = Boolean(options.execution || options.launchPath);
 	let offset = 0;
 	let closed = false;
 	let unsafe = false;
@@ -825,6 +828,16 @@ export function traceTail(
 		}
 		unsafe ||=
 			!!record.unsupported || !!record.incomplete || (ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
+		if (record.name === "image" && !record.broker) targetStarted = true;
+		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
+			if (record.unsupported) blockingTaints.add("unsupported_syscall");
+			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
+			if (
+				(record.name === "socket" && record.args[0] !== 1n) ||
+				(record.name === "connect" && record.addressFamily !== undefined && record.addressFamily !== 1)
+			)
+				blockingTaints.add("network");
+		}
 	}
 	async function advance() {
 		if (closed) throw new Error("execution trace closed");
@@ -882,6 +895,7 @@ export function traceTail(
 	const tail: TraceTail = {
 		writes,
 		seen,
+		blockingTaints,
 		get unsafe() {
 			return (
 				unsafe ||

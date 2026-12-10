@@ -379,6 +379,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												onOperationAdopted: context.onOperationAdopted,
 												acceptOperationScope: context.acceptOperationScope,
 												onUnadoptable: context.onUnadoptable,
+												onActorWait: context.onActorWait,
 											});
 											context.onExecutionReady?.();
 											try {

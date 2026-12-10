@@ -13,7 +13,6 @@ import { RuntimeLifecycleLane } from "../src/runtime-lifecycle.ts";
 import type { SpeculativeExecutionRoute, WorldBranch, ToolSettlement } from "../src/execution-world.ts";
 import { createActorForkPlanSource } from "../src/self-speculation.ts";
 import { PATTERN_AWARE_DEFAULTS, patternAwareActionSemantics, PatternAwareStore } from "../src/pattern-aware.ts";
-import { coversDrafterRoot } from "../src/pattern-plan-source.ts";
 import { cause, zeroValidationMetrics } from "../src/settlement.ts";
 import { TimelineInterval } from "../src/task-timing.ts";
 import { resourceWorld, systemHost } from "./agent-system-fixture.ts";
@@ -964,7 +963,6 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 	store.observe({ sessionID: "s1", turnID: "t4a", tool: "bash", input: { command: "grep d.ts" }, outcome: "success", cardinality: "few", outputPaths: ["d.ts"], durationMs: 5 });
 	const [cand] = store.predict("s1");
 	expect(cand).toMatchObject({ tool: "read", input: { path: "d.ts" }, inputCoverage: true, horizon: 0 });
-	expect(coversDrafterRoot({ ...cand!, confidence: 0.95, immediateConfidence: 0.95 })).toBe(false);
 	const [afterCand] = store.predictAfterBatch("s1", [{ sessionID: "s1", turnID: "t5a", tool: "bash", input: { command: "grep e.ts" }, outcome: "success", cardinality: "few", outputPaths: ["e.ts"], durationMs: 5 }]);
 	expect(afterCand).toMatchObject({ tool: "read", input: { path: "e.ts" }, horizon: 1, latestHorizon: 1, inputCoverage: true });
 	for (let i = 0; i < 3; i++)

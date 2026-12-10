@@ -71,10 +71,6 @@ import { speculativeToolInvocation, speculativeToolPatternIdentity } from "./spe
 import { SubcomputeService, type TrustedSubcomputeStep } from "./subcompute.ts";
 import { PythonImportStep } from "./python-compilation.ts";
 import { TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
-const PREPARED_OPERATION_POLICY = Object.freeze({
-	maxSlotsPerMutation: 2,
-	maxUnadoptedPasses: 2,
-});
 export interface DraftOptionsContext {
 	readonly actorModel: Model<Api>;
 	readonly draftModel: Model<Api>;
@@ -811,13 +807,9 @@ function assembleAgentExecutionHost(
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
 	const activePreparedRuns = new Map<string, string>();
 	const supersededPreparedRuns = new Set<string>();
-	const pendingPreparedAdoption = new Set<string>();
-	const unadoptedPasses = new Map<string, number>();
 	let activeActorUnbounded = 0;
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
-		pendingPreparedAdoption.delete(id);
-		unadoptedPasses.delete(id);
 	};
 	const remember = (
 		key: ActionKey | undefined,
@@ -830,8 +822,6 @@ function assembleAgentExecutionHost(
 			if (binding.permissionHash !== key.hash || binding.available === false || binding.fed) continue;
 			const id = JSON.stringify([key.hash, binding.identity]);
 			recordIds?.add(id);
-			pendingPreparedAdoption.delete(id);
-			unadoptedPasses.delete(id);
 			remembered.delete(id);
 			remembered.set(id, { key, binding });
 			if (
@@ -984,16 +974,6 @@ function assembleAgentExecutionHost(
 					const observedIds = (state.observedBindingIds ??= new Set());
 					remember(key, state.tool, branch?.operations, observedIds);
 					const effect = actionSemantics.effect(key);
-					// Only mark previously prepared operations as unadopted after a non-mutation unbounded command passes them over;
-					// consecutive workspace edits keep the active edit-test operation eligible for fresh re-preparation.
-					if (effect === "unbounded") {
-						for (const id of [...pendingPreparedAdoption]) {
-							if (!observedIds.has(id)) {
-								pendingPreparedAdoption.delete(id);
-								unadoptedPasses.set(id, (unadoptedPasses.get(id) ?? 0) + 1);
-							}
-						}
-					}
 					if (state.tools)
 						void prepareOperations(
 							state.turnID,
@@ -1122,12 +1102,12 @@ function assembleAgentExecutionHost(
 		const ownerTurn = retiringTurn ?? turns.get(p.turnID);
 		const retire = () => {
 			if (closed || !unreleased.has(id)) return;
-			if (
-				p.state.kind !== "running" ||
-				(!served && p.identity.source !== "pattern_aware" && actionSemantics.effect(p.key) === "unbounded")
-			) {
+			if (p.state.kind !== "running") {
 				if (ownerTurn) ownForTurn(ownerTurn, id);
 				else void releaseRun(id);
+			} else if (local && !p.after) {
+				unreleased.delete(id);
+				local.detach(id);
 			} else {
 				const done = () => {
 					if (!closed) void releaseRun(id);
@@ -1354,16 +1334,11 @@ function assembleAgentExecutionHost(
 							!changed.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))))
 				)
 					return;
-				// Prefer higher-cost operations first so active test/build loops beat trivial reads.
 				const candidates = [...remembered.entries()]
 					.reverse()
 					.sort(([, left], [, right]) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0))
 					.filter(([id, { key, binding }]) => {
-						if (
-							excludeIds?.has(id) ||
-							(unadoptedPasses.get(id) ?? 0) >= PREPARED_OPERATION_POLICY.maxUnadoptedPasses
-						)
-							return false;
+						if (excludeIds?.has(id)) return false;
 						const tool = tools.find((t) => t.name === key.tool);
 						return Boolean(
 							tool &&
@@ -1386,11 +1361,12 @@ function assembleAgentExecutionHost(
 					if (runningId) {
 						activePreparedRuns.delete(id);
 						supersededPreparedRuns.add(runningId);
-						await releaseRun(runningId);
+						unreleased.delete(runningId);
+						local.evictRun(runningId);
 					}
 				}
 				if (closed || activeActorUnbounded > 0) return;
-				const slotBudget = Math.min(PREPARED_OPERATION_POLICY.maxSlotsPerMutation, Math.max(1, settings.maxConcurrentActions ?? 1));
+				const slotBudget = Math.max(1, settings.maxConcurrentActions ?? 1);
 				for (const {
 					entry: [id, { key, binding }],
 					stale,
@@ -1415,9 +1391,8 @@ function assembleAgentExecutionHost(
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
 					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 					const run = measured(call, () => local.speculate(call));
-					unreleased.add(run.runID);
+					local.detach(run.runID);
 					activePreparedRuns.set(id, run.runID);
-					pendingPreparedAdoption.add(id);
 					void pending
 						.track(
 							run.completion.then(
@@ -1425,13 +1400,11 @@ function assembleAgentExecutionHost(
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
 									if (completion.status !== "completed" && !wasSuperseded && !closed) forgetRemembered(id);
-									return releaseRun(run.runID);
 								},
 								() => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
 									if (!wasSuperseded && !closed) forgetRemembered(id);
-									return releaseRun(run.runID);
 								},
 							),
 						)
@@ -1456,12 +1429,6 @@ function assembleAgentExecutionHost(
 			const actor = lastActor.get(turnID);
 			for (const [id, p] of predictions)
 				if (terminal || p.lastDecision <= decision) {
-					const releaseRunningUnbounded =
-						!closed &&
-						p.state.kind === "running" &&
-						!p.after &&
-						p.identity.source !== "pattern_aware" &&
-						actionSemantics.effect(p.key) === "unbounded";
 					settlePrediction(
 						id,
 						p,
@@ -1480,7 +1447,6 @@ function assembleAgentExecutionHost(
 						false,
 						turn,
 					);
-					if (releaseRunningUnbounded) void releaseRun(id);
 				}
 			lastActor.delete(turnID);
 			const own = turnHandles.get(turn);
@@ -1502,57 +1468,6 @@ function assembleAgentExecutionHost(
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
 		}
-	};
-	const commandClauses = (key: ActionKey): Set<string>[] => {
-		const raw = typeof key.input.command === "string" ? key.input.command : JSON.stringify(key.input);
-		const cwd = typeof key.input.cwd === "string" ? key.input.cwd : "";
-		return raw
-			.split(/(?:&&|\|\||[;\n|])+/)
-			.map((clause) => new Set(clause.replace(/['"`]/g, "").split(/\s+/).filter((t) => t && t !== cwd)))
-			.filter((tokens) => tokens.size > 0);
-	};
-	const primaryClauseOverlap = (candidate: ActionKey, targets: readonly ActionKey[]): number => {
-		const candClauses = commandClauses(candidate);
-		if (!candClauses.length) return 0;
-		const primary = candClauses.reduce((a, b) => (b.size > a.size ? b : a));
-		let best = 0;
-		for (const target of targets) {
-			if (candidate.tool !== target.tool) continue;
-			for (const clause of commandClauses(target)) {
-				const [smaller, larger] = primary.size <= clause.size ? [primary, clause] : [clause, primary];
-				if (smaller.size > best && [...smaller].every((tok) => larger.has(tok))) best = smaller.size;
-			}
-		}
-		return best;
-	};
-	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
-		const unbounded = keep.filter((target) => actionSemantics.effect(target) === "unbounded");
-		const allMatched =
-			!unbounded.length ||
-			unbounded.every((target) =>
-				[...predictions.values()].some(
-					(p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target),
-				),
-			);
-		const unmatched: { id: string; score: number }[] = [];
-		for (const [id, p] of predictions.entries()) {
-			if (
-				p.state.kind !== "running" ||
-				p.lastDecision > decision ||
-				p.after ||
-				p.identity.source === "pattern_aware" ||
-				(excludePreview && p.identity.source === "actor_preview") ||
-				actionSemantics.effect(p.key) !== "unbounded" ||
-				keep.some((target) => actionKeyMatch(p.key, target))
-			)
-				continue;
-			unmatched.push({ id, score: allMatched ? 0 : primaryClauseOverlap(p.key, unbounded) });
-		}
-		const retained = unmatched.reduce<{ id: string; score: number } | undefined>(
-			(best, item) => (item.score > (best?.score ?? 0) ? item : best),
-			undefined,
-		);
-		for (const { id } of unmatched) if (id !== retained?.id) void releaseRun(id);
 	};
 	return {
 		sessionID,
@@ -1635,19 +1550,11 @@ function assembleAgentExecutionHost(
 						tool: call.tool,
 						input: action.input,
 					});
-				const isUnboundedActor = Boolean(action && actionSemantics.effect(action) === "unbounded");
-				const knownActions = turn ? finalizedOutputs.get(turn) : undefined;
-				if (
-					isUnboundedActor &&
-					(knownActions || !turn || (previews.get(turn)?.size ?? 0) <= 1)
-				)
-					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action!], true);
+				const actorEffect = action && actionSemantics.effect(action);
+				const isUnboundedActor = actorEffect === "unbounded";
 				if (isUnboundedActor) activeActorUnbounded++;
 				const preActorCursor =
-					isUnboundedActor &&
-					[...predictions.values()].some(
-						(p) => p.state.kind === "running" && !p.after && actionSemantics.effect(p.key) === "unbounded",
-					)
+					isUnboundedActor && local
 						? await observeResourceChanges(options.cwd).catch(() => undefined)
 						: undefined;
 				let result: Awaited<ReturnType<typeof session.execute>>;
@@ -1655,6 +1562,7 @@ function assembleAgentExecutionHost(
 					result = await measured(call, () => session.execute(call, { signal }));
 				} finally {
 					if (isUnboundedActor) activeActorUnbounded--;
+					if (actorEffect === "workspace_mutation") local?.evictExclusiveBefore(issued, true);
 					if (preActorCursor) {
 						const delta = preActorCursor.manager.changesSince(preActorCursor);
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
@@ -1662,14 +1570,7 @@ function assembleAgentExecutionHost(
 							delta.uncertain ||
 							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
 						) {
-							for (const [id, p] of predictions)
-								if (
-									p.state.kind === "running" &&
-									!p.after &&
-									p.startedAt < issued &&
-									actionSemantics.effect(p.key) === "unbounded"
-								)
-									void releaseRun(id);
+							local?.evictExclusiveBefore(issued, false);
 						}
 					}
 				}
@@ -1819,25 +1720,6 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				)
 					p.prediction.onRefuted?.();
-			}
-			// Pure read-only observation turns do not invalidate or contend with already-running speculative bash builds/tests;
-			// allow running unbounded predictions to survive 1 follow-up turn so cross-turn builds/tests can finish and be adopted.
-			if (
-				!finalizedActions.length ||
-				finalizedActions.some((action) => actionSemantics.effect(action) !== "observation")
-			) {
-				releaseUnmatchedUnbounded(finalizedActions, false);
-			} else {
-				for (const p of predictions.values()) {
-					if (
-						p.state.kind === "running" &&
-						p.lastDecision === decision &&
-						!p.after &&
-						p.identity.source !== "actor_preview" &&
-						actionSemantics.effect(p.key) === "unbounded"
-					)
-						p.lastDecision = decision + 1;
-				}
 			}
 		},
 		drafterBudgetSnapshot: drafterPlans.snapshot,

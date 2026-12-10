@@ -20,22 +20,11 @@ import { SourceRequestSuppressed, type SpeculativeActionSettings } from "./settl
 import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
 const PATTERN_SOURCE_POLICY = Object.freeze({
-	drafterRootMinConfidence: 0.8,
 	decisionFeedbackRetentionTurns: 4,
 	maxPeerSignaturesPerTurn: 2,
 	peerPathPriorProbability: 0.5,
 	predictionIdHashLength: 16,
 });
-export function coversDrafterRoot(
-	hint: Pick<PatternAwareCandidate, "horizon" | "confidence" | "background" | "immediateConfidence" | "inputCoverage">,
-) {
-	return (
-		!hint.background &&
-		!hint.inputCoverage &&
-		hint.horizon === 0 &&
-		(hint.immediateConfidence ?? hint.confidence) >= PATTERN_SOURCE_POLICY.drafterRootMinConfidence
-	);
-}
 export interface PatternPlanSourceController {
 	readonly source: CallGenerator;
 	readonly connect: (runtime: AgentRuntime) => () => void;
@@ -125,28 +114,6 @@ export function createPatternPlanSource({
 		if (signal?.aborted) return;
 		const store = await resolveStore(settings);
 		return signal?.aborted ? undefined : store;
-	};
-	const roots = new WeakMap<
-		AgentStartInput,
-		Promise<{ store: PatternAwareStore; candidates: PatternAwareCandidate[] }>
-	>();
-	const rootPrediction = (
-		sessionID: string,
-		startInput: AgentStartInput | undefined,
-		settings: PatternAwareSettings,
-		schemas: Readonly<Record<string, string>>,
-		identities?: Readonly<Record<string, string>>,
-	) => {
-		const predict = async () => {
-			await analysisTail;
-			const store = await resolveStore(settings);
-			return { store, candidates: await store.predict(sessionID, schemas, settings, identities) };
-		};
-		const existing = startInput && roots.get(startInput);
-		if (existing) return existing;
-		const pending = predict();
-		if (startInput) roots.set(startInput, pending);
-		return pending;
 	};
 	const flushStores = async (finish = false): Promise<void> => {
 		await analysisTail;
@@ -289,8 +256,6 @@ export function createPatternPlanSource({
 					void issued.run.completion
 						.then(async (result) => {
 							if (result.status !== "completed" || turn.signal.aborted) return;
-							if (coversDrafterRoot(c) && group === "pattern:" + turn.startInput.turnID)
-								turn.peers("pattern_aware", [{ ...issued, output: result.output }]);
 							const policy = sourceSettings(turn.settings);
 							if (
 								!policy.multiStepEnabled ||
@@ -330,13 +295,9 @@ export function createPatternPlanSource({
 			const policy = sourceSettings(turn.settings);
 			if (!turn.settings.enabled || !policy.enabled) return;
 			await turn.request("pattern_aware", "proposal", turn.signal, async () => {
-				const { store, candidates } = await rootPrediction(
-					sessionID,
-					turn.startInput,
-					policy,
-					turn.data.schemaHashes,
-					turn.data.patternIdentities,
-				);
+				const store = await predictionStore(policy, turn.signal);
+				if (!store) return 0;
+				const candidates = await store.predict(sessionID, turn.data.schemaHashes, policy, turn.data.patternIdentities);
 				if (!candidates.some((candidate) => !candidate.background))
 					throw new SourceRequestSuppressed({ stage: "source",
 						code: store.patternCount ? "no_foreground_match" : "pattern_pool_empty" });
