@@ -1009,3 +1009,36 @@ test("speculative observation preview reuses cached inputs from an earlier predi
 		expect(host.fallbacks).toEqual([]);
 	} finally { await host.dispose(); }
 });
+test("authoritative preview preempts speculative slots, adopted root writes allow post-release continuation, and pattern_aware separates templates from exact repeats", async () => {
+	const store = new PatternAwareStore(PATTERN_AWARE_DEFAULTS);
+	store.observe({ sessionID: "p", turnID: "t1", tool: "grep", input: { pattern: "x" }, outputPaths: ["a.ts"], durationMs: 1, outcome: "success" });
+	store.observe({ sessionID: "p", turnID: "t2", tool: "read", input: { path: "a.ts" }, durationMs: 1, outcome: "success" });
+	store.observe({ sessionID: "p", turnID: "t3", tool: "grep", input: { pattern: "y" }, outputPaths: ["b.ts"], durationMs: 1, outcome: "success" });
+	expect(store.predict("p").map((c) => c.input)).toEqual([{ path: "b.ts" }]);
+	const slowStarted = Promise.withResolvers<void>();
+	const session = new LocalExecutionSession<string>({
+		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
+		effect: (k) => (k.tool === "write" ? "workspace_mutation" : "observation"),
+		authoritative: (c) => c.id === "preview",
+		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "memory", { fingerprint: shared.fingerprint }),
+		route: async (c) => (c.tool === "write" ? exclusive : shared),
+		authorize: async () => ({ ok: true }),
+		fork: async (c, _k, _r, _id, sig) =>
+			c.input.path === "slow"
+				? (slowStarted.resolve(), new Promise<WorldBranch<string>>((_, rej) => sig.addEventListener("abort", () => rej(new Error("aborted")))))
+				: capturedText(String(c.input.path), async () => String(c.input.path)),
+		capture: async () => undefined,
+		native: async (c) => String(c.input.path),
+	});
+	try {
+		const spec = session.speculate({ tool: "read", input: { path: "slow" }, id: "guess" });
+		await slowStarted.promise;
+		const prev = session.speculate({ tool: "write", input: { path: "w", content: "1" }, id: "preview" });
+		expect(await prev.completion).toMatchObject({ status: "completed", output: "w" });
+		expect((await spec.completion).status).not.toBe("completed");
+		expect((await session.execute({ tool: "write", input: { path: "w", content: "1" } })).served).toBe(true);
+		session.release(prev.runID);
+		const cont = session.speculate({ tool: "read", input: { path: "next" }, id: "cont" }, { after: prev.runID });
+		expect(await cont.completion).toMatchObject({ status: "completed", output: "next" });
+	} finally { await session.close(); }
+});

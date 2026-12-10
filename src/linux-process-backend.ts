@@ -204,6 +204,7 @@ import {
 	diffWorkspaceStructures,
 	captureWorkspaceStructureEntry,
 	ExecutionPathProjection,
+	parseMountAtimePolicy,
 	projectFileMutation,
 	sandboxWorkspaceChanges,
 	snapshotDependency,
@@ -1353,6 +1354,7 @@ export class LinuxProcessReuseBackend {
 					return true;
 				});
 				let budget = files.remainingBytes;
+				let entryBudget = files.remainingEntries;
 				const values = await mapFilesystem(unique, async ({ target, stat, role }) => {
 					try {
 						const prior = existing?.get(target);
@@ -1361,9 +1363,11 @@ export class LinuxProcessReuseBackend {
 								? prior
 								: await files.borrowDigest(target, stat, files.contents, view);
 						if (!file) {
+							if (!sealDependencies && entryBudget <= 0) return;
 							const bytes = Number(stat.size);
 							if (bytes > budget) return;
 							budget -= bytes;
+							if (!sealDependencies) entryBudget--;
 							file = await captureFileContent(target, bytes, files.contents, { stat, realPath: target, view });
 						}
 						const digest = file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest);
@@ -1763,7 +1767,8 @@ export class LinuxProcessReuseBackend {
 		if (input.workspace.metadataImage) {
 			// The COW root is bookkeeping storage. A process statting / observes the host root.
 			const roots = await Promise.all([lstat(upper, { bigint: true }), lstat("/", { bigint: true })]);
-			const row = [...roots.map((info) => FILESYSTEM_METADATA_FIELDS.map((field) => String(info[field]))), 0];
+			const rootAtimePolicy = parseMountAtimePolicy(input.workspace.metadataMounts)("/", true);
+			const row = [...roots.map((info) => FILESYSTEM_METADATA_FIELDS.map((field) => String(info[field]))), rootAtimePolicy];
 			const handle = await open(input.workspace.metadataImage, "r+");
 			let spliced = false;
 			try {

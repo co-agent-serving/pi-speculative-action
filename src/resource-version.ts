@@ -2291,6 +2291,98 @@ function parseVerifiedPersistentRecord(record: StoredInputVersion, root: string)
 		throw error;
 	}
 }
+type SharedWatcherSubscriber = {
+	readonly onEvent: (target: string, type: "change" | "rename") => void;
+	readonly onFail: () => void;
+};
+type SharedRootWatcher = {
+	readonly key: string;
+	readonly root: string;
+	readonly subscribers: Set<SharedWatcherSubscriber>;
+	watcher?: ResourceWatcher;
+	ready?: Promise<void>;
+	closed: boolean;
+};
+const sharedRootWatchers = new Map<string, SharedRootWatcher>();
+async function acquireSharedRootWatcher(root: string, subscriber: SharedWatcherSubscriber): Promise<ResourceWatcher> {
+	const key = filesystemPathKey(root);
+	let shared = sharedRootWatchers.get(key);
+	if (!shared || shared.closed) {
+		const created: SharedRootWatcher = {
+			key,
+			root,
+			subscribers: new Set(),
+			closed: false,
+		};
+		const fail = () => {
+			if (created.closed) return;
+			created.closed = true;
+			if (sharedRootWatchers.get(key) === created) sharedRootWatchers.delete(key);
+			created.watcher?.close();
+			created.watcher = undefined;
+			for (const sub of [...created.subscribers]) sub.onFail();
+			created.subscribers.clear();
+		};
+		const dispatch = (target: string, type: "change" | "rename") => {
+			if (created.closed) return;
+			for (const sub of [...created.subscribers]) sub.onEvent(target, type);
+		};
+		created.ready = (async () => {
+			let physical: ResourceWatcher;
+			if (nativeFilesystem) {
+				physical = await watchReadonlyFilesystem(root, dispatch, fail);
+			} else {
+				// Windows reports long names even for an 8.3 watch root.
+				const resolved = process.platform === "win32" ? await realpath(root) : root;
+				const watcher = watch(resolved, { recursive: true }, (event, filename) =>
+					dispatch(filename ? path.resolve(root, filename) : root, event),
+				);
+				watcher.on("error", fail);
+				physical = watcher;
+			}
+			if (created.closed || !created.subscribers.size) {
+				created.closed = true;
+				if (sharedRootWatchers.get(key) === created) sharedRootWatchers.delete(key);
+				physical.close();
+				return;
+			}
+			created.watcher = physical;
+		})().catch((error) => {
+			fail();
+			throw error;
+		});
+		sharedRootWatchers.set(key, created);
+		shared = created;
+	}
+	shared.subscribers.add(subscriber);
+	let released = false;
+	const release = () => {
+		if (released) return;
+		released = true;
+		shared!.subscribers.delete(subscriber);
+		if (!shared!.subscribers.size && !shared!.closed) {
+			shared!.closed = true;
+			if (sharedRootWatchers.get(key) === shared) sharedRootWatchers.delete(key);
+			shared!.watcher?.close();
+			shared!.watcher = undefined;
+		}
+	};
+	try {
+		await shared.ready;
+		if (shared.closed) {
+			release();
+			throw new Error("shared_root_watcher_closed");
+		}
+		return {
+			close: release,
+			busy: () => shared!.watcher?.busy?.() ?? false,
+			settle: () => shared!.watcher?.settle?.() ?? Promise.resolve(),
+		};
+	} catch (error) {
+		release();
+		throw error;
+	}
+}
 export class ResourceVersionManager {
 	private epoch = 0;
 	private readonly events: ResourceEvent[] = [];
@@ -2333,22 +2425,10 @@ export class ResourceVersionManager {
 	}
 	private async startWatching() {
 		try {
-			const failed = () => this.changed(this.root, "unknown");
-			if (nativeFilesystem)
-				this.watcher = await watchReadonlyFilesystem(
-					this.root,
-					(target, event) => this.changed(target, event),
-					failed,
-				);
-			else {
-				// Windows reports long names even for an 8.3 watch root.
-				const root = process.platform === "win32" ? await realpath(this.root) : this.root;
-				const watcher = watch(root, { recursive: true }, (event, filename) =>
-					this.changed(filename ? path.resolve(this.root, filename) : this.root, event),
-				);
-				watcher.on("error", failed);
-				this.watcher = watcher;
-			}
+			this.watcher = await acquireSharedRootWatcher(this.root, {
+				onEvent: (target, event) => this.changed(target, event),
+				onFail: () => this.changed(this.root, "unknown"),
+			});
 			if (!this.open) {
 				this.watcher?.close();
 				this.watcher = undefined;

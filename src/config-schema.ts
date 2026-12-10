@@ -11,7 +11,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		drafterDeterministicCandidates: 1,
 		drafterTemperatureMin: 0.25,
 		drafterTemperatureMax: 0.6,
-		drafterMaxOutputTokens: 256,
+		drafterMaxOutputTokens: 512,
 	},
 	nativeBuild: {
 		domainValues: 4096,
@@ -61,7 +61,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
 		forkTemperature: 0,
 		forkMaxCalls: 1,
-		forkMaxTokens: 384,
+		forkMaxTokens: 512,
 		forkDecoder: "auto",
 		forkForcedPrefix: "auto",
 	},

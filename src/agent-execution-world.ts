@@ -336,6 +336,9 @@ export class ResourceObjectInputs {
 	get remainingBytes() {
 		return this.session.maxBytes - this.bytes;
 	}
+	get remainingEntries() {
+		return Math.max(0, this.maxEntries - this.captured.size);
+	}
 	get contents() {
 		return this.session.contents;
 	}

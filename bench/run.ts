@@ -100,10 +100,7 @@ const { values } = parseArgs({
 		"self-speculation-transport": { type: "string" },
 		"self-speculation-profile": { type: "string" },
 		"self-speculation-timeout-ms": { type: "string" },
-		"self-speculation-min-confidence": { type: "string" },
 		"self-speculation-max-draft-tokens": { type: "string" },
-		"self-speculation-max-attempts": { type: "string" },
-		"self-speculation-retry-updates": { type: "string" },
 		"replay-accepted-taints": { type: "string" },
 		"sandbox-driver": { type: "string" },
 		"prepare-observed-operations": { type: "boolean", default: false },
@@ -160,17 +157,8 @@ const options = {
 	...(values["self-speculation-timeout-ms"]
 		? { selfSpeculationTimeoutMs: numberOption("self-speculation-timeout-ms") }
 		: {}),
-	...(values["self-speculation-min-confidence"]
-		? { selfSpeculationMinConfidence: numberOption("self-speculation-min-confidence", "non-negative number") }
-		: {}),
 	...(values["self-speculation-max-draft-tokens"]
 		? { selfSpeculationMaxDraftTokens: numberOption("self-speculation-max-draft-tokens") }
-		: {}),
-	...(values["self-speculation-max-attempts"]
-		? { selfSpeculationMaxAttempts: numberOption("self-speculation-max-attempts") }
-		: {}),
-	...(values["self-speculation-retry-updates"]
-		? { selfSpeculationRetryUpdates: numberOption("self-speculation-retry-updates") }
 		: {}),
 	...(values["replay-accepted-taints"]
 		? {

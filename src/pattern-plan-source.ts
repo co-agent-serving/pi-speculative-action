@@ -58,9 +58,7 @@ export function createPatternPlanSource({
 	const lifecycle = new RuntimeLifecycleLane();
 	const turns = new Map<string, Map<number, PatternAwareEventInput>>();
 	const generators = new WeakMap<AgentStartInput, GeneratorTurn>();
-	let turnCounter = 0;
-	const turnIndex = new WeakMap<GeneratorTurn, number>();
-	const emittedForDecision = new Map<number, Set<string>>();
+	const emittedByTurn = new WeakMap<GeneratorTurn, Set<string>>();
 	const peerSignaturesByTurn = new WeakMap<GeneratorTurn, Set<string>>();
 	let analysisTail: Promise<void> = Promise.resolve();
 	const sourceSettings = (settings: SpeculativeActionSettings): PatternAwareSettings => {
@@ -177,11 +175,9 @@ export function createPatternPlanSource({
 		group: string,
 		after?: string,
 	) => {
-		const baseSeq = turnIndex.get(turn) ?? turnCounter;
+		let emitted = emittedByTurn.get(turn);
+		if (!emitted) emittedByTurn.set(turn, (emitted = new Set()));
 		const foreground = candidates.filter((c) => {
-			const targetDecision = baseSeq + c.horizon;
-			let emitted = emittedForDecision.get(targetDecision);
-			if (!emitted) emittedForDecision.set(targetDecision, (emitted = new Set()));
 			const obs = actionSemantics.definition(c.tool)?.effect === "observation";
 			const dedupKey = `${c.actionIdentity}\0${obs ? "" : (after ?? "")}`;
 			if (emitted.has(dedupKey)) return false;
@@ -243,9 +239,6 @@ export function createPatternPlanSource({
 	const source: CallGenerator = {
 		async start(turn) {
 			generators.set(turn.startInput, turn);
-			const seq = ++turnCounter;
-			turnIndex.set(turn, seq);
-			for (const d of emittedForDecision.keys()) if (d < seq) emittedForDecision.delete(d);
 			const policy = sourceSettings(turn.settings);
 			if (!turn.settings.enabled || !policy.enabled) return;
 			await turn.request("pattern_aware", "proposal", turn.signal, async () => {
@@ -321,10 +314,7 @@ export function createPatternPlanSource({
 			learnTarget: data.tools.has(tool),
 		});
 		const turn = generators.get(event.startInput);
-		const baseSeq = turn ? (turnIndex.get(turn) ?? turnCounter) : turnCounter;
-		if (actionSemantics.definition(tool)?.effect !== "observation") {
-			for (const d of emittedForDecision.keys()) if (d >= baseSeq) emittedForDecision.delete(d);
-		}
+		if (turn && actionSemantics.definition(tool)?.effect !== "observation") emittedByTurn.delete(turn);
 		const policy = sourceSettings(settings);
 		const contSignal = turn ? (turn.continuationSignal ?? turn.signal) : undefined;
 		if (!turn || contSignal?.aborted || !settings.enabled || !policy.enabled || !policy.multiStepEnabled)
@@ -394,7 +384,6 @@ export function createPatternPlanSource({
 				ownedStores.clear();
 				openedStore = undefined;
 				turns.clear();
-				emittedForDecision.clear();
 				await Promise.allSettled(leases.map(async (lease) => (await lease).release()));
 			}),
 	};

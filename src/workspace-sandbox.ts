@@ -4382,7 +4382,7 @@ async function canSynthesizeLiveOverlay(
 		probed.mtimeNs === sample[1].mtimeNs
 	);
 }
-function parseMountAtimePolicy(mounts: string | undefined) {
+export function parseMountAtimePolicy(mounts: string | undefined) {
 	const policies = mounts
 		? mounts
 				.trim()

@@ -291,6 +291,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	phase: EntryPhase;
 	startedAt?: number;
 	detached?: boolean;
+	authoritative?: boolean;
 	preparing?: boolean;
 	executionReadyAt?: number;
 	unadoptable?: string;
@@ -380,6 +381,7 @@ export interface LocalExecutionHooks<Output> {
 		"maxConcurrentActions" | "resourceCacheMaxEntries" | "resourceCacheMaxBytes" | "reuseEnabled"
 	>;
 	effect?(key: ActionKey): ActionEffect | undefined;
+	authoritative?(call: ExecutionCall): boolean;
 	adoptable?(call: ExecutionCall, key: ActionKey): boolean;
 	cacheable?(call: ExecutionCall, key: ActionKey): boolean;
 	key(call: ExecutionCall, actor: boolean): Promise<ActionKey | undefined>;
@@ -461,6 +463,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	>();
 	private readonly running = new Set<Entry<Output>>();
 	private readonly actorExecuting = new Map<string, number>();
+	private readonly adoptedHandles = new Set<string>();
 	private lastExclusiveInvalidatedAt = -Infinity;
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
@@ -480,11 +483,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			(this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions)
 		);
 	}
-	private evictRunning(predicate: (entry: Entry<Output>) => boolean, limit = Infinity): number {
+	private evictRunning(predicate: (entry: Entry<Output>) => boolean, limit = Infinity, allowReferenced = false): number {
 		let evicted = 0;
 		for (const entry of [...this.running]) {
 			if (evicted >= limit) break;
-			if (!entry.pins && !entry.handles.size && !this.hasParentUsers(entry) && predicate(entry)) {
+			if (!entry.pins && !this.hasParentUsers(entry) && (allowReferenced || !entry.handles.size) && predicate(entry)) {
 				entry.detached = false;
 				entry.work.controller.abort();
 				this.running.delete(entry);
@@ -493,8 +496,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		return evicted;
 	}
-	private ensureCapacity(): boolean {
-		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.detached), 1)) {}
+	private ensureCapacity(authoritative = false): boolean {
+		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.detached) && !entry.authoritative, 1)) {}
+		if (authoritative) {
+			while (this.atCapacity() && this.evictRunning((entry) => !entry.authoritative, 1, true)) {}
+		}
 		return !this.atCapacity();
 	}
 	private nextID() {
@@ -764,6 +770,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private recheckWrites(key: ActionKey, branch?: WorldBranch<Output>) {
 		if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation") return;
+		this.adoptedHandles.clear();
 		const paths = (branch?.resources ?? key.resources).flatMap((value) =>
 			key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
 		);
@@ -987,6 +994,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					entry.phase = "adopted";
 					this.dropFromPool(entry);
 					this.recheckWrites(key, execution.output);
+					if (!entry.parent) {
+						this.adoptedHandles.add(entry.id);
+						for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
+					}
 					await this.keepInputs(entry, execution.output, execution.toolExecution, true);
 				} else {
 					if (handle) this.attach(handle, entry);
@@ -1024,9 +1035,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		call: ExecutionCall,
 		options: { after?: string; signal?: AbortSignal } = {},
 	): SpeculativeRun<Output> {
+		const authoritative = this.hooks.authoritative?.(call) === true;
 		const id = this.nextID();
 		const controller = new AbortController();
-		const parent = options.after ? this.handles.get(options.after) : undefined;
+		const rawParent = options.after ? this.handles.get(options.after) : undefined;
+		const adoptedLiveParent = Boolean(
+			options.after && (!rawParent || rawParent.released) && this.adoptedHandles.has(options.after),
+		);
+		const parent = adoptedLiveParent ? undefined : rawParent;
 		const handle: Handle<Output> = {
 			id,
 			controller,
@@ -1040,7 +1056,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.lifetime.sealed ||
 			this.controller.signal.aborted ||
 			options.signal?.aborted ||
-			(options.after && (!parent || parent.released))
+			(options.after && !adoptedLiveParent && (!parent || parent.released))
 		)
 			return {
 				runID: id,
@@ -1080,7 +1096,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (!key) return { status: "rejected", reason: "action_not_keyable" };
 					let base: Entry<Output> | undefined;
 					if (parent) {
-						if (!parent.settled && !this.ensureCapacity())
+						if (!parent.settled && !this.ensureCapacity(authoritative))
 							return { status: "rejected", reason: "concurrency_limit" };
 						const ready = await waitForCompletion(parent.completion, signal);
 						if (ready.status !== "completed" || ready.value.status !== "completed" || !parent.entry)
@@ -1137,7 +1153,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						this.admitting.set(key.key, waiting);
 					}
 					if (
-						!this.ensureCapacity() &&
+						!this.ensureCapacity(authoritative) &&
 						!this.pool.lookup(key, false).some(({ entry }) => entry.parent === base && !seen.has(entry))
 					)
 						return { status: "rejected", reason: "concurrency_limit" };
@@ -1176,14 +1192,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						)?.entry;
 					let entry = existing;
 					if (!entry) {
-						if (!this.ensureCapacity()) return { status: "rejected", reason: "concurrency_limit" };
+						if (!this.ensureCapacity(authoritative)) return { status: "rejected", reason: "concurrency_limit" };
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
+						if (authoritative) entry.authoritative = true;
 						this.pool.insert(entry);
 						this.running.add(entry);
 						this.attach(handle, entry);
 						this.lifetime.track(this.run(entry, branch));
-					} else this.attach(handle, entry);
+					} else {
+						if (authoritative) entry.authoritative = true;
+						this.attach(handle, entry);
+					}
 					admitted();
 					const ready = await waitForCompletion(entry.work.completion, signal);
 					if (ready.status !== "completed") return { status: "cancelled", reason: "released" };

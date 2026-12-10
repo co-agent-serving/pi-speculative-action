@@ -845,6 +845,7 @@ function assembleAgentExecutionHost(
 					resourceCacheMaxBytes: currentSettings.resourceCacheMaxBytes,
 				}),
 				effect: (key) => actionSemantics.effect(key),
+				authoritative: (call) => calls.get(call)?.prediction?.source === "actor_preview",
 				adoptable: (call, key) => canAdoptSpeculation(call.tool, key),
 				cacheable: (_call, key) => !(key.executionContext as ToolInvocation | undefined)?.operation,
 				key: async (call) => calls.get(call)?.binding.action,
@@ -1387,7 +1388,14 @@ function assembleAgentExecutionHost(
 								(completion) => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
-									if (completion.status === "rejected" && !wasSuperseded && !closed) forgetRemembered(id);
+									if (
+										completion.status === "rejected" &&
+										completion.reason !== "concurrency_limit" &&
+										completion.reason !== "actor_executing" &&
+										!wasSuperseded &&
+										!closed
+									)
+										forgetRemembered(id);
 								},
 								() => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
