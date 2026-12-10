@@ -658,3 +658,22 @@ linux("replays adjacent stdout writes with a one-event budget", async () => {
 	expect(await b.run("./emit-pair")).toBe("AB");
 	expect(b.fixture.backend.actorMetrics().wholeCommandHits).toBe(first.wholeCommandHits + 1);
 });
+
+linux("replays output status flag changes onto the caller shared OFD across pipe tails", async () => {
+	await using b = await openBench("pi-output-flags-", {
+		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, { enabled: false, prepareObservedOperations: false });
+	await b.fixture.compile("set-nb", {
+		arguments: ["-static"],
+		code: '#include <fcntl.h>\n#include <unistd.h>\nint main(void) { int f = fcntl(1, F_GETFL); if (f < 0 || fcntl(1, F_SETFL, f | O_NONBLOCK) < 0) return 1; return write(1, "line1\\nline2\\n", 12) != 12; }',
+	});
+	await b.fixture.read("set-nb");
+	await b.fixture.prepare();
+	await b.host.start();
+	const probe = `sh -c './set-nb; python3 -c "import fcntl, os; print(\\\"NB=\\\" + str(bool(fcntl.fcntl(1, fcntl.F_GETFL) & os.O_NONBLOCK)))"'`;
+	expect(await b.run(`${probe} | head -3`)).toBe("line1\nline2\nNB=True\n");
+	const first = b.fixture.backend.actorMetrics();
+	expect(first.published, first.lastError).toBeGreaterThan(0);
+	expect(await b.run(`${probe} | tail -2`)).toBe("line2\nNB=True\n");
+	expect(b.fixture.backend.actorMetrics().hits, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(first.hits);
+});

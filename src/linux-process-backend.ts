@@ -1205,22 +1205,9 @@ export class LinuxProcessReuseBackend {
 			const readsWorkspace = (obs: ExecutionObservation) =>
 				Boolean(files) && obs.paths.some((input) => input.role !== "metadata" && !input.lookupFailure && pathContains(options.sourceRoot, input.path));
 			const commitView = async (view?: FilesystemReadView, cache?: ActorDependencyCaptureCache) => {
-				const wholeObservationPromise = (async () => {
-					let obs = await observeExecution(finalTraceSource, invocation.shell, request.cwd, {
-						platformFingerprint,
-						scheduling,
-						...(canAdopt ? { captureOutput: true as const } : {}),
-						outputEndpoints,
-						controlledSocket: channel?.socket,
-						guardFilesystemSemanticsWithin: [options.sourceRoot],
-					});
-					if (canAdopt) obs = verifyProcessOutput(obs, output!.output);
-					return channel && obs.controlledSocketUsed ? channel.observe(obs) : obs;
-				})();
-				const preparedCertificates: PreparedActorProcess[] = [];
-				if (snapshotTrace && recordedChildren.length && !request.signal?.aborted) {
+				const writesByPid = new Map<number, number>();
+				if (snapshotTrace) {
 					const stableDevices = speculativeConfig().processReuse.stableDevices;
-					const writesByPid = new Map<number, number>();
 					for (const write of snapshotTrace.writes) {
 						if (write.pid === undefined) continue;
 						const realWrite =
@@ -1232,6 +1219,22 @@ export class LinuxProcessReuseBackend {
 							);
 						if (realWrite) writesByPid.set(write.pid, Math.max(writesByPid.get(write.pid) ?? -Infinity, write.at));
 					}
+				}
+				const captureWholeOutput = canAdopt && output!.captureComplete !== false && writesByPid.size === 0;
+				const wholeObservationPromise = (async () => {
+					let obs = await observeExecution(finalTraceSource, invocation.shell, request.cwd, {
+						platformFingerprint,
+						scheduling,
+						...(captureWholeOutput ? { captureOutput: true as const } : {}),
+						outputEndpoints,
+						controlledSocket: channel?.socket,
+						guardFilesystemSemanticsWithin: [options.sourceRoot],
+					});
+					if (captureWholeOutput) obs = verifyProcessOutput(obs, output!.output);
+					return channel && obs.controlledSocketUsed ? channel.observe(obs) : obs;
+				})();
+				const preparedCertificates: PreparedActorProcess[] = [];
+				if (snapshotTrace && recordedChildren.length && !request.signal?.aborted) {
 					const subtreeUnpublishable = (
 						rootPid: number,
 						start: number,
@@ -1372,6 +1375,7 @@ export class LinuxProcessReuseBackend {
 										journal,
 										exit: item.exit,
 										streamMetadataObserved: item.observation.streamMetadataObserved,
+										...(item.observation.outputStatusFlags ? { outputStatusFlags: item.observation.outputStatusFlags } : {}),
 										observedProcessMs: item.computation.completedAt - item.computation.startedAt,
 										computation: TimelineInterval.serialize(item.computation),
 									},
@@ -2355,7 +2359,10 @@ export class LinuxProcessReuseBackend {
 							order: ++sessionWriterSequence,
 							startedAt,
 							replayed: true,
-							outputEndpoints: output.some((item) => item.data.length > 0) ? domain?.endpoints : [],
+							outputEndpoints:
+								output.some((item) => item.data.length > 0) || Boolean(certificate.result.outputStatusFlags)
+									? domain?.endpoints
+									: [],
 							pid: domain?.pid,
 							evidence: certificate.dependencyCertificate,
 							external: paths.filter((target) => !pathContains(session.sourceRoot, target)),
@@ -2413,6 +2420,7 @@ export class LinuxProcessReuseBackend {
 									validate: replay.validate,
 									output,
 									exitCode: replay.exit.code,
+									...(replay.outputStatusFlags ? { outputStatusFlags: replay.outputStatusFlags } : {}),
 									commit,
 									settle: (consumed) => acquired.settle?.(consumed),
 								},
@@ -3004,6 +3012,7 @@ export class LinuxProcessReuseBackend {
 								const result: ProcessResultRecord = {
 									replayProfile: "buffered_noninteractive",
 									streamMetadataObserved: observation.streamMetadataObserved,
+									...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
 									observedProcessMs,
 									journal,
 									exit: exitOutcome(outcome!),
@@ -3186,6 +3195,7 @@ export class LinuxProcessReuseBackend {
 		return {
 			validate,
 			exit: certificate.result.exit,
+			outputStatusFlags: certificate.result.outputStatusFlags,
 			observedMs: certificate.result.observedProcessMs ?? 0,
 			output: loadOutputEvents(artifacts, certificate.result.journal),
 			computation: reusedComputation(certificate, options.acquired),
@@ -3563,6 +3573,7 @@ export class LinuxProcessReuseBackend {
 			const decision = measured({
 				kind: "replay",
 				exitCode: (replay.exit as { kind: "code"; code: number }).code,
+				...(replay.outputStatusFlags ? { outputStatusFlags: replay.outputStatusFlags } : {}),
 				validate: replay.validate,
 				settle,
 				output,

@@ -13,6 +13,7 @@ import { forkedProcessScheduling } from "./process-context.mjs";
 import { type DependencyRole, type ProvenanceTaint } from "./provenance-certificate.ts";
 // Linux new_utsname contains six 65-byte fields, including their padding.
 export const UTSNAME_BYTES = 6 * 65;
+import { OUTPUT_STATUS_FLAG_MASK } from "./provenance-certificate.ts";
 
 export type ObservedProcessPath =
 	/** `listed` when its entries reached the run: it read them, or a removal or rename found some. */
@@ -31,6 +32,8 @@ export type ObservedProcessPath =
 	  } & StatObservation);
 export interface ExecutionObservation {
 	readonly streamMetadataObserved?: boolean;
+	/** Final O_APPEND | O_NONBLOCK status flags on [stdout, stderr] when altered during execution. */
+	readonly outputStatusFlags?: readonly [number, number];
 	/** True when any traced process attempted to connect to the host subcomputation channel. */
 	readonly controlledSocketUsed?: boolean;
 	readonly output?: readonly {
@@ -1307,7 +1310,7 @@ export async function observeExecution(
 			if (![3, 4].includes(cmd) || !known) unsupported(name);
 			if (destination >= 0 && channel && ok) {
 				const flags = streamFlags.get(channel);
-				if (cmd === 3 && flags !== undefined && (flags & 0xc00) !== (result & 0xc00))
+				if (cmd === 3 && flags !== undefined && (flags & OUTPUT_STATUS_FLAG_MASK) !== (result & OUTPUT_STATUS_FLAG_MASK))
 					incomplete.add("output_status_changed_outside_execution");
 				if (cmd === 4) streamFlags.set(channel, record.statusFlags);
 			}
@@ -1373,10 +1376,24 @@ export async function observeExecution(
 				listed.add(file);
 		}
 	}
-	if (options.outputFlags)
-		for (const [i, name] of (options.outputEndpoints ?? []).entries())
-			if (((streamFlags.get(name) ?? 0) & 0xc00) !== (options.outputFlags[i]! & 0xc00))
+	let outputStatusFlags: readonly [number, number] | undefined;
+	if (options.outputFlags && options.outputEndpoints?.length === 2) {
+		const finalFlags: number[] = [];
+		for (const name of options.outputEndpoints) {
+			const flags = streamFlags.get(name);
+			if (flags === undefined) {
 				incomplete.add("output_status_changed_during_execution");
+				break;
+			}
+			finalFlags.push(flags & OUTPUT_STATUS_FLAG_MASK);
+		}
+		if (
+			finalFlags.length === 2 &&
+			(finalFlags[0] !== (options.outputFlags[0] & OUTPUT_STATUS_FLAG_MASK) ||
+				finalFlags[1] !== (options.outputFlags[1] & OUTPUT_STATUS_FLAG_MASK))
+		)
+			outputStatusFlags = [finalFlags[0]!, finalFlags[1]!];
+	}
 	for (const pid of selected.keys())
 		for (const item of options.brokeredWrites?.(pid) ?? []) {
 			if (path.posix.isAbsolute(item)) external.add(item);
@@ -1406,6 +1423,7 @@ export async function observeExecution(
 		tracedProcesses: selected.size,
 		incompleteReasons: [...incomplete].sort(),
 		streamMetadataObserved,
+		...(outputStatusFlags ? { outputStatusFlags } : {}),
 		...(controlledSocketUsed ? { controlledSocketUsed: true } : {}),
 		...(options.captureOutput ? { output } : {}),
 		...(diagnostics.size ? { unsupportedSyscalls: [...diagnostics].sort() } : {}),

@@ -40,7 +40,7 @@ import {
 	resolveLinuxExecHelper,
 	startupScope,
 } from "./process-startup.mjs";
-import type { DynamicDependency } from "./provenance-certificate.ts";
+import { OUTPUT_STATUS_FLAG_MASK, type DynamicDependency } from "./provenance-certificate.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
 export { resolveLinuxExecHelper } from "./process-startup.mjs";
 /** Kernel collection shares the execution owner's lifetime, not its privileges. */
@@ -482,6 +482,7 @@ export type HeldExecDecision = {
 				readonly commit: () => Promise<void>;
 				readonly adopted?: () => void;
 				readonly exitCode: number;
+				readonly outputStatusFlags?: readonly [number, number];
 		  }
 	);
 export interface LinuxHeldExecOptions {
@@ -771,15 +772,26 @@ export class LinuxHeldExecBoundary {
 				return;
 			}
 			const code = decision.exitCode;
+			const flags = decision.outputStatusFlags;
 			const total = decision.output.reduce((sum, event) => sum + event.data.length, 0);
 			if (
 				!isSafeCount(code, 0, 255) ||
 				decision.output.length > speculativeConfig().processReuse.maxOutputEvents ||
 				total > speculativeConfig().processReuse.maxCaptureBytes ||
-				decision.output.some((event) => ![1, 2].includes(event.fd) || !Buffer.isBuffer(event.data))
+				decision.output.some((event) => ![1, 2].includes(event.fd) || !Buffer.isBuffer(event.data)) ||
+				(flags !== undefined &&
+					(flags.length !== 2 ||
+						flags.some((v) => !isSafeCount(v, 0, OUTPUT_STATUS_FLAG_MASK) || (v & ~OUTPUT_STATUS_FLAG_MASK) !== 0)))
 			)
 				return void socket.end("C\n");
-			await writeProcessChannel(socket, Buffer.from(`P ${code} ${decision.output.length} ${total}\n`));
+			await writeProcessChannel(
+				socket,
+				Buffer.from(
+					flags
+						? `P ${code} ${decision.output.length} ${total} ${flags[0]} ${flags[1]}\n`
+						: `P ${code} ${decision.output.length} ${total}\n`,
+				),
+			);
 			for (const event of decision.output) {
 				await writeProcessChannel(socket, Buffer.from(`O ${event.fd} ${event.data.length}\n`));
 				await writeProcessChannel(socket, event.data);

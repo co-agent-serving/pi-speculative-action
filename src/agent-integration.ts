@@ -1045,6 +1045,7 @@ function assembleAgentExecutionHost(
 	const retryPending = new Set<string>();
 	const inFlight = new Map<string, Promise<boolean>>();
 	const turnHandles = new WeakMap<GeneratorTurn, Set<string>>();
+	const terminalTurns = new WeakSet<GeneratorTurn>();
 	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
 	const continuationControllers = new Map<number, AbortController>();
 	const turnSequences = new WeakMap<GeneratorTurn, number>();
@@ -1099,7 +1100,7 @@ function assembleAgentExecutionHost(
 			if (p.state.kind !== "running") {
 				if (ownerTurn) ownForTurn(ownerTurn, id);
 				else void releaseRun(id);
-			} else if (local && !p.after && actionSemantics.effect(p.key) === "observation") {
+			} else if (local && !p.after && !(ownerTurn && terminalTurns.has(ownerTurn))) {
 				unreleased.delete(id);
 				local.detach(id);
 			} else {
@@ -1406,13 +1407,14 @@ function assembleAgentExecutionHost(
 						calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 					}
 					const run = measured(call, () => local.speculate(call));
-					local.detach(run.runID);
+					unreleased.add(run.runID);
 					activePreparedRuns.set(id, run.runID);
 					void pending
 						.track(
 							run.completion.then(
 								(completion) => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
+									void releaseRun(run.runID);
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
 									if (
 										completion.status === "rejected" &&
@@ -1425,6 +1427,7 @@ function assembleAgentExecutionHost(
 								},
 								() => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
+									void releaseRun(run.runID);
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
 									if (!wasSuperseded && !closed) forgetRemembered(id);
 								},
@@ -1440,6 +1443,7 @@ function assembleAgentExecutionHost(
 	const finishTurn = async (turnID: string, terminal = false) => {
 		const turn = turns.get(turnID);
 		if (turn) {
+			if (terminal) terminalTurns.add(turn);
 			controllers.get(turn)?.abort();
 			const seq = turnSequences.get(turn) ?? decision;
 			for (const [startSeq, contCtrl] of continuationControllers) {
@@ -1488,6 +1492,12 @@ function assembleAgentExecutionHost(
 		}
 		await Promise.all(executionWorlds.filter(inClosure).map((w) => w.finishTurn?.(turnID)));
 		if (terminal) {
+			for (const [id, runningId] of activePreparedRuns) {
+				activePreparedRuns.delete(id);
+				supersededPreparedRuns.add(runningId);
+				void releaseRun(runningId);
+			}
+			local?.evictExclusiveBefore(Infinity, true);
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
 		}

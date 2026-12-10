@@ -579,10 +579,20 @@ export class PatternAwareStore {
 					}
 				}
 
+				const lastCtxEvent = ctx[ctx.length - 1]!;
+				const allowSingleOccurrenceExact =
+					visited.length === 0 &&
+					Boolean(this.actionSemantics?.isMutation?.(lastCtxEvent.tool)) &&
+					!this.actionSemantics?.isMutation?.(rule.tool);
 				for (const input of inputs) {
 					const actionKey = this.actionSemantics?.actionKey(rule.tool, input, schemas?.[rule.tool]);
 					const actionIdentity = actionKey?.key ?? stableStringify({ tool: rule.tool, input });
-					if (rule.kind === "exact" && rule.occurrences < 2 && executedSinceLastMutation.has(actionIdentity)) continue;
+					if (
+						rule.kind === "exact" &&
+						rule.occurrences < 2 &&
+						(!allowSingleOccurrenceExact || executedSinceLastMutation.has(actionIdentity))
+					)
+						continue;
 					const existing = byAction.get(actionIdentity);
 					if (existing && existing.score >= score) continue;
 					const horizon = baseHorizon + rule.minGap;

@@ -179,10 +179,13 @@ export type ExitOutcome =
 			readonly signal: number;
 			readonly coreDumped: boolean;
 	  };
+export const OUTPUT_STATUS_FLAG_MASK = 0o2000 | 0o4000;
 export interface ProcessResultRecord {
 	readonly exit: ExitOutcome;
 	readonly replayProfile: "buffered_noninteractive";
 	readonly streamMetadataObserved?: boolean;
+	/** Final O_APPEND | O_NONBLOCK status flags applied to [stdout, stderr] when altered by execution. */
+	readonly outputStatusFlags?: readonly [number, number];
 	/** Producer process wall time; observational only and never used to authorize replay. */
 	readonly observedProcessMs?: number;
 	/** Original calculation graph; optional accounting metadata, never replay authority. */
@@ -733,7 +736,7 @@ function validExcludedEntries(entries: readonly string[] | undefined): boolean {
 	);
 }
 const resultFields = new Set<string>([
-	"exit", "replayProfile", "streamMetadataObserved", "observedProcessMs", "computation", "journal",
+	"exit", "replayProfile", "streamMetadataObserved", "outputStatusFlags", "observedProcessMs", "computation", "journal",
 ] satisfies (keyof ProcessResultRecord)[]);
 function completedResult(result: ProcessResultRecord): boolean {
 	return !!result.exit && Object.keys(result).every((field) => resultFields.has(field));
@@ -761,6 +764,16 @@ function normalizeResult(result: ProcessResultRecord, prototype: ExecPrototype):
 		.sort((left, right) => left.sequence - right.sequence);
 	if (prototype.streamMetadataObserved === false && result.streamMetadataObserved !== false)
 		throw new Error("stream projection lacks observed evidence");
+	if (
+		result.outputStatusFlags !== undefined &&
+		(result.streamMetadataObserved === false ||
+			!Array.isArray(result.outputStatusFlags) ||
+			result.outputStatusFlags.length !== 2 ||
+			result.outputStatusFlags.some(
+				(flags) => !isSafeCount(flags, 0, OUTPUT_STATUS_FLAG_MASK) || (flags & ~OUTPUT_STATUS_FLAG_MASK) !== 0,
+			))
+	)
+		throw new Error("invalid output status flags");
 	if (prototype.silentStderr === true) {
 		const hasOutput = journal.some((event) => event.kind === "output");
 		const hasWorkspace = journal.some((event) => event.kind === "workspace");
@@ -819,6 +832,9 @@ function normalizeResult(result: ProcessResultRecord, prototype: ExecPrototype):
 		replayProfile: result.replayProfile,
 		...(typeof result.streamMetadataObserved === "boolean"
 			? { streamMetadataObserved: result.streamMetadataObserved }
+			: {}),
+		...(result.outputStatusFlags
+			? { outputStatusFlags: [result.outputStatusFlags[0], result.outputStatusFlags[1]] as const }
 			: {}),
 		...(result.observedProcessMs !== undefined ? { observedProcessMs: result.observedProcessMs } : {}),
 		...(computation ? { computation } : {}),

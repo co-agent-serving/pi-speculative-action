@@ -785,6 +785,8 @@ struct decision_job {
   struct output_event *events;
   unsigned count;
   int release_barrier;
+  int has_output_flags;
+  unsigned output_flags[2];
 };
 
 struct traced_process {
@@ -1074,11 +1076,35 @@ static int actor_decision(struct decision_job *job) {
     return connection;
   unsigned code;
   size_t total;
-  char trailing;
-  if (strncmp(line, "P ", 2) ||
-      sscanf(line + 2, "%u %u %zu%c", &code, &job->count, &total, &trailing) != 3 ||
-      code > 255 || job->count > PI_HELD_OUTPUT_EVENTS || total > PI_HELD_OUTPUT_BYTES)
+  unsigned flags1 = 0, flags2 = 0;
+  int consumed = 0;
+  if (strncmp(line, "P ", 2))
     goto decline;
+  if (sscanf(line + 2, "%u %u %zu %u %u%n", &code, &job->count, &total, &flags1, &flags2, &consumed) == 5 &&
+      line[2 + consumed] == '\0') {
+    if ((flags1 | flags2) & ~(unsigned)(O_APPEND | O_NONBLOCK))
+      goto decline;
+    job->has_output_flags = 1;
+    job->output_flags[0] = flags1;
+    job->output_flags[1] = flags2;
+  } else if (sscanf(line + 2, "%u %u %zu%n", &code, &job->count, &total, &consumed) == 3 &&
+             line[2 + consumed] == '\0') {
+    job->has_output_flags = 0;
+  } else {
+    goto decline;
+  }
+  if (code > 255 || job->count > PI_HELD_OUTPUT_EVENTS || total > PI_HELD_OUTPUT_BYTES)
+    goto decline;
+  if (job->has_output_flags) {
+    /* Status-flag replay must mutate the tracee's shared OFDs via pidfd_getfd; decline otherwise. */
+    for (unsigned fd = 1; fd <= 2; fd++) {
+      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+      job->outputs[fd] = duplicate_tracee_fd(job, fd);
+      pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+      if (job->outputs[fd] < 0)
+        goto decline;
+    }
+  }
   job->events = calloc(job->count + 1, sizeof(*job->events));
   if (!job->events)
     goto decline;
@@ -1120,6 +1146,16 @@ static int actor_decision(struct decision_job *job) {
           transfer(connection, "D\n", 2, 1) < 0)
         return -2;
       return -1;
+    }
+  }
+  if (job->has_output_flags) {
+    for (unsigned fd = 1; fd <= 2; fd++) {
+      int current = fcntl(job->outputs[fd], F_GETFL);
+      if (current < 0)
+        return -2;
+      int target = (current & ~(O_APPEND | O_NONBLOCK)) | (int)(job->output_flags[fd - 1] & (O_APPEND | O_NONBLOCK));
+      if (target != current && fcntl(job->outputs[fd], F_SETFL, target) < 0)
+        return -2;
     }
   }
   if (request_tracer(job, code) < 0 || transfer(connection, "D\n", 2, 1) < 0)
