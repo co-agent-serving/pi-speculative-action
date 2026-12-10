@@ -72,18 +72,6 @@ export type PatternAwareEvent = PatternAwareEventInput & {
 	readonly batchSize?: number;
 };
 
-export type PatternAwarePath = ReadonlyArray<string | number>;
-export type PatternAwareDependencySource = {
-	readonly relativeEvent: number;
-	readonly field: "input" | "output" | "outputPaths" | "outputLocations";
-	readonly path: PatternAwarePath;
-	readonly itemPath?: PatternAwarePath;
-};
-export type PatternAwareDependency = {
-	readonly targetPath: PatternAwarePath;
-	readonly sources: ReadonlyArray<PatternAwareDependencySource>;
-};
-
 export type PatternAwareContinuation = {
 	readonly history: ReadonlyArray<PatternAwareEvent>;
 	readonly visitedPatternIDs: ReadonlyArray<string>;
@@ -108,7 +96,6 @@ export type PatternAwareCandidate = {
 	readonly immediateConfidence?: number;
 	readonly background?: boolean;
 	readonly inputCoverage?: boolean;
-	readonly dependencies: ReadonlyArray<PatternAwareDependency>;
 	readonly continuation: PatternAwareContinuation;
 	readonly depth: number;
 };
@@ -350,10 +337,6 @@ export class PatternAwareStore {
 		this.dirty = true;
 	}
 
-	observeTurn(): void {
-		/* Turn boundaries are already encoded in observeBatch history. */
-	}
-
 	finishSession(sessionID: string, _complete?: boolean): void {
 		this.sessions.delete(sessionID);
 	}
@@ -584,10 +567,7 @@ export class PatternAwareStore {
 			const total = Math.max(1, this.contextTotals.get(ctxKey) ?? 0);
 
 			for (const rule of rules) {
-				const fastSingleStep =
-					rule.contextLength === 1 &&
-					(rule.kind === "output_path" ||
-						(rule.minGap === 0 && minOcc <= 2 && total === rule.occurrences));
+				const fastSingleStep = rule.contextLength === 1 && rule.kind === "output_path";
 				const requiredOccurrences = fastSingleStep ? 1 : minOcc;
 				if (rule.occurrences < requiredOccurrences || visitedSet.has(rule.id)) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
@@ -637,7 +617,6 @@ export class PatternAwareStore {
 						...(horizon === 0 ? { immediateConfidence: confidence } : {}),
 						...(background ? { background: true } : {}),
 						...(rule.inputCoverage ? { inputCoverage: true } : {}),
-						dependencies: [],
 						continuation: {
 							history: history.slice(-maxLen),
 							visitedPatternIDs: [...visited, rule.id],

@@ -438,12 +438,13 @@ export function createPatternPlanSource({
 			terminal !== undefined && batch?.size
 				? [...batch.entries()].sort(([left], [right]) => left - right).map(([, event]) => event)
 				: [];
-		const hasWork = events.length > 0 || terminal !== undefined;
-		analysisTail = (hasWork ? analysisTail.then(() => new Promise<void>(setImmediate)) : analysisTail)
+		const hasWork = events.length > 0 || terminal === true;
+		if (!hasWork) return;
+		analysisTail = analysisTail
+			.then(() => new Promise<void>(setImmediate))
 			.then(async () => {
 				const store = await resolveStore(patternSettings);
 				if (events.length) store.observeBatch(events);
-				store.observeTurn();
 				if (terminal) store.finishSession(startInput.sessionID, true);
 			})
 			.catch(() => {

@@ -381,8 +381,8 @@ export function createDrafterPlanSource(
 			);
 		},
 		async peers(turn, source, peers) {
-			// Continue from confirmed streaming Actor calls (actor_preview) and thinking-conditioned self-speculation peers.
-			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
+			// Continue only from confirmed streaming Actor calls (actor_preview); speculative peer fan-out saturates GPU decode.
+			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
 			const tState = stateFor(turn);
 			const maxContinuations = normalizeDrafterRequestSettings(turn.settings.sourceConfig).drafterMaxDepth;
 			if (tState.peerContinuations >= maxContinuations) return;

@@ -62,8 +62,8 @@ const inputPartition = (resource: string, descendants = false) =>
 const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
 	minJoinWaitMs: 30,
-	// Break-even remaining-wait multiplier (~1 / (s - 1)) for an in-flight sandboxed command (s ~= 1.33).
-	unseenHeadStartMultiplier: 3,
+	// Measured sandbox-to-native runtime ratio s; break-even remaining wait for unseen commands is headStart / (s - 1).
+	sandboxSlowdownFactor: 2.2,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -902,14 +902,25 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const headStartMs = Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
 					const maxWait = runtimeCfg.exclusiveJoinWaitMaxMs > 0 ? runtimeCfg.exclusiveJoinWaitMaxMs : runtimeCfg.exclusiveJoinWaitBaseMs;
 					const floorWait = effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : JOIN_WAIT_POLICY.minJoinWaitMs;
+					const excessRatio = Math.max(0.1, JOIN_WAIT_POLICY.sandboxSlowdownFactor - 1);
+					const headStartBudget = Math.round(headStartMs / excessRatio);
+					if (expectedMs > 0 && effect === "unbounded" && headStartMs <= expectedMs * excessRatio) {
+						rejectRunning(cause("control", "join_budget_exceeded"));
+						continue;
+					}
 					const budget =
 						expectedMs > 0
-							? Math.max(floorWait, Math.round(expectedMs))
+							? Math.max(
+									floorWait,
+									effect === "unbounded"
+										? Math.min(Math.round(expectedMs), Math.round(expectedMs * JOIN_WAIT_POLICY.sandboxSlowdownFactor - headStartMs + floorWait))
+										: Math.round(expectedMs),
+								)
 							: Math.min(
 									maxWait,
 									Math.max(
 										effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : floorWait,
-										Math.round(headStartMs * JOIN_WAIT_POLICY.unseenHeadStartMultiplier),
+										headStartBudget,
 									),
 								);
 					joinController = new AbortController();

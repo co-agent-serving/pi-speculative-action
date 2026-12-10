@@ -626,20 +626,26 @@ export class LinuxProcessReuseBackend {
 				data: await this.store.artifacts.put(event.data),
 			});
 	}
-	private publishCompletedCertificate(
+	private byteStreamCertificate(
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
 		allowByteStream = true,
-		sealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
 	) {
 		const bytesOnly =
 			allowByteStream &&
 			input.result.streamMetadataObserved === false &&
 			input.result.journal.every((event) => event.kind === "output") &&
 			byteStreamPrototype(input.prototype);
+		return bytesOnly ? sealProcessCertificate({ ...input, prototype: bytesOnly }) : undefined;
+	}
+	private publishCompletedCertificate(
+		input: import("./provenance-certificate.ts").ProcessCertificateInput,
+		allowByteStream = true,
+		sealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
+		byteStreamSealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
+	) {
+		const bytesOnly = byteStreamSealed ?? this.byteStreamCertificate(input, allowByteStream);
 		return this.planner.publishCompleted(
-			bytesOnly
-				? sealProcessCertificate({ ...input, prototype: bytesOnly })
-				: (sealed ?? sealProcessCertificate(input)),
+			bytesOnly ?? sealed ?? sealProcessCertificate(input),
 			acceptedReplayTaints(),
 		);
 	}
@@ -2134,6 +2140,8 @@ export class LinuxProcessReuseBackend {
 						);
 				const { computation: preparation, output: observedPrototype } = captured;
 				const weakKey = processWeakKey(observedPrototype);
+				const bytesPrototype = byteStreamPrototype(observedPrototype);
+				const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
 				const executablePath = observedPrototype.executablePath;
 				const actorDeniedPaths = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
 				const acceptSpeculativeProducer = (candidate: ProcessProducerProof) =>
@@ -2145,6 +2153,7 @@ export class LinuxProcessReuseBackend {
 				const acquired = await TimelineInterval.outside(() =>
 					this.handoffs.acquire({
 						key: weakKey,
+						aliasKey,
 						signal,
 						scope: session.scope,
 						producer: { ownership: session.ownership, executablePath },
@@ -2852,10 +2861,11 @@ export class LinuxProcessReuseBackend {
 									) ?? false);
 								if (!replayedDescendant && transferable) {
 									const sealed = sealProcessCertificate(input);
+									const byteStreamSealed = this.byteStreamCertificate(input, true);
 									if (speculativeConfig().processReuse.persistCompletedCertificates)
-										await this.publishCompletedCertificate(input, true, sealed);
+										await this.publishCompletedCertificate(input, true, sealed, byteStreamSealed);
 									stage = "handoff_registration";
-									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed))
+									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed))
 										this.add(session, outlet ? "wholeCommandPublished" : "published");
 								} else {
 									this.handoffs.complete(weakKey, work);
@@ -2988,7 +2998,7 @@ export class LinuxProcessReuseBackend {
 			accept,
 			options,
 		);
-		if (exact || options?.live) return exact;
+		if (exact) return exact;
 		const bytesOnly = byteStreamPrototype(prototype);
 		return bytesOnly
 			? this.plan(processWeakKey(bytesOnly), prototype.executablePath, projection, accept, options)
@@ -3252,6 +3262,8 @@ export class LinuxProcessReuseBackend {
 				stepContext,
 			);
 			const weakKey = processWeakKey(prototype);
+			const bytesPrototype = byteStreamPrototype(prototype);
+			const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
 			const continued = () => measured({
 				kind: "continue",
 				observeCompletion: (learning || record) ? async (durationMs, clock) => {
@@ -3262,7 +3274,7 @@ export class LinuxProcessReuseBackend {
 							...invocation, ...boundEnvironment(invocation.environment), argv0: argv[0]!, args: argv.slice(1),
 							cwd: projection.toLogical(snapshot.cwd), executable: executablePath, sourceRoot,
 							outputRoute: snapshot.outputRoute,
-						}, durationMs);
+						}, durationMs, aliasKey);
 						if (binding) {
 							const limit = Math.min(this.store.limits.maxCertificates, speculativeConfig().processReuse.learnedLaunches);
 							const victim = observation!.learned.has(weakKey) ? weakKey :
@@ -3295,6 +3307,7 @@ export class LinuxProcessReuseBackend {
 				actorReplayProducer(producer, sensitivePaths(this.options.storeRoot, this.options.deniedPaths));
 			const result = await this.handoffs.acquire({
 				key: weakKey,
+				aliasKey,
 				scope,
 				signal: process.signal,
 				lookup: (live, excludedCertificates, artifacts) =>

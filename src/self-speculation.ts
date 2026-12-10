@@ -149,7 +149,6 @@ interface PendingFork {
 	outputChunks: number;
 	phase: "unbound" | "ready" | "probing" | "settled";
 	attempts: number;
-	lastProbeOutputChunks: number;
 	retryAt: number;
 	stopped: boolean;
 }
@@ -241,7 +240,6 @@ export class ActorForkPlanSource {
 			outputChunks: 0,
 			phase: "unbound",
 			attempts: 0,
-			lastProbeOutputChunks: 0,
 			retryAt: schedule.initialStreamUpdates ?? 1,
 			stopped: false,
 		});
@@ -284,7 +282,6 @@ export class ActorForkPlanSource {
 			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
-		pending.lastProbeOutputChunks = pending.outputChunks;
 		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates;
 		pending.attempts++;
 		return {
