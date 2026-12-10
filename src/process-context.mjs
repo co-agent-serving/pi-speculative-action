@@ -459,3 +459,28 @@ export function byteStreamContextKey(context) {
 		}
 	return JSON.stringify(semantic);
 }
+/**
+ * Byte-stream context with fd 2 normalized away; valid only for producers with a distinct observed stderr stream
+ * that emitted zero bytes on fd 2 and never inspected stream metadata.
+ * @param {Pick<ProcessExecutionContext, "key">} context
+ */
+export function silentStderrContextKey(context) {
+	const key = byteStreamContextKey(context);
+	if (!key) return;
+	const semantic = JSON.parse(key);
+	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
+	if (!stderr) return;
+	if (stderr.type !== "byte-stream" && !(stderr.type === "device" && stderr.endpoint === "/dev/null")) return;
+	stderr.type = "silent-stderr";
+	stderr.flags = 0;
+	stderr.alias = "silent-stderr";
+	delete stderr.endpoint;
+	return JSON.stringify(semantic);
+}
+/** True only when fd 2 is a distinct observed pipe/socket (neither /dev/null nor aliased to fd 1). @param {Pick<ProcessExecutionContext, "key">} context */
+export function hasDistinctObservedStderr(context) {
+	const semantic = JSON.parse(context.key);
+	const stdout = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 1);
+	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
+	return Boolean(stdout && stderr && ["pipe", "socket"].includes(stderr.type) && stderr.alias !== stdout.alias);
+}

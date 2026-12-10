@@ -1634,7 +1634,7 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	maxSettledBaselineBytes: 128 * 1024 * 1024,
 	maxSettledFileBytes: 16 * 1024 * 1024,
 	maxSettledBaselineEntries: 16384,
-	maxStagedLiveOverlays: 3,
+	maxStagedLiveOverlays: 5,
 	atimeShieldMaxTotalBytes: 16 * 1024 * 1024,
 	atimeShieldMaxFileBytes: 1024 * 1024,
 	maxAtimeShieldLayers: 4,

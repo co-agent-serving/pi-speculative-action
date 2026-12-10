@@ -231,7 +231,7 @@ test("retries 422 on next delta, reuses cached context, and stops cleanly on 409
 	}
 });
 
-test("streams NDJSON fork calls before completion and defers Probe #1 until Drafter hands off", async () => {
+test("streams NDJSON fork calls before completion and deduplicates across final receipt", async () => {
 	const forkBodies: Record<string, unknown>[] = [];
 	const openStream = Promise.withResolvers<ServerResponse>();
 	await using http = await sidecar((request, response) => {
@@ -254,7 +254,6 @@ test("streams NDJSON fork calls before completion and defers Probe #1 until Draf
 	const coordinator = new SelfSpeculationCoordinator({
 		settings: () => settings,
 		requestID: () => "req-stream",
-		hasDrafter: () => true,
 	});
 	const host = systemHost(cwd, [createReadTool(cwd)], { actorForkPlanSource: coordinator.actorForkPlanSource }, { selfSpeculation: settings });
 	try {
@@ -268,12 +267,7 @@ test("streams NDJSON fork calls before completion and defers Probe #1 until Draf
 		await new Promise((r) => setTimeout(r, 30));
 		const think = (deltaText: string) =>
 			coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: deltaText, partial: undefined as never } as never);
-		think("Inspect ");
-		think("first.txt and second.txt");
-		// Probe #1 must remain held while Drafter has not delivered or settled.
-		await new Promise((r) => setTimeout(r, 20));
-		expect(forkBodies.length).toBe(0);
-		coordinator.observeSourceRequest("t-s", "drafter");
+		think("Inspect first.txt and second.txt");
 		const streamRes = await openStream.promise;
 		expect(forkBodies[0]).toMatchObject({
 			snapshot: { reasoning: "Inspect first.txt and second.txt" },

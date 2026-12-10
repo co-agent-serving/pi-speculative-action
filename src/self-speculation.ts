@@ -192,7 +192,7 @@ export class ActorForkPlanSource {
 		const pending = this.pending.get(turnID);
 		if (pending?.phase === "unbound") pending.phase = "ready";
 	}
-	observeActorDelta(turnID: string, event: AssistantMessageEvent, claim = true): ActorProbeSnapshot | undefined {
+	observeActorDelta(turnID: string, event: AssistantMessageEvent): ActorProbeSnapshot | undefined {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled" || pending.phase === "unbound" || pending.stopped) return undefined;
 		if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
@@ -201,7 +201,7 @@ export class ActorForkPlanSource {
 		else pending.reasoning += event.delta;
 		pending.generatedText += event.delta;
 		pending.outputChunks++;
-		return claim ? this.claimProbe(pending) : undefined;
+		return this.claimProbe(pending);
 	}
 	finishProbe(turnID: string): boolean {
 		const pending = this.pending.get(turnID);
@@ -335,7 +335,6 @@ export interface SelfSpeculationCoordinatorOptions {
 	readonly fetch?: typeof globalThis.fetch;
 	readonly requestID?: () => string;
 	readonly actorForkPlanSource?: ActorForkPlanSource;
-	readonly hasDrafter?: () => boolean;
 	readonly draftFork?: (input: {
 		readonly model: Model<Api>;
 		readonly context: Context;
@@ -355,7 +354,6 @@ interface TurnState {
 	readonly candidates: Map<string, CandidateRecord>;
 	requestID?: string;
 	dirty: boolean;
-	drafterCovered: boolean;
 	flushTask?: Promise<void>;
 	forkTask?: Promise<void>;
 	providerPayload?: unknown;
@@ -435,7 +433,6 @@ export class SelfSpeculationCoordinator {
 	private readonly fetch: typeof globalThis.fetch;
 	private readonly requestID: () => string;
 	readonly actorForkPlanSource: ActorForkPlanSource;
-	private readonly hasDrafter?: () => boolean;
 	private readonly draftFork: SelfSpeculationCoordinatorOptions["draftFork"];
 	/** Per service configuration; absent declarations keep the legacy request behavior. */
 	private readonly capabilities = new Map<string, ControlPlaneCapabilities>();
@@ -458,7 +455,6 @@ export class SelfSpeculationCoordinator {
 		this.fetch = options.fetch ?? globalThis.fetch;
 		this.requestID = options.requestID ?? randomUUID;
 		this.actorForkPlanSource = options.actorForkPlanSource ?? createActorForkPlanSource();
-		this.hasDrafter = options.hasDrafter;
 		this.draftFork = options.draftFork;
 	}
 	startTurn(turnID: string, model: Model<Api>, context: Context, decisionSequence: number): void {
@@ -484,9 +480,6 @@ export class SelfSpeculationCoordinator {
 			dirty: [...candidates.values()].some(
 				(candidate) => settings.forkTransport === "drafter" || hasExternalCandidateSource(candidate),
 			),
-			drafterCovered:
-				!this.hasDrafter?.() ||
-				[...candidates.values()].some((candidate) => candidate.sources.has("drafter")),
 			actorActionKeys: new Set(),
 			forkCandidateKeys: new Set(),
 			agreedForkKeys: new Set(),
@@ -541,21 +534,10 @@ export class SelfSpeculationCoordinator {
 			this.reconcileForkMatches(state);
 		}
 		if (candidates !== state?.candidates || !state) return;
-		if (!state.drafterCovered && candidate.source === "drafter") {
-			state.drafterCovered = true;
-			this.scheduleActorProbe(state);
-		}
 		if (state.settings.forkTransport === "drafter" || hasExternalCandidateSource(record)) {
 			state.dirty = true;
 			this.scheduleFlush(state);
 		}
-	}
-	/** Release Probe #1 once the Drafter has finished its initial proposal, even if it produced no candidates. */
-	observeSourceRequest(turnID: string, source: string): void {
-		const state = this.active;
-		if (!state || state.turnID !== turnID || source !== "drafter" || state.drafterCovered) return;
-		state.drafterCovered = true;
-		this.scheduleActorProbe(state);
 	}
 	private mergeCandidate(
 		candidates: Map<string, CandidateRecord>,
@@ -605,8 +587,7 @@ export class SelfSpeculationCoordinator {
 		if (!state || !state.settings.forkEnabled || state.settings.forkTransport === "provider") return;
 		if (event.type === "toolcall_start") return this.actorForkPlanSource.stopProbing(state.turnID);
 		if (event.type === "done" || event.type === "error") return this.finishActorOutput();
-		if (event.type === "text_delta" && !state.drafterCovered) state.drafterCovered = true;
-		const snapshot = this.actorForkPlanSource.observeActorDelta(state.turnID, event, state.drafterCovered);
+		const snapshot = this.actorForkPlanSource.observeActorDelta(state.turnID, event);
 		if (snapshot) this.scheduleActorProbe(state, snapshot);
 	}
 	/** Pi ends an Actor message with message_end, never a done update: a text-only answer leaves nothing to fork. */

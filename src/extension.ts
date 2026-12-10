@@ -442,15 +442,6 @@ async function installController(
 			const configured = settings().selfSpeculation;
 			return settings().enabled ? configured : { ...configured, enabled: false };
 		},
-		hasDrafter: () => {
-			const current = settings();
-			return (
-				current.enabled &&
-				current.drafterEnabled !== false &&
-				current.tools?.length !== 0 &&
-				current.candidateLimit > 0
-			);
-		},
 		fetch: dependencies.selfSpeculationFetch,
 		// Without reasoning, the Drafter must answer with the calls the Actor's own reasoning is heading for.
 		draftFork: async ({ model, context: actorContext, reasoning, content, signal, temperature }) => {
@@ -675,8 +666,6 @@ async function installController(
 				decisionSequence,
 			),
 		candidate_materialized: (candidate) => selfSpeculation.addCandidate(candidate),
-		source_request: ({ turnID, request }) =>
-			selfSpeculation.observeSourceRequest(turnID, request.request.source),
 		actor_materialized: ({ action }) => selfSpeculation.observeActorAction(action),
 		actor_settled: ({ settlement }) => selfSpeculation.observeActorSettlement(settlement),
 	});

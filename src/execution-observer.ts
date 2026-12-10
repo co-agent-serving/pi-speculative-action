@@ -835,6 +835,7 @@ export function traceTail(
 			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
+			if (record.incomplete) blockingTaints.add("trace_incomplete");
 			if (record.unsupported || unmodeled.has(record.name) || fileIoctl(record)) blockingTaints.add("unsupported_syscall");
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
 			if (
@@ -1145,6 +1146,8 @@ export async function observeExecution(
 		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
 		const destination = channel ? (options.outputEndpoints?.indexOf(channel) ?? -1) : -1;
 		if (name === "descriptor_read" || name === "descriptor_write") {
+			if (name === "descriptor_read" && (destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))))
+				streamMetadataObserved = true;
 			if (channel && !privateChannels.has(channel) && destination < 0 && fd > 2) {
 				taints.add((file!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
 			} else if (file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file)!)) {

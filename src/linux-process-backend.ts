@@ -139,8 +139,10 @@ import {
 	captureProcessContext,
 	captureProcessScheduling,
 	forkedProcessScheduling,
+	hasDistinctObservedStderr,
 	processLaunchOptions,
 	routedProcessIdentity,
+	silentStderrContextKey,
 	validProcessContext,
 } from "./process-context.mjs";
 import type { ProcessExecutionBinding, ProcessHandoff, ProcessReusePlan } from "./process-reuse.ts";
@@ -181,6 +183,7 @@ import {
 	dynamicDependencyIdentity,
 	processWeakKey,
 	sealProcessCertificate,
+	silentStderrPrototype,
 } from "./provenance-certificate.ts";
 import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
@@ -698,13 +701,27 @@ export class LinuxProcessReuseBackend {
 			byteStreamPrototype(input.prototype);
 		return bytesOnly ? sealProcessCertificate({ ...input, prototype: bytesOnly }) : undefined;
 	}
+	private silentStderrCertificate(
+		input: import("./provenance-certificate.ts").ProcessCertificateInput,
+		allowByteStream = true,
+	) {
+		const silent =
+			allowByteStream &&
+			input.prototype.distinctObservedStderr === true &&
+			input.result.streamMetadataObserved === false &&
+			input.result.journal.every((event) => event.kind === "output" && event.fd === 1) &&
+			silentStderrPrototype(input.prototype);
+		return silent ? sealProcessCertificate({ ...input, prototype: silent }) : undefined;
+	}
 	private publishCompletedCertificate(
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
 		allowByteStream = true,
 		sealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
 		byteStreamSealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
+		silentStderrSealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
 	) {
-		const bytesOnly = byteStreamSealed ?? this.byteStreamCertificate(input, allowByteStream);
+		const silent = silentStderrSealed ?? this.silentStderrCertificate(input, allowByteStream);
+		const bytesOnly = silent ?? byteStreamSealed ?? this.byteStreamCertificate(input, allowByteStream);
 		return this.planner.publishCompleted(
 			bytesOnly ?? sealed ?? sealProcessCertificate(input),
 			acceptedReplayTaints(),
@@ -777,30 +794,38 @@ export class LinuxProcessReuseBackend {
 				const { output } = await TimelineInterval.collect(() =>
 					this.boundRequest(binding, invocation, projection, signal),
 				);
-				const key = processWeakKey(output.prototype);
-				const checked = new Set<Sha256Digest>();
-				const currentInputs = observeProcessInputs(key, (evidence) =>
-					TimelineInterval.collect(() =>
-						validateDynamicDependencyCertificate(
-							evidence,
-							// A recorded run suppresses repeated preparation while its inputs hold, including after failure.
-							{ acceptedTaints: evidence.taints, signal },
-						),
-					).then(
-						(result) => result.output,
-						() => undefined,
+				const lookupKeys = [
+					...new Set(
+						[output.prototype, byteStreamPrototype(output.prototype), silentStderrPrototype(output.prototype)]
+							.filter((item): item is ExecPrototype => Boolean(item))
+							.map(processWeakKey),
 					),
-				);
-				for (const candidates of [
-					this.handoffs.results(key, binding.scope),
-					this.store.candidatesByWeakKey(key, invocation.executable, checked, signal),
-				])
-					for await (const certificate of candidates) {
-						if (checked.has(certificate.id)) continue;
-						checked.add(certificate.id);
-						if ((await currentInputs(certificate.dependencyCertificate))?.strongKey === certificate.strongKey)
-							return false;
-					}
+				];
+				const checked = new Set<Sha256Digest>();
+				for (const lookupKey of lookupKeys) {
+					const currentInputs = observeProcessInputs(lookupKey, (evidence) =>
+						TimelineInterval.collect(() =>
+							validateDynamicDependencyCertificate(
+								evidence,
+								// A recorded run suppresses repeated preparation while its inputs hold, including after failure.
+								{ acceptedTaints: evidence.taints, signal },
+							),
+						).then(
+							(result) => result.output,
+							() => undefined,
+						),
+					);
+					for (const candidates of [
+						this.handoffs.results(lookupKey, binding.scope),
+						this.store.candidatesByWeakKey(lookupKey, invocation.executable, checked, signal),
+					])
+						for await (const certificate of candidates) {
+							if (checked.has(certificate.id)) continue;
+							checked.add(certificate.id);
+							if ((await currentInputs(certificate.dependencyCertificate))?.strongKey === certificate.strongKey)
+								return false;
+						}
+				}
 				return true;
 			})
 			.catch(() => true);
@@ -2227,6 +2252,8 @@ export class LinuxProcessReuseBackend {
 				const weakKey = processWeakKey(observedPrototype);
 				const bytesPrototype = byteStreamPrototype(observedPrototype);
 				const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
+				const silentPrototype = silentStderrPrototype(observedPrototype);
+				const silentStderrKey = silentPrototype ? processWeakKey(silentPrototype) : undefined;
 				const executablePath = observedPrototype.executablePath;
 				const actorDeniedPaths = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
 				const acceptSpeculativeProducer = (candidate: ProcessProducerProof) =>
@@ -2239,6 +2266,7 @@ export class LinuxProcessReuseBackend {
 					this.handoffs.acquire({
 						key: weakKey,
 						aliasKey,
+						silentStderrKey,
 						signal,
 						scope: session.scope,
 						producer: { ownership: session.ownership, executablePath },
@@ -2986,10 +3014,11 @@ export class LinuxProcessReuseBackend {
 									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
 									const byteStreamSealed = this.byteStreamCertificate(input, true);
+									const silentStderrSealed = this.silentStderrCertificate(input, true);
 									if (speculativeConfig().processReuse.persistCompletedCertificates)
-										await this.publishCompletedCertificate(input, true, sealed, byteStreamSealed);
+										await this.publishCompletedCertificate(input, true, sealed, byteStreamSealed, silentStderrSealed);
 									stage = "handoff_registration";
-									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed))
+									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed))
 										this.add(session, outlet ? "wholeCommandPublished" : "published");
 								} else {
 									this.handoffs.complete(weakKey, work);
@@ -3132,8 +3161,13 @@ export class LinuxProcessReuseBackend {
 		);
 		if (exact) return exact;
 		const bytesOnly = byteStreamPrototype(prototype);
-		return bytesOnly
-			? this.plan(processWeakKey(bytesOnly), prototype.executablePath, projection, accept, options)
+		if (bytesOnly) {
+			const matched = await this.plan(processWeakKey(bytesOnly), prototype.executablePath, projection, accept, options);
+			if (matched) return matched;
+		}
+		const silent = silentStderrPrototype(prototype);
+		return silent
+			? this.plan(processWeakKey(silent), prototype.executablePath, projection, accept, options)
 			: undefined;
 	}
 	private async plan(
@@ -3434,6 +3468,8 @@ export class LinuxProcessReuseBackend {
 			const weakKey = processWeakKey(prototype);
 			const bytesPrototype = byteStreamPrototype(prototype);
 			const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
+			const silentPrototype = silentStderrPrototype(prototype);
+			const silentStderrKey = silentPrototype ? processWeakKey(silentPrototype) : undefined;
 			const continued = () => measured({
 				kind: "continue",
 				observeCompletion: (learning || record) ? async (durationMs, clock) => {
@@ -3447,6 +3483,7 @@ export class LinuxProcessReuseBackend {
 			const result = await this.handoffs.acquire({
 				key: weakKey,
 				aliasKey,
+				silentStderrKey,
 				scope,
 				join: false,
 				signal: process.signal,
@@ -3631,6 +3668,8 @@ function bufferedProcessPrototype(
 	const { context } = snapshot;
 	const contextDigest = (key: string) => stepIdentity ? digestObject([key, stepIdentity]) : sha256Digest(key);
 	const streamKey = byteStreamContextKey(context);
+	const silentStderrKey = silentStderrContextKey(context);
+	const distinctStderr = hasDistinctObservedStderr(context);
 	return createExecPrototype({
 		executablePath: projection.toLogical(snapshot.executable),
 		invocation: snapshot.invocation,
@@ -3641,6 +3680,8 @@ function bufferedProcessPrototype(
 		umask: context.umask,
 		processContextDigest: contextDigest(context.key),
 		...(streamKey ? { byteStreamContextDigest: contextDigest(streamKey) } : {}),
+		...(silentStderrKey ? { silentStderrContextDigest: contextDigest(silentStderrKey) } : {}),
+		...(distinctStderr ? { distinctObservedStderr: true as const } : {}),
 		stdin: { type: "closed", eof: true },
 		fileDescriptorTableComplete: true,
 		inheritedFDs: context.descriptorTypes.map((type, fd) => ({

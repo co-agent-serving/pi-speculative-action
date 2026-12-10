@@ -1372,15 +1372,12 @@ function assembleAgentExecutionHost(
 						local.evictRun(runningId);
 					}
 				}
-				if (closed || activeActorUnbounded > 0) return;
-				const slotBudget = Math.max(1, settings.maxConcurrentActions ?? 1);
-				const refreshedWholeKeys = new Set<string>();
+				if (closed || activeActorUnbounded > 0 || activePreparedRuns.size > 0) return;
 				for (const {
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
-					if (!stale || closed || activePreparedRuns.size >= slotBudget || activePreparedRuns.has(id)) continue;
-					if (!binding.wholeAction && refreshedWholeKeys.has(key.key)) continue;
+					if (!stale || closed || activePreparedRuns.has(id)) continue;
 					const tool = tools.find((t) => t.name === key.tool);
 					if (!tool) continue;
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
@@ -1388,7 +1385,6 @@ function assembleAgentExecutionHost(
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
 					if (binding.wholeAction) {
-						refreshedWholeKeys.add(key.key);
 						calls.set(call, {
 							tool,
 							turnID,
@@ -1436,6 +1432,7 @@ function assembleAgentExecutionHost(
 							),
 						)
 						.catch(() => {});
+					break;
 				}
 			})
 			.catch(() => {});
