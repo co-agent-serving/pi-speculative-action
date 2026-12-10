@@ -217,9 +217,6 @@ export interface MaterializedSpeculativeCandidate<SessionID> extends TurnIdentit
 	readonly tool: string;
 	readonly depth?: number;
 	readonly horizon?: number;
-	readonly conditionalProbability?: number;
-	readonly empiricalProbability?: number;
-	readonly adoptionProbability?: number;
 	/** Absolute Actor decision that this prediction is expected to match. */
 	readonly targetDecision: number;
 	/** Last Actor decision for which the prediction may still be considered. */

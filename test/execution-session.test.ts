@@ -969,14 +969,18 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 		store.settled(cand!.patternID, { prediction: { id: "p" + i, source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: i + 1, turnID: "t" }, match: { matched: false } }, true);
 	for (let i = 0; i < 2; i++)
 		store.settled(cand!.patternID, { prediction: { id: "m" + i, source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: i + 4, turnID: "t" }, match: { matched: false } }, false);
-	expect(store.predict("s1")[0]?.background).toBeUndefined();
-	const fork = createActorForkPlanSource({ initialStreamUpdates: 24, retryStreamUpdates: 12, maxAttempts: 4 });
+	expect(store.predict("s1")[0]?.score).toBeGreaterThan(0);
+	const fork = createActorForkPlanSource();
 	fork.startTurn("t-defer");
 	fork.bindActorRequest("t-defer");
-	let probes = 0;
-	for (let i = 0; i < 20; i++)
-		if (fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: i % 5 === 4 ? "a\n\nb" : "x", partial: {} as never })) probes++;
-	expect(probes).toBe(0);
+	const first = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "a", partial: {} as never });
+	expect(first).toMatchObject({ attempt: 1, outputChunks: 1, reasoning: "a" });
+	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "b", partial: {} as never })).toBeUndefined();
+	expect(fork.finishProbe("t-defer")).toBe(false);
+	const second = fork.claimPendingProbe("t-defer");
+	expect(second).toMatchObject({ attempt: 2, outputChunks: 2, reasoning: "ab" });
+	expect(fork.finishProbe("t-defer")).toBe(false);
+	expect(fork.claimPendingProbe("t-defer")).toBeUndefined();
 });
 test("speculative observation preview reuses cached inputs from an earlier predictor and preserves producer credit", async () => {
 	const dir = await directories.create();

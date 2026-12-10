@@ -9,13 +9,11 @@ import { temporaryDirectories } from "./filesystem.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { afterEach, expect, test, vi } from "vitest";
 import { SelfSpeculationCoordinator, normalizeSelfSpeculationSettings } from "../src/self-speculation.ts";
-import { SpeculativeConfiguration } from "../src/config-schema.ts";
-import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { testModel } from "./model.ts";
 
 afterEach(() => vi.unstubAllEnvs());
 
-const defaults = normalizeSelfSpeculationSettings({ enabled: true, forkTransport: "sidecar", forkMaxAttempts: 1, forkInitialStreamUpdates: 1 });
+const defaults = normalizeSelfSpeculationSettings({ enabled: true, forkTransport: "sidecar" });
 const delta = { type: "text_delta" as const, contentIndex: 0, delta: "Inspect the file.", partial: undefined as never };
 
 type SidecarRequest<T> = { path: string; auth?: string; body: T };
@@ -37,64 +35,16 @@ async function sidecar<T = Record<string, unknown>>(
 	};
 }
 
-function forkReply(file: string, minimumProbability = 0.99) {
+function forkReply(file: string) {
 	const candidate = {
 		sources: ["self-speculation"],
 		tool_calls: [{ name: "read", arguments: { path: file } }],
-		fork: { logprobs: { token_count: 2, mean: -0.03, tool_name: { minimum_probability: minimumProbability } } },
 	};
 	return JSON.stringify({ details: { bundle: { candidates: [candidate] } } });
 }
-const capabilities = JSON.stringify({ capabilities: { fork: true, logprobs: true, provider: true } });
+const capabilities = JSON.stringify({ capabilities: { fork: true, provider: true } });
 
-test("verified token batches change the probabilities sent to a sidecar and expire across turns", async () => {
-	type Candidate = { id: string; score: { decoder_acceptance_probability: number } };
-	let received = Promise.withResolvers<Candidate>();
-	let verified: { drafted_tokens: number; accepted_tokens: number; candidate_id: string } | undefined;
-	await using http = await sidecar<{ candidates: Candidate[] }>(({ path, body }, response) => {
-		if (path === defaults.candidatePath) received.resolve(body.candidates[0]!);
-		response.end(JSON.stringify(path === defaults.capabilitiesPath ? { capabilities: { candidates: true } } :
-			path === defaults.clearPath ? { verification: { steps: verified ? [verified] : [] } } : {}));
-	});
-	await using coordinator = disposable(new SpeculativeConfiguration({ prediction: {
-		calibrationWindow: 3, decoderEvidenceCapacity: 2, decoderEvidenceMinimum: 1,
-	} }).run(() => new SelfSpeculationCoordinator({ settings: () => ({ ...defaults, endpoint: http.endpoint }) })));
-	let sequence = 0;
-	const sample = async (source: string, trials?: number, successes = 0) => {
-		const turnID = String(++sequence);
-		const input = { path: "file.txt" };
-		received = Promise.withResolvers<Candidate>();
-		coordinator.startTurn(turnID, testModel(), { messages: [] }, sequence);
-		coordinator.addCandidate({
-			sessionID: "session", turnID, tool: "read", source, actionID: turnID, proposalID: turnID,
-			targetDecision: sequence, lastDecision: sequence, input,
-			predictedAction: PI_ACTION_SEMANTICS.buildKey("read", input, process.cwd())!,
-		});
-		coordinator.decorateActorPayload({});
-		const candidate = await received.promise;
-		verified = trials === undefined ? undefined : {
-			drafted_tokens: trials, accepted_tokens: successes, candidate_id: candidate.id,
-		};
-		const before = coordinator.snapshot().verificationRequests;
-		coordinator.endTurn();
-		await expect.poll(() => coordinator.snapshot().verificationRequests).toBe(before + 1);
-		return candidate.score.decoder_acceptance_probability;
-	};
-	expect(await sample("cold", 20, 20)).toBe(0.5);
-	expect(await sample("active", 2, 2)).toBe(0.5);
-	await sample("active", 2, 2);
-	expect(await sample("active", 2)).toBeCloseTo(5 / 6);
-	await sample("active", 2);
-	await sample("active", 2);
-	expect(coordinator.snapshot()).toMatchObject({ decoderEvidenceContexts: 1, decoderVerificationSteps: 3 });
-	expect(await sample("cold")).toBe(0.5);
-	expect(await sample("active")).toBeCloseTo(1 / 8);
-	for (let i = 0; i < 20; i++) await sample("source-" + i, 1, 1);
-	expect(coordinator.snapshot()).toMatchObject({ decoderEvidenceContexts: 3, decoderVerificationSteps: 3 });
-	expect(await sample("active")).toBe(0.5);
-});
-
-test.each(["valid", "low confidence", "HTTP failure"])(
+test.each(["valid", "HTTP failure"])(
 	"runs a sidecar fork over HTTP and drains the request (%s)",
 	async (mode) => {
 		const requests: SidecarRequest<Record<string, unknown>>[] = [];
@@ -102,14 +52,13 @@ test.each(["valid", "low confidence", "HTTP failure"])(
 			requests.push(request);
 			if (request.path !== defaults.forkPath) response.end(capabilities);
 			else if (mode === "HTTP failure") response.writeHead(503).end("{}");
-			else response.end(forkReply("notes.txt", mode === "low confidence" ? 0.1 : 0.95));
+			else response.end(forkReply("notes.txt"));
 		});
 		vi.stubEnv("PI_TEST_SIDECAR_TOKEN", "test-only-token");
 		const settings = {
 			...defaults,
 			endpoint: http.endpoint,
 			apiKeyEnv: "PI_TEST_SIDECAR_TOKEN",
-			...(mode === "low confidence" ? { forkActionMinConfidence: 0.5 } : {}),
 		};
 		await using coordinator = disposable(new SelfSpeculationCoordinator({
 			settings: () => settings,
@@ -128,6 +77,10 @@ test.each(["valid", "low confidence", "HTTP failure"])(
 		};
 		expect(coordinator.decorateActorPayload(payload)).toEqual(payload);
 		coordinator.observeActorOutput(delta);
+		if (mode === "HTTP failure") {
+			await expect.poll(() => coordinator.snapshot().failures).toBe(1);
+			coordinator.finishActorOutput();
+		}
 		const calls = (await batches).flatMap((batch) =>
 			batch.calls.map(({ tool, input }) => ({ tool, input })),
 		);
@@ -179,9 +132,6 @@ test.each(["resolve", "reject"])(
 		const host = systemHost(cwd, [createReadTool(cwd)], {
 			actorForkPlanSource: coordinator.actorForkPlanSource,
 		}, { selfSpeculation: settings });
-		host.host.runtime.subscribe({
-			prediction_settled: (feedback) => coordinator.observePredictionSettlement(feedback),
-		});
 		const start = async (requestID: string, revision: number) => {
 			coordinator.startTurn("same", testModel("actor"), { messages: [] }, revision);
 			await host.start("same");
@@ -213,7 +163,6 @@ test.each(["resolve", "reject"])(
 				content: [{ type: "text", text: "replacement contents" }],
 			});
 			expect(host.fallbacks).toEqual([]);
-			expect(coordinator.snapshot().actionEvidenceObservations).toBe(1);
 			expect(host.completed(undefined, "self-speculation").map(event => JSON.parse(event.candidate.predictedAction).input))
 				.toEqual([{ path: "current.txt", offset: 1 }]);
 		} finally {
@@ -224,12 +173,13 @@ test.each(["resolve", "reject"])(
 		}
 	},
 );
-test("retries 422, reuses cached context, stops cleanly on 409, and gates per_call confidence prefix", async () => {
+
+test("retries 422 on next delta, reuses cached context, and stops cleanly on 409", async () => {
 	const forkBodies: Record<string, unknown>[] = [];
 	let calls = 0;
 	await using http = await sidecar((request, response) => {
 		if (request.path === defaults.capabilitiesPath) {
-			response.end(JSON.stringify({ capabilities: { fork: true, logprobs: true, provider: true }, cached_context: true }));
+			response.end(JSON.stringify({ capabilities: { fork: true, provider: true }, cached_context: true }));
 			return;
 		}
 		if (request.path !== defaults.forkPath) { response.end("{}"); return; }
@@ -241,17 +191,8 @@ test.each(["resolve", "reject"])(
 				registered: true, draft_token_count: 16,
 				details: { bundle: { candidate_count: 1, candidates: [{
 					candidate_ids: ["self:multi"], sources: ["self-speculation"],
-					tool_calls: [
-						{ name: "read", arguments: { path: "confident.txt" }, index: 0 },
-						{ name: "read", arguments: { path: "uncertain.txt" }, index: 1 },
-					],
-					fork: { total_ms: 8, logprobs: {
-						token_count: 12, mean: -0.45, tool_name: { minimum_probability: 0.40 },
-						per_call: [
-							{ token_count: 6, mean: -0.02, tool_name: { minimum_probability: 0.96 } },
-							{ token_count: 6, mean: -0.88, tool_name: { minimum_probability: 0.40 } },
-						],
-					} },
+					tool_calls: [{ name: "read", arguments: { path: "confident.txt" }, index: 0 }],
+					fork: { total_ms: 8 },
 				}] } },
 			}));
 			return;
@@ -262,7 +203,6 @@ test.each(["resolve", "reject"])(
 	const cwd = await roots.create();
 	const settings = normalizeSelfSpeculationSettings({
 		enabled: true, endpoint: http.endpoint, forkTransport: "sidecar",
-		forkMaxAttempts: 4, forkInitialStreamUpdates: 1, forkRetryStreamUpdates: 2, forkActionMinConfidence: 0.85,
 	});
 	const coordinator = new SelfSpeculationCoordinator({ settings: () => settings, requestID: () => "req-c" });
 	const host = systemHost(cwd, [createReadTool(cwd)], { actorForkPlanSource: coordinator.actorForkPlanSource }, { selfSpeculation: settings });
@@ -271,16 +211,16 @@ test.each(["resolve", "reject"])(
 		coordinator.startTurn("t-c", testModel("actor"), { messages: [] }, 1);
 		await host.start("t-c");
 		coordinator.decorateActorPayload({ model: "actor", messages: [] });
-		const emit = (type: "thinking_delta" | "thinking_end", delta = "x") =>
-			coordinator.observeActorOutput({ type, contentIndex: 0, ...(type === "thinking_delta" ? { delta } : { content: "x" }), partial: undefined as never } as never);
-		emit("thinking_delta", "plan");
-		await new Promise((r) => setTimeout(r, 30));
-		emit("thinking_delta", " step1");
-		emit("thinking_delta", " step2");
+		const emit = (deltaText: string) =>
+			coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: deltaText, partial: undefined as never } as never);
+		emit("plan");
+		await expect.poll(() => calls).toBe(1);
+		await expect.poll(() => coordinator.snapshot().failures).toBe(1);
+		emit(" step1");
 		await host.ready(["confident.txt"], "self-speculation");
 		expect(forkBodies[1]?.context).toEqual({});
-		emit("thinking_end");
-		await new Promise((r) => setTimeout(r, 30));
+		emit(" step2");
+		await expect.poll(() => calls).toBe(3);
 		expect(await host.execute("read", { path: "confident.txt" })).toMatchObject({ content: [{ type: "text", text: "confident-ok" }] });
 		expect(coordinator.snapshot().failures).toBe(1); // 422 counted, 409 did not count as failure
 	} finally {

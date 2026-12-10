@@ -1236,9 +1236,6 @@ function assembleAgentExecutionHost(
 						horizon: prediction.horizon,
 						targetDecision: sequenceAtStart + (prediction.horizon ?? 0),
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
-						adoptionProbability: prediction.adoptionProbability,
-						empiricalProbability: prediction.empiricalProbability,
-						conditionalProbability: prediction.conditionalProbability,
 					});
 				}
 				return { key, run, effect };

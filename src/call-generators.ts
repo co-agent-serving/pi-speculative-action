@@ -20,13 +20,7 @@ export interface CompletedCall extends GeneratedCall {
 export interface Prediction
 	extends Pick<
 		MaterializedSpeculativeCandidate<string>,
-		| "tool"
-		| "input"
-		| "depth"
-		| "horizon"
-		| "conditionalProbability"
-		| "empiricalProbability"
-		| "adoptionProbability"
+		"tool" | "input" | "depth" | "horizon"
 	> {
 	readonly source: string;
 	readonly group: string;

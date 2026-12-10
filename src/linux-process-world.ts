@@ -329,7 +329,10 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					});
 					qualifiedDrivers.set(path.resolve(cwd), prepared);
 				},
-				refresh: (cwd) => workspaceSandbox.prewarm(cwd),
+				refresh: (cwd) => {
+					backend.clearUnadoptable();
+					workspaceSandbox.prewarm(cwd);
+				},
 				execute: async (context) => {
 					const operation = operationFor(context.action);
 					const invocation = operation ?? processInvocation(context.action.executionContext);

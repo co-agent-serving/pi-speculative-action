@@ -73,7 +73,6 @@ export type PatternAwareEvent = PatternAwareEventInput & {
 export type PatternAwareContinuation = {
 	readonly history: ReadonlyArray<PatternAwareEvent>;
 	readonly visitedPatternIDs: ReadonlyArray<string>;
-	readonly pathProbability: number;
 	readonly baseHorizon?: number;
 };
 
@@ -87,12 +86,7 @@ export type PatternAwareCandidate = {
 	readonly supportingPatternIDs: ReadonlyArray<string>;
 	readonly horizon: number;
 	readonly latestHorizon: number;
-	readonly empiricalProbability: number;
-	readonly conditionalProbability: number;
-	readonly adoptionProbability: number;
-	readonly confidence: number;
-	readonly immediateConfidence?: number;
-	readonly background?: boolean;
+	readonly score: number;
 	readonly inputCoverage?: boolean;
 	readonly continuation: PatternAwareContinuation;
 	readonly depth: number;
@@ -150,7 +144,6 @@ export function patternAwareAnalyzerKey(settings: PatternAwareSettings): string 
 	return stableStringify({
 		maxContextLength: settings.maxContextLength,
 		maxFutureGap: settings.maxFutureGap,
-		minOccurrences: settings.minOccurrences,
 		maxPatterns: settings.maxPatterns,
 	});
 }
@@ -357,7 +350,7 @@ export class PatternAwareStore {
 	): PatternAwareCandidate[] {
 		const history = this.sessions.get(sessionID);
 		if (!history?.length) return [];
-		return this.predictFromHistory(history, [], 1, 0, schemas, settings, identities);
+		return this.predictFromHistory(history, [], 0, schemas, settings, identities);
 	}
 
 	predictAfterBatch(
@@ -367,7 +360,6 @@ export class PatternAwareStore {
 		settings: PatternAwareSettings = this.settings,
 		continuation?: {
 			readonly visitedPatternIDs?: ReadonlyArray<string>;
-			readonly pathProbability?: number;
 			readonly baseHorizon?: number;
 		},
 		identities?: Readonly<Record<string, string>>,
@@ -381,7 +373,6 @@ export class PatternAwareStore {
 		return this.predictFromHistory(
 			history,
 			continuation?.visitedPatternIDs ?? [],
-			continuation?.pathProbability ?? 1,
 			continuation?.baseHorizon ?? 1,
 			schemas,
 			settings,
@@ -401,7 +392,6 @@ export class PatternAwareStore {
 		return this.predictFromHistory(
 			[...continuation.history, nextEvent],
 			continuation.visitedPatternIDs,
-			continuation.pathProbability,
 			(continuation.baseHorizon ?? 0) + 1,
 			schemas,
 			settings,
@@ -540,14 +530,12 @@ export class PatternAwareStore {
 	private predictFromHistory(
 		history: readonly PatternAwareEvent[],
 		visited: readonly string[],
-		pathProbability: number,
 		baseHorizon: number,
 		schemas?: Readonly<Record<string, string>>,
 		settings: PatternAwareSettings = this.settings,
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
 		const maxLen = Math.max(1, settings.maxContextLength);
-		const minOcc = Math.max(1, settings.minOccurrences);
 		const byAction = new Map<string, PatternAwareCandidate>();
 		const visitedSet = new Set(visited);
 
@@ -559,14 +547,14 @@ export class PatternAwareStore {
 			const total = Math.max(1, this.contextTotals.get(ctxKey) ?? 0);
 
 			for (const rule of rules) {
-				if (rule.occurrences < minOcc || visitedSet.has(rule.id)) continue;
+				if (visitedSet.has(rule.id)) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
 				if (identities && rule.patternIdentity && identities[rule.tool] && identities[rule.tool] !== rule.patternIdentity)
 					continue;
-				const empirical = Math.min(1, rule.occurrences / total);
+				const empirical = rule.occurrences / (total + 1);
 				const samples = rule.hits + rule.misses;
 				const adoption = samples > 0 ? (rule.hits + 1) / (samples + 2) : 1;
-				const confidence = pathProbability * empirical * adoption;
+				const score = empirical * adoption;
 
 				const inputs: Record<string, unknown>[] = [];
 				if (rule.kind === "exact") {
@@ -584,7 +572,7 @@ export class PatternAwareStore {
 					const actionKey = this.actionSemantics?.actionKey(rule.tool, input, schemas?.[rule.tool]);
 					const actionIdentity = actionKey?.key ?? stableStringify({ tool: rule.tool, input });
 					const existing = byAction.get(actionIdentity);
-					if (existing && existing.confidence >= confidence) continue;
+					if (existing && existing.score >= score) continue;
 					const horizon = baseHorizon + rule.minGap;
 					const latestHorizon = baseHorizon + rule.maxGap;
 					byAction.set(actionIdentity, {
@@ -597,16 +585,11 @@ export class PatternAwareStore {
 						supportingPatternIDs: [rule.id],
 						horizon,
 						latestHorizon,
-						empiricalProbability: empirical,
-						conditionalProbability: empirical,
-						adoptionProbability: adoption,
-						confidence,
-						...(horizon === 0 ? { immediateConfidence: confidence } : {}),
+						score,
 						...(rule.inputCoverage ? { inputCoverage: true } : {}),
 						continuation: {
 							history: history.slice(-maxLen),
 							visitedPatternIDs: [...visited, rule.id],
-							pathProbability: confidence,
 							baseHorizon: horizon,
 						},
 						depth: visited.length + 1,
@@ -616,7 +599,7 @@ export class PatternAwareStore {
 		}
 
 		return [...byAction.values()]
-			.sort((a, b) => b.confidence - a.confidence || a.horizon - b.horizon)
+			.sort((a, b) => b.score - a.score || a.horizon - b.horizon)
 			.slice(0, Math.max(1, settings.beamWidth));
 	}
 }
@@ -703,11 +686,12 @@ export function projectPatternAwareObservation(
 	};
 
 	if ("tool" in source) {
-		const { tool, input, failed } = source;
-		if (blocks && resourceRoot && ["grep", "find", "ls", "bash"].includes(tool)) {
+		const { input, failed } = source;
+		if (blocks && resourceRoot) {
 			const root = path.resolve(resourceRoot);
-			const base = path.resolve(root, tool !== "bash" && typeof input.path === "string" ? input.path : ".");
-			let baseIsFile: boolean | undefined;
+			const base = path.resolve(root, typeof input.path === "string" ? input.path : ".");
+			const baseIsFile = statSync(base, { throwIfNoEntry: false })?.isFile() ?? false;
+			const baseDir = baseIsFile ? path.dirname(base) : base;
 			let remaining = maxValueCharacters;
 			for (const block of blocks.slice(0, maxValueItems)) {
 				if (block?.type !== "text" || typeof block.text !== "string") continue;
@@ -716,27 +700,20 @@ export function projectPatternAwareObservation(
 				for (const raw of text.split(/\r?\n/)) {
 					const row = raw.trim();
 					if (!row) continue;
-					let name: string | undefined;
-					let line: number | undefined;
-					if (tool === "grep" || tool === "bash") {
-						const match =
-							/^(.+?):([1-9]\d*)(?::\d+)?(?::|\s|$)/.exec(row) ??
-							/^File "([^"]+)", line ([1-9]\d*)/.exec(row);
-						if (match) {
-							name = match[1];
-							line = Number(match[2]);
-						}
-					} else if (!failed && !/^[([]/.test(row)) {
-						name = row;
-					}
+					const match =
+						/^(.+?):([1-9]\d*)(?::\d+)?(?::|\s|$)/.exec(row) ??
+						/^File "([^"]+)", line ([1-9]\d*)/.exec(row);
+					const name = match ? match[1] : !failed && !/^[([]/.test(row) && !/\s/.test(row) ? row : undefined;
+					const line = match ? Number(match[2]) : undefined;
 					if (!name || /^(?:~|\\\\|\/\/)/.test(name) || (path.sep === "/" && name.includes("\\"))) continue;
-					let target = path.resolve(base, name);
-					if (tool === "grep" && name === path.basename(base) && relativeFilesystemPath(root, base) !== undefined) {
-						baseIsFile ??= statSync(base, { throwIfNoEntry: false })?.isFile() ?? false;
-						if (baseIsFile) target = base;
-					}
+					const target =
+						baseIsFile && name === path.basename(base)
+							? base
+							: path.resolve(baseDir, name);
 					const relative = relativeFilesystemPath(root, target);
-					if (relative) add(slash(relative), line);
+					if (!relative) continue;
+					if (!match && statSync(target, { throwIfNoEntry: false }) === undefined) continue;
+					add(slash(relative), line);
 				}
 			}
 		}

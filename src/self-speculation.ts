@@ -5,13 +5,11 @@ import type { CallGenerator, CompletedCall } from "./call-generators.ts";
 import {
 	DEFAULT_SPECULATIVE_CONFIG,
 	speculativeConfig,
-	probability,
 	nonNegativeNumber,
 	positiveMilliseconds,
 	settingsParser,
 } from "./config-schema.ts";
 import {
-	BoundedRecencyMap,
 	errorMessage,
 	finiteNumber,
 	isFiniteNumber,
@@ -22,82 +20,8 @@ import {
 	asRecord as record,
 	stableStringify,
 } from "./primitives.ts";
-import { predictionLearning, type ActorActionSettlement, type MaterializedSpeculativeCandidate, type PredictionFeedback } from "./settlement.ts";
+import type { ActorActionSettlement, MaterializedSpeculativeCandidate } from "./settlement.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
-interface EvidenceState {
-	observations: number;
-	trials: number;
-	successes: number;
-}
-/** Beta posterior over the latest observation batches, including their exact trial counts. */
-export class EvidenceLedger {
-	private readonly states = new Map<string, EvidenceState>();
-	private readonly recent: { key: string; trials: number; successes: number }[] = [];
-	private readonly window: number;
-	private readonly priorTrials: number;
-	private readonly priorSuccesses: number;
-	constructor(
-		priorTrials: number,
-		priorSuccesses: number,
-		window = speculativeConfig().prediction.calibrationWindow,
-	) {
-		if (!isSafeCount(window)) throw new RangeError("Invalid evidence window");
-		this.window = window;
-		this.priorTrials = priorTrials;
-		this.priorSuccesses = priorSuccesses;
-	}
-	observe(context: object, trials: number, successes: number): void {
-		if (!isSafeCount(trials, 1)) return;
-		if (!isSafeCount(successes, 0, trials)) return;
-		const key = stableStringify(context);
-		const state = this.states.get(key) ?? {
-			observations: 0,
-			trials: 0,
-			successes: 0,
-		};
-		state.observations++;
-		state.trials += trials;
-		state.successes += successes;
-		this.states.set(key, state);
-		this.recent.push({ key, trials, successes });
-		if (this.recent.length > this.window) {
-			const oldest = this.recent.shift()!;
-			const expired = this.states.get(oldest.key)!;
-			expired.trials -= oldest.trials;
-			expired.successes -= oldest.successes;
-			if (--expired.observations === 0) this.states.delete(oldest.key);
-		}
-	}
-	probability(contexts: readonly object[]): number {
-		if (!contexts.length) return this.priorSuccesses / this.priorTrials;
-		return (
-			contexts.reduce((total, context) => {
-				const state = this.states.get(stableStringify(context));
-				return (
-					total + ((state?.successes ?? 0) + this.priorSuccesses) / ((state?.trials ?? 0) + this.priorTrials)
-				);
-			}, 0) / contexts.length
-		);
-	}
-	snapshot(): Readonly<
-		EvidenceState & {
-			contexts: number;
-		}
-	> {
-		const total = {
-			contexts: this.states.size,
-			observations: 0,
-			trials: 0,
-			successes: 0,
-		};
-		for (const state of this.states.values()) {
-			total.observations += state.observations;
-			total.trials += state.trials;
-			total.successes += state.successes;
-		}
-		return total;
-	}
-}
 export interface ActorForkActionCall {
 	readonly id: string;
 	readonly index: number;
@@ -115,24 +39,11 @@ export interface ActorProbeSnapshot extends Readonly<
 > {
 	readonly attempt: number;
 }
-export interface ActorProbeSchedule {
-	readonly maxAttempts: number;
-	/** Non-empty Actor stream updates required before the first fork (0 enables pre-stream probing). */
-	readonly initialStreamUpdates?: number;
-	/** Non-empty Actor stream updates required between sidecar retries. */
-	readonly retryStreamUpdates: number;
-}
-export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
-	maxAttempts: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkMaxAttempts,
-	initialStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkInitialStreamUpdates,
-	retryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkRetryStreamUpdates,
-});
 const FORK_PROBING_POLICY = Object.freeze({
 	batchIdHashLength: 32,
 	prewarmWaitMaxMs: 3500,
 });
 interface PendingFork {
-	readonly schedule: ActorProbeSchedule;
 	readonly reuseFeedback?: unknown;
 	readonly promise: Promise<readonly ActorForkActionBatch[]>;
 	readonly resolve: (batches: readonly ActorForkActionBatch[]) => void;
@@ -147,31 +58,14 @@ interface PendingFork {
 	content: string;
 	reasoning: string;
 	outputChunks: number;
+	lastProbedChunks: number;
 	phase: "unbound" | "ready" | "probing" | "settled";
 	attempts: number;
-	retryAt: number;
 	stopped: boolean;
 }
-/** One turn-scoped Actor probe source, including result delivery and cancellation. */
+/** Single-slot backpressure Actor probe source: probes continuously as new stream deltas arrive while at most one fork is in flight. */
 export class ActorForkPlanSource {
 	private readonly pending = new Map<string, PendingFork>();
-	private readonly configuration: Partial<ActorProbeSchedule> | (() => Partial<ActorProbeSchedule>);
-	constructor(configuration: Partial<ActorProbeSchedule> | (() => Partial<ActorProbeSchedule>) = {}) {
-		this.configuration = configuration;
-		void this.schedule;
-	}
-	get schedule(): ActorProbeSchedule {
-		const normalized = {
-			...ACTOR_PROBE_SCHEDULE,
-			...(typeof this.configuration === "function" ? this.configuration() : this.configuration),
-		};
-		for (const [field, value] of Object.entries(normalized)) {
-			const min = field === "initialStreamUpdates" ? 0 : 1;
-			if (!isSafeCount(value, min))
-				throw new Error(`${field} must be a ${min === 0 ? "non-negative" : "positive"} integer`);
-		}
-		return Object.freeze(normalized);
-	}
 	readonly source: CallGenerator = {
 		start: async turn => {
 			if (!turn.settings.enabled || !turn.settings.sourceConfig?.actorForkActionEnabled) return;
@@ -221,11 +115,9 @@ export class ActorForkPlanSource {
 	};
 	startTurn(turnID: string, reuseFeedback?: unknown): void {
 		this.closeTurn(turnID);
-		const schedule = this.schedule;
 		const { promise, resolve } = Promise.withResolvers<readonly ActorForkActionBatch[]>();
 		const { promise: settled, resolve: resolveSettled } = Promise.withResolvers<void>();
 		this.pending.set(turnID, {
-			schedule,
 			reuseFeedback,
 			promise,
 			resolve,
@@ -238,9 +130,9 @@ export class ActorForkPlanSource {
 			content: "",
 			reasoning: "",
 			outputChunks: 0,
+			lastProbedChunks: 0,
 			phase: "unbound",
 			attempts: 0,
-			retryAt: schedule.initialStreamUpdates ?? 1,
 			stopped: false,
 		});
 	}
@@ -263,8 +155,7 @@ export class ActorForkPlanSource {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return true;
 		if (pending.phase === "probing") pending.phase = "ready";
-		if (pending.stopped) return true;
-		return pending.attempts >= pending.schedule.maxAttempts;
+		return pending.stopped;
 	}
 	stopProbing(turnID: string): void {
 		const pending = this.pending.get(turnID);
@@ -277,12 +168,11 @@ export class ActorForkPlanSource {
 		return pending ? this.claimProbe(pending) : undefined;
 	}
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
-		if (pending.phase !== "ready" || pending.stopped) return undefined;
-		if (pending.attempts >= pending.schedule.maxAttempts || pending.outputChunks < pending.retryAt)
+		if (pending.phase !== "ready" || pending.stopped || pending.outputChunks <= pending.lastProbedChunks)
 			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
-		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates;
+		pending.lastProbedChunks = pending.outputChunks;
 		pending.attempts++;
 		return {
 			attempt: pending.attempts,
@@ -356,10 +246,8 @@ export class ActorForkPlanSource {
 		});
 	}
 }
-export function createActorForkPlanSource(
-	schedule: Partial<ActorProbeSchedule> | (() => Partial<ActorProbeSchedule>) = {},
-): ActorForkPlanSource {
-	return new ActorForkPlanSource(schedule);
+export function createActorForkPlanSource(): ActorForkPlanSource {
+	return new ActorForkPlanSource();
 }
 export interface SelfSpeculationSettingsInput extends Partial<SelfSpeculationSettings> {}
 export interface SelfSpeculationSettings extends Readonly<typeof selfSpeculationDefaults> {
@@ -371,7 +259,6 @@ const { defaults: selfSpeculationDefaults, parse: parseSettings } = settingsPars
 	{
 		timeoutMs: positiveMilliseconds,
 		forkTemperature: nonNegativeNumber,
-		forkActionMinConfidence: probability,
 		endpoint: httpEndpoint,
 		candidatePath: httpPath,
 		forkPath: httpPath,
@@ -424,11 +311,10 @@ interface TurnState {
 	readonly agreedForkKeys: Set<string>;
 	readonly matchedForkKeys: Set<string>;
 	readonly reportedCandidates: Map<string, ReportedCandidate>;
-	readonly modelKey: string;
 }
 /** Unknown until declared; a declaration serves only the kinds it lists as true. */
 type ControlPlaneCapabilities = Partial<
-	Record<"fork" | "candidates" | "logprobs" | "provider" | "cachedContext" | "prewarmedContext", boolean>
+	Record<"fork" | "candidates" | "provider" | "cachedContext" | "prewarmedContext", boolean>
 >;
 class ControlPlaneHttpError extends Error {
 	readonly status: number;
@@ -458,13 +344,6 @@ interface CandidateRecord {
 	depth: number;
 	horizon: number;
 	lastDecision: number;
-	conditionalProbability: number;
-	empiricalProbability: number;
-}
-interface CandidateCalibration {
-	readonly decoderProbability: number;
-	readonly actionProbability: number;
-	readonly jointProbability: number;
 }
 interface ForkReceiptOutcome {
 	readonly committed: boolean;
@@ -489,7 +368,6 @@ const COUNTERS = [
 	"unresolvedDraftProposals",
 	"unresolvedDraftTokens",
 	"forkLatencyMs",
-	"forkLogprobTokens",
 	"forkActionAdoptions",
 	"failures",
 ] as const;
@@ -505,17 +383,6 @@ export class SelfSpeculationCoordinator {
 	private readonly draftFork: SelfSpeculationCoordinatorOptions["draftFork"];
 	/** Per service configuration; absent declarations keep the legacy request behavior. */
 	private readonly capabilities = new Map<string, ControlPlaneCapabilities>();
-	private readonly decoderEvidence = new EvidenceLedger(
-		speculativeConfig().prediction.decoderEvidenceCapacity,
-		speculativeConfig().prediction.decoderEvidenceMinimum,
-	);
-	private readonly actionEvidence = new EvidenceLedger(
-		speculativeConfig().prediction.actionEvidenceCapacity,
-		speculativeConfig().prediction.actionEvidenceMinimum,
-	);
-	private readonly actionModels = new BoundedRecencyMap<string, string>(
-		speculativeConfig().prediction.actionModelEntries,
-	);
 	private readonly background = new PendingTasks();
 	private readonly pendingCandidates = new Map<number, Map<string, CandidateRecord>>();
 	private active?: TurnState;
@@ -527,7 +394,6 @@ export class SelfSpeculationCoordinator {
 		number
 	>;
 	private lastVerification?: SelfSpeculationVerificationOutcome;
-	private totalForkLogprob = 0;
 	private lastFailure?: string;
 	private lastResolvedActorProfile?: string;
 	private lastProfileResolutionSource?: string;
@@ -535,23 +401,12 @@ export class SelfSpeculationCoordinator {
 		this.settings = options.settings;
 		this.fetch = options.fetch ?? globalThis.fetch;
 		this.requestID = options.requestID ?? randomUUID;
-		this.actorForkPlanSource =
-			options.actorForkPlanSource ??
-			createActorForkPlanSource(() => {
-				const settings = this.active?.settings ?? this.settings();
-				return {
-					maxAttempts: settings.forkMaxAttempts,
-					initialStreamUpdates: settings.forkInitialStreamUpdates,
-					retryStreamUpdates: settings.forkRetryStreamUpdates,
-				};
-			});
+		this.actorForkPlanSource = options.actorForkPlanSource ?? createActorForkPlanSource();
 		this.draftFork = options.draftFork;
 	}
 	startTurn(turnID: string, model: Model<Api>, context: Context, decisionSequence: number): void {
 		this.closeActive(true);
 		const settings = this.settings();
-		const modelKey = JSON.stringify([model.provider, model.api, model.id]);
-		this.actionModels.set(turnID, modelKey);
 		if (!settings.enabled || !isSafeCount(decisionSequence, 1)) {
 			this.pendingCandidates.clear();
 			this.latestStartedDecisionSequence = 0;
@@ -577,7 +432,6 @@ export class SelfSpeculationCoordinator {
 			agreedForkKeys: new Set(),
 			matchedForkKeys: new Set(),
 			reportedCandidates: new Map(),
-			modelKey,
 		};
 		this.actorForkPlanSource.startTurn(turnID);
 		if (settings.forkTransport !== "drafter" && !this.capabilities.has(controlPlaneKey(settings)))
@@ -593,12 +447,11 @@ export class SelfSpeculationCoordinator {
 		state.providerPayload = cloneSerializable(payload);
 		this.actorForkPlanSource.bindActorRequest(state.turnID);
 		this.scheduleFlush(state);
-		this.schedulePreStreamProbe(state);
 		// Only the runtime exposing the control plane accepts these fields; hosted APIs reject unknown ones.
 		return settings.forkTransport !== "drafter" &&
 			this.capabilities.get(controlPlaneKey(settings))?.provider !== false &&
 			originOf(state.model.baseUrl) === originOf(settings.endpoint)
-			? providerPayload(payload, settings, state.requestID, this.actorForkPlanSource.schedule)
+			? providerPayload(payload, settings, state.requestID)
 			: payload;
 	}
 	addCandidate(candidate: MaterializedSpeculativeCandidate<string>): void {
@@ -653,10 +506,6 @@ export class SelfSpeculationCoordinator {
 				});
 			for (const field of ["depth", "horizon"] as const)
 				existing[field] = Math.min(existing[field], finiteNumber(candidate[field]) ?? 0);
-			for (const field of ["conditionalProbability", "empiricalProbability"] as const) {
-				const supplied = finiteNumber(candidate[field]);
-				if (supplied !== undefined) existing[field] = Math.max(existing[field] ?? 0, supplied);
-			}
 			existing.lastDecision = Math.max(
 				existing.lastDecision,
 				candidate.lastDecision,
@@ -675,8 +524,6 @@ export class SelfSpeculationCoordinator {
 				depth: finiteNumber(candidate.depth) ?? 0,
 				horizon: finiteNumber(candidate.horizon) ?? 0,
 				lastDecision: candidate.lastDecision,
-				conditionalProbability: finiteNumber(candidate.conditionalProbability) ?? 0,
-				empiricalProbability: finiteNumber(candidate.empiricalProbability) ?? 0,
 			};
 			candidates.set(predictedAction.key, record);
 			return record;
@@ -694,22 +541,6 @@ export class SelfSpeculationCoordinator {
 	finishActorOutput(): void {
 		if (this.active) this.actorForkPlanSource.finishActorStream(this.active.turnID);
 	}
-	private schedulePreStreamProbe(state: TurnState): void {
-		const settings = state.settings;
-		if (
-			!settings.forkEnabled ||
-			settings.forkTransport !== "sidecar" ||
-			settings.forkInitialStreamUpdates !== 0 ||
-			!state.requestID ||
-			state.forkTask ||
-			this.active !== state
-		)
-			return;
-		if (this.capabilities.get(controlPlaneKey(settings))?.fork !== true) return;
-		queueMicrotask(() => {
-			if (this.active === state && !state.forkTask && state.requestID) this.scheduleActorProbe(state);
-		});
-	}
 	private scheduleActorProbe(state: TurnState, snapshot?: ActorProbeSnapshot): void {
 		if (
 			this.active !== state ||
@@ -722,7 +553,7 @@ export class SelfSpeculationCoordinator {
 		const settings = state.settings;
 		const served =
 			settings.forkTransport === "drafter" ? undefined : this.capabilities.get(controlPlaneKey(settings));
-		if (served?.fork === false || (served?.logprobs === false && requiresForkLogprobs(settings))) {
+		if (served?.fork === false) {
 			this.actorForkPlanSource.publish(state.turnID, []);
 			return;
 		}
@@ -873,20 +704,6 @@ export class SelfSpeculationCoordinator {
 		)
 			this.counters.forkActionAdoptions++;
 	}
-	/** Feed semantic prediction adoption into decoder ranking without touching token evidence. */
-	observePredictionSettlement(feedback: PredictionFeedback<string>): void {
-		const settlement = feedback.settlement;
-		if (settlement.observation !== "observed") return;
-		const model = this.actionModels.get(settlement.actorAction.turnID);
-		if (!model) return;
-		const { adopted } = predictionLearning(settlement, feedback.served);
-		if (adopted === undefined) return;
-		this.actionEvidence.observe(
-			{ model, tool: feedback.tool, source: settlement.prediction.source },
-			1,
-			adopted ? 1 : 0,
-		);
-	}
 	endTurn(): void {
 		this.closeActive(true);
 	}
@@ -917,8 +734,6 @@ export class SelfSpeculationCoordinator {
 		this.background.track(cleanup);
 	}
 	snapshot() {
-		const decoderEvidence = this.decoderEvidence.snapshot();
-		const actionEvidence = this.actionEvidence.snapshot();
 		const snapshot = {
 			...this.counters,
 			...(this.active?.requestID ? { actorRequestID: this.active.requestID } : {}),
@@ -936,16 +751,6 @@ export class SelfSpeculationCoordinator {
 					}
 				: {}),
 			...(this.lastVerification ? { lastVerification: this.lastVerification } : {}),
-			...(this.counters.forkLogprobTokens > 0
-				? {
-						forkMeanLogprob: this.totalForkLogprob / this.counters.forkLogprobTokens,
-					}
-				: {}),
-			decoderEvidenceContexts: decoderEvidence.contexts,
-			decoderVerificationSteps: decoderEvidence.observations,
-			actionEvidenceContexts: actionEvidence.contexts,
-			actionEvidenceObservations: actionEvidence.trials,
-			actionEvidenceAdoptions: actionEvidence.successes,
 			...(this.lastFailure ? { lastError: this.lastFailure } : {}),
 		};
 		return snapshot as Readonly<typeof snapshot>;
@@ -963,33 +768,9 @@ export class SelfSpeculationCoordinator {
 			this.counters.unresolvedDraftProposals += outcome.unresolvedProposals;
 			this.counters.unresolvedDraftTokens += outcome.unresolvedDraftTokens;
 			this.lastVerification = outcome;
-			this.observeVerificationEvidence(state, outcome);
 		} catch (error) {
 			this.counters.failures++;
 			this.lastFailure = errorMessage(error);
-		}
-	}
-	private observeVerificationEvidence(state: TurnState, outcome: SelfSpeculationVerificationOutcome): void {
-		for (const step of outcome.steps) {
-			const records = [...state.candidates.values()].filter((candidate) =>
-				step.candidateIDs.includes(candidate.id),
-			);
-			const tools = new Set(records.map((candidate) => candidate.tool));
-			for (const candidateID of step.candidateIDs)
-				for (const tool of state.reportedCandidates.get(candidateID)?.tools ?? []) tools.add(tool);
-			if (!tools.size) continue;
-			const sources = step.sources.length
-				? step.sources
-				: [...new Set(records.flatMap((candidate) => [...candidate.sources]))];
-			for (const tool of tools) {
-				for (const source of sources) {
-					this.decoderEvidence.observe(
-						decoderEvidenceContext(state, tool, source),
-						step.draftedTokens,
-						step.acceptedTokens,
-					);
-				}
-			}
 		}
 	}
 	async dispose(): Promise<void> {
@@ -1018,9 +799,7 @@ export class SelfSpeculationCoordinator {
 				settings.forkTransport === "drafter"
 					? state.candidates.values()
 					: [...state.candidates.values()].filter(hasExternalCandidateSource);
-			const candidates = rankedCandidates(eligible, (candidate) =>
-				this.candidateCalibration(state, candidate),
-			).slice(0, settings.maxCandidates);
+			const candidates = rankedCandidates(eligible).slice(0, settings.maxCandidates);
 			if (!candidates.length) continue;
 			const receipt = await this.post(
 				settings.candidatePath,
@@ -1031,28 +810,13 @@ export class SelfSpeculationCoordinator {
 					actor_profile: settings.actorProfile,
 					...(settings.draftFormat === "auto" ? {} : { format: settings.draftFormat }),
 					...(settings.draftBoundary === "auto" ? {} : { boundary: settings.draftBoundary }),
-					candidates: candidates.map(({ candidate, calibration }) =>
-						candidatePayload(candidate, calibration),
-					),
+					candidates: candidates.map(candidatePayload),
 				},
 				settings,
 			);
 			this.recordReceipt(receipt, state, false);
 			this.counters.candidateSubmissions++;
 		}
-	}
-	private candidateCalibration(state: TurnState, candidate: CandidateRecord): CandidateCalibration {
-		const decoderProbability = this.decoderEvidence.probability(
-			[...candidate.sources].map((source) => decoderEvidenceContext(state, candidate.tool, source)),
-		);
-		const actionProbability = this.actionEvidence.probability(
-			[...candidate.sources].map((source) => actionEvidenceContext(state, candidate.tool, source)),
-		);
-		return {
-			decoderProbability,
-			actionProbability,
-			jointProbability: decoderProbability * actionProbability,
-		};
 	}
 	private recordReceipt(receipt: unknown, state: TurnState, fork: boolean): ForkReceiptOutcome | undefined {
 		if (!isRecord(receipt)) return fork ? { committed: false, batches: [] } : undefined;
@@ -1091,45 +855,13 @@ export class SelfSpeculationCoordinator {
 			if (!sources.includes("self-speculation")) continue;
 			const forkObservation = record(candidate.fork);
 			this.counters.forkLatencyMs += nonNegativeFinite(forkObservation?.total_ms);
-			const logprobs = record(forkObservation?.logprobs);
-			const logprobTokens = nonNegativeCount(logprobs?.token_count);
-			const meanLogprob = finiteNumber(logprobs?.mean);
-			const scoreLogprobs = (entry: Readonly<Record<string, unknown>> | undefined) => {
-				const entryMean = finiteNumber(entry?.mean);
-				const entryToolProb = probability(record(entry?.tool_name)?.minimum_probability, undefined);
-				const entryMeanProb = entryMean !== undefined ? Math.exp(entryMean) : undefined;
-				return entryToolProb === undefined
-					? undefined
-					: entryMeanProb === undefined
-						? entryToolProb
-						: Math.sqrt(entryToolProb * entryMeanProb);
-			};
-			const minConfidence = state.settings.forkActionMinConfidence;
-			const confidence = scoreLogprobs(logprobs);
-			if (logprobTokens > 0 && meanLogprob !== undefined) {
-				this.totalForkLogprob += meanLogprob * logprobTokens;
-				this.counters.forkLogprobTokens += logprobTokens;
-			}
 			if (!rawCalls.length || calls.length !== rawCalls.length) continue;
-			let acceptedCalls = calls;
-			if (minConfidence > 0 && (confidence === undefined || confidence < minConfidence)) {
-				const perCall = array(logprobs?.per_call);
-				if (calls.length <= 1 || perCall.length !== calls.length) continue;
-				let prefixLength = 0;
-				for (let index = 0; index < calls.length; index++) {
-					const callConfidence = scoreLogprobs(record(perCall[index]));
-					if (callConfidence === undefined || callConfidence < minConfidence) break;
-					prefixLength = index + 1;
-				}
-				if (!prefixLength) continue;
-				acceptedCalls = calls.slice(0, prefixLength);
-			}
-			const fingerprint = stableStringify(acceptedCalls);
+			const fingerprint = stableStringify(calls);
 			if (actionBatches.has(fingerprint)) continue;
 			const batchID = sidecarActionBatchID(fingerprint);
 			actionBatches.set(fingerprint, {
 				id: batchID,
-				calls: acceptedCalls.map((call, index) => ({ id: `${index}:fork`, ...call })),
+				calls: calls.map((call, index) => ({ id: `${index}:fork`, ...call })),
 			});
 		}
 		if (!fork) return undefined;
@@ -1156,19 +888,16 @@ export class SelfSpeculationCoordinator {
 				const body = response.ok ? record(await response.json()) : undefined;
 				const declared = record(body?.capabilities);
 				if (declared) {
-					const negotiated: ControlPlaneCapabilities = {
+					this.capabilities.set(key, {
 						...Object.fromEntries(
-							(["fork", "candidates", "logprobs", "provider"] as const).map((name) => [
+							(["fork", "candidates", "provider"] as const).map((name) => [
 								name,
 								declared[name] === true,
 							]),
 						),
 						cachedContext: body?.cached_context === true,
 						prewarmedContext: body?.prewarmed_context === true,
-					};
-					this.capabilities.set(key, negotiated);
-					if (negotiated.fork === true && this.active && controlPlaneKey(this.active.settings) === key)
-						this.schedulePreStreamProbe(this.active);
+					});
 				}
 			})
 			.catch(() => undefined);
@@ -1220,7 +949,6 @@ function providerPayload(
 	payload: unknown,
 	settings: SelfSpeculationSettings,
 	requestID: string,
-	probeSchedule: ActorProbeSchedule,
 ): unknown {
 	if (!isRecord(payload)) return payload;
 	const identified = { ...payload, [settings.requestIDField]: requestID };
@@ -1235,12 +963,6 @@ function providerPayload(
 			fork_temperature: temperature,
 			fork_decoder: decoder,
 			...(forced_prefix === undefined ? {} : { fork_forced_prefix: forced_prefix }),
-			d2: {
-				confidence_metric: "minimum_tool_name_probability",
-				confidence_threshold: settings.forkActionMinConfidence,
-				max_attempts: probeSchedule.maxAttempts,
-				retry_token_step: probeSchedule.retryStreamUpdates,
-			},
 		},
 	};
 }
@@ -1251,7 +973,6 @@ function forkPayload(settings: SelfSpeculationSettings) {
 		temperature: settings.forkTemperature,
 		decoder: settings.forkDecoder,
 		...(settings.forkForcedPrefix === "auto" ? {} : { forced_prefix: settings.forkForcedPrefix }),
-		require_logprobs: requiresForkLogprobs(settings),
 		max_draft_tokens: settings.maxDraftTokens,
 		...(settings.forkMaxTokens > 0 ? { max_tokens: settings.forkMaxTokens } : {}),
 		...(settings.forkMaxCalls > 0 ? { max_calls: settings.forkMaxCalls } : {}),
@@ -1259,25 +980,17 @@ function forkPayload(settings: SelfSpeculationSettings) {
 		...(settings.draftBoundary === "auto" ? {} : { draft_boundary: settings.draftBoundary }),
 	};
 }
-function candidatePayload(
-	candidate: CandidateRecord,
-	calibration: CandidateCalibration,
-): Readonly<Record<string, unknown>> {
+function candidatePayload(candidate: CandidateRecord): Readonly<Record<string, unknown>> {
 	return {
 		id: candidate.id,
 		sources: [...candidate.sources].sort(),
 		provenance: candidate.provenance,
 		tool_call: { name: candidate.tool, arguments: candidate.input },
 		score: {
-			decoder_acceptance_probability: calibration.decoderProbability,
-			action_adoption_probability: calibration.actionProbability,
-			joint_speculation_probability: calibration.jointProbability,
 			depth: candidate.depth,
 			horizon: candidate.horizon,
 			expected_decision_sequence: candidate.targetDecision,
 			latest_decision_sequence: candidate.lastDecision,
-			conditional_probability: candidate.conditionalProbability,
-			empirical_probability: candidate.empiricalProbability,
 		},
 	};
 }
@@ -1285,23 +998,14 @@ function hasExternalCandidateSource(candidate: CandidateRecord): boolean {
 	for (const source of candidate.sources) if (source !== "self-speculation") return true;
 	return false;
 }
-function rankedCandidates(
-	candidates: Iterable<CandidateRecord>,
-	calibration: (candidate: CandidateRecord) => CandidateCalibration,
-) {
-	return [...candidates]
-		.map((candidate) => ({ candidate, calibration: calibration(candidate) }))
-		.sort(
-			(left, right) =>
-				left.candidate.horizon - right.candidate.horizon ||
-				right.candidate.sources.size - left.candidate.sources.size ||
-				right.calibration.jointProbability - left.calibration.jointProbability ||
-				right.calibration.decoderProbability - left.calibration.decoderProbability ||
-				right.candidate.conditionalProbability - left.candidate.conditionalProbability ||
-				right.candidate.empiricalProbability - left.candidate.empiricalProbability ||
-				left.candidate.depth - right.candidate.depth ||
-				left.candidate.sequence - right.candidate.sequence,
-		);
+function rankedCandidates(candidates: Iterable<CandidateRecord>) {
+	return [...candidates].sort(
+		(left, right) =>
+			left.horizon - right.horizon ||
+			right.sources.size - left.sources.size ||
+			left.depth - right.depth ||
+			left.sequence - right.sequence,
+	);
 }
 function contextPayload(context: Context) {
 	return {
@@ -1325,13 +1029,6 @@ function modelPayload(model: Model<Api>): Readonly<Record<string, unknown>> {
 	return { provider: model.provider, api: model.api, id: model.id };
 }
 const originOf = (value: string | undefined) => (URL.canParse(value ?? "") ? new URL(value!).origin : undefined);
-function decoderEvidenceContext(state: TurnState, tool: string, source: string) {
-	const { endpoint, actorProfile, draftFormat: format, draftBoundary: boundary } = state.settings;
-	return { model: state.modelKey, endpoint, actorProfile, format, boundary, tool, source };
-}
-function actionEvidenceContext(state: TurnState, tool: string, source: string) {
-	return { model: state.modelKey, tool, source };
-}
 function parseVerificationOutcome(
 	verification: Readonly<Record<string, unknown>>,
 	requestID: string,
@@ -1435,8 +1132,6 @@ export function httpPath(value: unknown, fallback: string): string {
 	const selected = nonEmptyString(value);
 	return selected && /^\/(?!\/)[^\s\\]*$/.test(selected) ? selected : fallback;
 }
-const requiresForkLogprobs = (s: SelfSpeculationSettings): boolean =>
-	s.requireLogprobs || ((s.forkTransport === "provider" || s.forkActionEnabled) && s.forkActionMinConfidence > 0);
 const nonEmptyString = (value: unknown): string | undefined =>
 	typeof value === "string" && value.trim() ? value.trim() : undefined;
 const array = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);

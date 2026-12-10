@@ -58,17 +58,12 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		draftBoundary: "auto",
 		forkEnabled: true,
 		forkActionEnabled: true,
-		forkActionMinConfidence: 0,
 		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
 		forkTemperature: 0,
-		forkMaxAttempts: 8,
 		forkMaxCalls: 1,
 		forkMaxTokens: 384,
-		forkInitialStreamUpdates: 16,
-		forkRetryStreamUpdates: 64,
 		forkDecoder: "auto",
 		forkForcedPrefix: "auto",
-		requireLogprobs: false,
 	},
 	pattern: {
 		enabled: false,
@@ -77,7 +72,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		beamWidth: 4,
 		maxPredictionDepth: 6,
 		maxFutureGap: 2,
-		minOccurrences: 2,
 		maxPatterns: 4096,
 	},
 	subcomputation: {
@@ -223,12 +217,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	},
 	prediction: {
 		sessions: 64,
-		calibrationWindow: 32,
-		decoderEvidenceCapacity: 4,
-		decoderEvidenceMinimum: 2,
-		actionEvidenceCapacity: 2,
-		actionEvidenceMinimum: 1,
-		actionModelEntries: 128,
 		maxValueCharacters: 4096,
 		maxValueItems: 256,
 	},
@@ -315,7 +303,7 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 			)
 				return fail(field);
 			if (field.endsWith("Ms") && value > 2147483647) return fail(field);
-			if (/(?:Probability|hotFraction|forkActionMinConfidence)$/.test(field) && value > 1)
+			if (field.endsWith("hotFraction") && value > 1)
 				return fail(field);
 		} else if (Array.isArray(expected)) {
 			if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || item.includes("\0")))

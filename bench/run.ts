@@ -297,17 +297,8 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 							...(input.selfSpeculationEndpoint ? { endpoint: input.selfSpeculationEndpoint } : {}),
 							...(input.selfSpeculationProfile ? { actorProfile: input.selfSpeculationProfile } : {}),
 							...(input.selfSpeculationTimeoutMs !== undefined ? { timeoutMs: input.selfSpeculationTimeoutMs } : {}),
-							...(input.selfSpeculationMinConfidence !== undefined
-								? { forkActionMinConfidence: input.selfSpeculationMinConfidence }
-								: {}),
 							...(input.selfSpeculationMaxDraftTokens !== undefined
 								? { maxDraftTokens: input.selfSpeculationMaxDraftTokens }
-								: {}),
-							...(input.selfSpeculationMaxAttempts !== undefined
-								? { forkMaxAttempts: input.selfSpeculationMaxAttempts }
-								: {}),
-							...(input.selfSpeculationRetryUpdates !== undefined
-								? { forkRetryStreamUpdates: input.selfSpeculationRetryUpdates }
 								: {}),
 						},
 					}

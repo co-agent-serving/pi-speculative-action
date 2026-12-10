@@ -31,6 +31,8 @@ export type ObservedProcessPath =
 	  } & StatObservation);
 export interface ExecutionObservation {
 	readonly streamMetadataObserved?: boolean;
+	/** True when any traced process attempted to connect to the host subcomputation channel. */
+	readonly controlledSocketUsed?: boolean;
 	readonly output?: readonly {
 		readonly fd: 1 | 2;
 		readonly data: Buffer;
@@ -1060,6 +1062,7 @@ export async function observeExecution(
 		else external.add(name);
 	};
 	const controls = new Set([options.controlledSocket, options.dispatcherSocket].filter(Boolean));
+	let controlledSocketUsed = false;
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
 	for (const record of ordered) {
 		const { name, args, pid, result, anchors } = record;
@@ -1165,6 +1168,7 @@ export async function observeExecution(
 				if (key) privateChannels.add(key);
 			}
 		if (name === "connect" && record.addressFamily === 1 && record.socket?.startsWith("/")) {
+			if (options.controlledSocket && record.socket === options.controlledSocket) controlledSocketUsed = true;
 			if (ok && controls.has(record.socket) && channel) {
 				privateChannels.add(channel);
 				continue;
@@ -1399,6 +1403,7 @@ export async function observeExecution(
 		tracedProcesses: selected.size,
 		incompleteReasons: [...incomplete].sort(),
 		streamMetadataObserved,
+		...(controlledSocketUsed ? { controlledSocketUsed: true } : {}),
 		...(options.captureOutput ? { output } : {}),
 		...(diagnostics.size ? { unsupportedSyscalls: [...diagnostics].sort() } : {}),
 		...(truncated ? { unsupportedSyscallsTruncated: true } : {}),

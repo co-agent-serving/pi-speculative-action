@@ -1635,8 +1635,7 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	maxSettledFileBytes: 16 * 1024 * 1024,
 	maxSettledBaselineEntries: 16384,
 	maxStagedLiveOverlays: 3,
-	atimeShieldMaxFiles: 64,
-	atimeShieldMaxTotalBytes: 4 * 1024 * 1024,
+	atimeShieldMaxTotalBytes: 16 * 1024 * 1024,
 	atimeShieldMaxFileBytes: 1024 * 1024,
 	abortCheckIntervalMask: 63,
 	syncYieldIntervalMask: 1023,
@@ -4267,11 +4266,7 @@ async function prepareLiveOverlayAtimeShield(
 	let totalBytes = 0;
 	for (const entry of candidates) {
 		const size = Number(entry[1].size);
-		if (
-			selected.length >= WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxFiles ||
-			totalBytes + size > WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxTotalBytes
-		)
-			continue;
+		if (totalBytes + size > WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxTotalBytes) continue;
 		selected.push(entry);
 		totalBytes += size;
 	}
@@ -4291,46 +4286,61 @@ async function prepareLiveOverlayAtimeShield(
 			createdDirs.add(ancestor);
 		}
 	};
-	for (const [resource, stat] of selected) {
-		signal?.throwIfAborted();
-		let bytes: Uint8Array | undefined;
-		let effectiveStat = stat;
-		const cached = capturedFiles.get(resource);
-		if (cached) {
-			const liveStat = await lstat(path.join(sourceRoot, resource), { bigint: true }).catch(() => undefined);
-			if (liveStat && sameFilesystemIdentity(stat, liveStat)) {
-				if (liveStat.atimeNs > liveStat.mtimeNs && liveStat.atimeNs > liveStat.ctimeNs) continue;
-				effectiveStat = liveStat;
-			}
-			bytes = await readContent(cached.content).catch(() => undefined);
-		} else {
-			let handle: FileHandle | undefined;
-			try {
-				handle = await open(
-					path.join(sourceRoot, resource),
-					fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | LINUX_O_NOATIME,
-				);
-				const openedStat = await handle.stat({ bigint: true });
-				if (sameFilesystemIdentity(stat, openedStat)) {
-					if (openedStat.atimeNs > openedStat.mtimeNs && openedStat.atimeNs > openedStat.ctimeNs) continue;
-					effectiveStat = openedStat;
-					bytes = await handle.readFile();
+	const prepared = await mapFilesystem(
+		selected,
+		async ([resource, stat]) => {
+			signal?.throwIfAborted();
+			let bytes: Uint8Array | undefined;
+			let effectiveStat = stat;
+			const cached = capturedFiles.get(resource);
+			if (cached) {
+				const liveStat = await lstat(path.join(sourceRoot, resource), { bigint: true }).catch(() => undefined);
+				if (liveStat && sameFilesystemIdentity(stat, liveStat)) {
+					if (liveStat.atimeNs > liveStat.mtimeNs && liveStat.atimeNs > liveStat.ctimeNs) return undefined;
+					effectiveStat = liveStat;
 				}
-			} catch {
-				// Non-owned or concurrently modified files stay unshielded rather than bumping host atime.
-			} finally {
-				await handle?.close().catch(() => undefined);
+				bytes = await readContent(cached.content).catch(() => undefined);
+			} else {
+				let handle: FileHandle | undefined;
+				try {
+					handle = await open(
+						path.join(sourceRoot, resource),
+						fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | LINUX_O_NOATIME,
+					);
+					const openedStat = await handle.stat({ bigint: true });
+					if (sameFilesystemIdentity(stat, openedStat)) {
+						if (openedStat.atimeNs > openedStat.mtimeNs && openedStat.atimeNs > openedStat.ctimeNs)
+							return undefined;
+						effectiveStat = openedStat;
+						bytes = await handle.readFile();
+					}
+				} catch {
+					// Non-owned or concurrently modified files stay unshielded rather than bumping host atime.
+				} finally {
+					await handle?.close().catch(() => undefined);
+				}
 			}
-		}
-		if (!bytes) continue;
+			return bytes ? { resource, bytes, effectiveStat } : undefined;
+		},
+		signal,
+	);
+	const ready = prepared.filter((item): item is NonNullable<typeof item> => item !== undefined);
+	for (const { resource } of ready) {
 		const parent = path.dirname(resource);
 		await ensureDir(parent === "." ? "" : parent);
-		const target = path.join(shieldRoot, resource);
-		await writeFile(target, bytes, { mode: Number(effectiveStat.mode & POSIX_MODE_MASK) });
-		await chmod(target, Number(effectiveStat.mode & POSIX_MODE_MASK));
-		await utimes(target, Number(effectiveStat.atimeNs) / NS_PER_SECOND, Number(effectiveStat.mtimeNs) / NS_PER_SECOND);
-		shieldedPaths.add(resource);
 	}
+	await mapFilesystem(
+		ready,
+		async ({ resource, bytes, effectiveStat }) => {
+			const target = path.join(shieldRoot, resource);
+			const mode = Number(effectiveStat.mode & POSIX_MODE_MASK);
+			await writeFile(target, bytes, { mode });
+			await chmod(target, mode);
+			await utimes(target, Number(effectiveStat.atimeNs) / NS_PER_SECOND, Number(effectiveStat.mtimeNs) / NS_PER_SECOND);
+			shieldedPaths.add(resource);
+		},
+		signal,
+	);
 	if (!shieldedPaths.size) {
 		if (rootCreated) await rm(shieldRoot, { recursive: true, force: true }).catch(() => undefined);
 		return undefined;

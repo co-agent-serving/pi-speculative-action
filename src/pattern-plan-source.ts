@@ -293,7 +293,6 @@ export function createPatternPlanSource({
 				policy,
 				{
 					visitedPatternIDs: [group],
-					pathProbability: 1,
 					baseHorizon: 1,
 				},
 				turn.data.patternIdentities,

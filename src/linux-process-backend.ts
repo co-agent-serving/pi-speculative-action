@@ -113,6 +113,7 @@ import type {
 import { definedProcessEnvironment } from "./linux-process-world.ts";
 import type { Sha256Digest } from "./primitives.ts";
 import {
+	BoundedRecencyMap,
 	containsAnyFilesystemPath,
 	releaseOnce,
 	ignoreMissing,
@@ -568,6 +569,7 @@ export class LinuxProcessReuseBackend {
 	};
 	private nativeRetirement?: Promise<void>;
 	private readonly handoffs: ProcessHandoffRegistry<NativeProcessInvocation>;
+	private readonly unadoptableWeakKeys: BoundedRecencyMap<string, string>;
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly replayWorkspace: WorkspaceSandboxService;
@@ -589,6 +591,7 @@ export class LinuxProcessReuseBackend {
 			this.store,
 			Math.min(speculativeConfig().processReuse.maxCaptureBytes, this.store.limits.maxBytes),
 		);
+		this.unadoptableWeakKeys = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.configureHandoffs();
 		this.storage = this.configuration.bind({
 			configure: ({ maxEntries, maxBytes }) => {
@@ -597,6 +600,7 @@ export class LinuxProcessReuseBackend {
 			},
 			maintain: async (operation) => {
 				this.handoffs.clearCompleted();
+				this.unadoptableWeakKeys.clear();
 				const result = await (operation === "gc" ? this.store.gc() : this.store.clear());
 				return {
 					removedEntries: result.removedCertificates + result.removedInputVersions,
@@ -605,6 +609,18 @@ export class LinuxProcessReuseBackend {
 				};
 			},
 		});
+	}
+	clearUnadoptable(): void {
+		this.unadoptableWeakKeys.clear();
+	}
+	private recordUnadoptableTaint(weakKey: string, taints: readonly ProvenanceTaint[]): void {
+		const accepted = acceptedReplayTaints();
+		const blocking = taints.filter(
+			(taint) =>
+				(taint === "unsupported_syscall" || taint === "network" || taint === "ipc") &&
+				!accepted.includes(taint),
+		);
+		if (blocking.length) this.unadoptableWeakKeys.set(weakKey, `taint:${[...new Set(blocking)].join(",")}`);
 	}
 	private configureHandoffs() {
 		this.handoffs.configure(
@@ -1131,7 +1147,7 @@ export class LinuxProcessReuseBackend {
 						guardFilesystemSemanticsWithin: [options.sourceRoot],
 					});
 					if (canAdopt) obs = verifyProcessOutput(obs, output!.output);
-					return channel ? channel.observe(obs) : obs;
+					return channel && obs.controlledSocketUsed ? channel.observe(obs) : obs;
 				})();
 				const preparedCertificates: PreparedActorProcess[] = [];
 				if (snapshotTrace && recordedChildren.length && !request.signal?.aborted) {
@@ -1172,10 +1188,14 @@ export class LinuxProcessReuseBackend {
 									guardFilesystemSemanticsWithin: [options.sourceRoot],
 								});
 								if (observed.pids?.some((member) => replayed.has(member))) return undefined;
-								if (channel) observed = await channel.observe(observed);
+								if (channel && observed.controlledSocketUsed) observed = await channel.observe(observed);
 								if (!canPublishActorObservation(observed)) {
 									if (speculativeConfig().processReuse.persistCompletedCertificates)
 										this.setError(undefined, `actor_child_unpublished:${actorUnpublishedReasons(observed).join(",")}`, "tainted");
+									if (observed.taints.some((t) => t === "unsupported_syscall" || t === "network" || t === "ipc")) {
+										const child = typeof entry.prototype === "function" ? await entry.prototype() : entry.prototype;
+										if (child) this.recordUnadoptableTaint(processWeakKey(child), observed.taints);
+									}
 									return undefined;
 								}
 								const child = typeof entry.prototype === "function" ? await entry.prototype() : entry.prototype;
@@ -1220,7 +1240,7 @@ export class LinuxProcessReuseBackend {
 						for (const item of preparedCertificates) {
 							const journal: OrderedEffectEvent[] = [];
 							await this.appendOutputJournal(journal, item.observation.output ?? []);
-							await channel?.validate();
+							if (channel && item.observation.controlledSocketUsed) await channel.validate();
 							if (!item.validate()) continue;
 							const published = await this.publishCompletedCertificate(
 								{
@@ -1277,6 +1297,7 @@ export class LinuxProcessReuseBackend {
 		if (!speculativeConfig().processReuse.persistCompletedCertificates) return undefined;
 		const reasons = actorUnpublishedReasons(observation);
 		if (!observation.complete || reasons.length) {
+			this.recordUnadoptableTaint(processWeakKey(prototype), observation.taints);
 			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${reasons.join(",")}`, "tainted");
 			return undefined;
 		}
@@ -2284,6 +2305,8 @@ export class LinuxProcessReuseBackend {
 				}
 				if (acquired.kind !== "work") throw new Error("process work reservation failed");
 				this.add(session, outlet ? "wholeCommandMisses" : "misses");
+				const priorUnadoptable = this.unadoptableWeakKeys.get(weakKey);
+				if (priorUnadoptable && session.invocation) markSessionUnadoptable(session, priorUnadoptable);
 				try {
 					TimelineInterval.group(preparation, session);
 					recordProcessDependency(session, ownedDependency(preparation), domain?.pid);
@@ -2680,7 +2703,7 @@ export class LinuxProcessReuseBackend {
 							stage = "dependencies";
 							const sources = evidenceSources([...(own.descendants ?? []), ...proofOwners]);
 							const observed = [
-								channel ? await channel.observe(observation) : observation,
+								channel && observation.controlledSocketUsed ? await channel.observe(observation) : observation,
 								...sources.flatMap((child) => child.observation ?? []),
 							];
 							const external = await privateCommits(
@@ -2698,6 +2721,7 @@ export class LinuxProcessReuseBackend {
 								),
 							];
 							if (earlyBlockingTaints.length > 0) {
+								this.recordUnadoptableTaint(weakKey, earlyBlockingTaints);
 								if (session.invocation)
 									markSessionUnadoptable(session, `taint:${earlyBlockingTaints.join(",")}`);
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
@@ -2904,7 +2928,7 @@ export class LinuxProcessReuseBackend {
 										this.setError(session, detail);
 								}
 								stage = "certificate_publication";
-								await channel?.validate();
+								if (channel && observation.controlledSocketUsed) await channel.validate();
 								// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
 								const replayedDescendant =
 									Boolean(domain) &&
@@ -2915,6 +2939,7 @@ export class LinuxProcessReuseBackend {
 												child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain!.endpoints.includes(ep))),
 									) ?? false);
 								if (!replayedDescendant && transferable) {
+									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
 									const byteStreamSealed = this.byteStreamCertificate(input, true);
 									if (speculativeConfig().processReuse.persistCompletedCertificates)

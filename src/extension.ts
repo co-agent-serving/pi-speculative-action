@@ -112,7 +112,6 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 	"selfSpeculation.forkPath": "Actor probe path",
 	"selfSpeculation.clearPath": "Clear request path",
 	"selfSpeculation.capabilitiesPath": "Capabilities path",
-	"selfSpeculation.forkActionMinConfidence": "Minimum tool-name confidence",
 	"selfSpeculation.maxCandidates": "Candidates sent per Actor decision",
 	"selfSpeculation.maxDraftTokens": "Draft-token limit per candidate",
 	"selfSpeculation.actorProfile": "Actor tool-call Profile ('auto' to derive)",
@@ -120,14 +119,11 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 	"selfSpeculation.draftBoundary": "Target tool-call boundary override ('auto' to derive)",
 	"selfSpeculation.timeoutMs": "Control request timeout (ms)",
 	"selfSpeculation.forkTemperature": "Actor probe temperature",
-	"selfSpeculation.forkMaxAttempts": "Maximum probes per Actor decision",
-	"selfSpeculation.forkRetryStreamUpdates": "Stream updates between retries",
 	"selfSpeculation.forkDecoder": "Forked tool-call decoder",
 	"selfSpeculation.forkForcedPrefix": "Forced tool-call prefix override ('auto' to derive)",
 	"selfSpeculation.apiKeyEnv": "Authentication token environment variable name (not the token)",
 	"patternAware.maxContextLength": "Previous actions used as context",
 	"patternAware.maxFutureGap": "Maximum skipped Actor decisions",
-	"patternAware.minOccurrences": "Uses required before learning a pattern",
 	"patternAware.maxPatterns": "Stored pattern limit",
 	"patternAware.beamWidth": "Alternatives retained per tool",
 	"patternAware.maxPredictionDepth": "Maximum predicted tool steps",
@@ -135,7 +131,6 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 	"selfSpeculation.enabled": "Verify predicted calls during Actor decoding",
 	"selfSpeculation.forkEnabled": "Actor probe prediction",
 	"selfSpeculation.forkActionEnabled": "Use forked calls for tool pre-execution",
-	"selfSpeculation.requireLogprobs": "Require token probabilities",
 	"selfSpeculation.forkTransport": "Integration",
 	"patternAware.enabled": "Pattern predictions (learning stays active)",
 	"patternAware.multiStepEnabled": "Predict follow-up tool steps",
@@ -214,9 +209,9 @@ export function formatSpeculativeActionStatus(input: {
 		`Model Drafter policy: ${settings.drafterMaxDepth} out-of-order follow-up batches; ${settings.drafterDeterministicCandidates} temperature-0 candidates; sampling ${formatNumber(settings.drafterTemperatureMin)}-${formatNumber(settings.drafterTemperatureMax)}`,
 		`Speculative resource units per session: ${settings.maxConcurrentActions}`,
 		`Storage policy: ${settings.resourceCacheMaxEntries} live results/${formatBytes(settings.resourceCacheMaxBytes)}; ${settings.executionStoreMaxEntries} reusable commands/${formatBytes(settings.executionStoreMaxBytes)}`,
-		`Pattern predictions: ${onOff(settings.patternAware.enabled)}; learning active; follow-up steps: ${onOff(settings.patternAware.multiStepEnabled)} (alternatives/tool ${settings.patternAware.beamWidth}, depth ${settings.patternAware.maxPredictionDepth}, learn after ${settings.patternAware.minOccurrences}, gap ${settings.patternAware.maxFutureGap})`,
+		`Pattern predictions: ${onOff(settings.patternAware.enabled)}; learning active; follow-up steps: ${onOff(settings.patternAware.multiStepEnabled)} (alternatives/tool ${settings.patternAware.beamWidth}, depth ${settings.patternAware.maxPredictionDepth}, gap ${settings.patternAware.maxFutureGap})`,
 
-		`Actor probe: ${self.enabled && self.forkEnabled ? `On (${self.forkTransport})` : "Off"}; target verification ${onOff(self.enabled)}; early tool execution ${self.enabled && self.forkTransport !== "provider" && self.forkEnabled && self.forkActionEnabled ? (self.forkTransport === "drafter" ? "On (Drafter)" : `On (tool-name confidence ≥${formatPercent(self.forkActionMinConfidence)})`) : "Off"}; ${self.maxCandidates} candidates × ${self.maxDraftTokens} draft tokens; Actor Profile=${self.actorProfile}; ${self.draftFormat} (${self.draftBoundary === "auto" ? "automatic" : self.draftBoundary} boundary); ${self.forkTransport === "sidecar" ? self.endpoint : FORK_TRANSPORT_LABELS[self.forkTransport]}`,
+		`Actor probe: ${self.enabled && self.forkEnabled ? `On (${self.forkTransport})` : "Off"}; target verification ${onOff(self.enabled)}; early tool execution ${self.enabled && self.forkTransport !== "provider" && self.forkEnabled && self.forkActionEnabled ? (self.forkTransport === "drafter" ? "On (Drafter)" : "On") : "Off"}; ${self.maxCandidates} candidates × ${self.maxDraftTokens} draft tokens; Actor Profile=${self.actorProfile}; ${self.draftFormat} (${self.draftBoundary === "auto" ? "automatic" : self.draftBoundary} boundary); ${self.forkTransport === "sidecar" ? self.endpoint : FORK_TRANSPORT_LABELS[self.forkTransport]}`,
 		`Execution routing: admitted providers ${onOff(settings.executionRouting.primary)}; local routes ${onOff(settings.executionRouting.nativeFallback)}; Actor always available`,
 		`Search execution: ${searchExecutionLabel(settings.searchExecution)}`,
 		`Tool calls reused: ${formatRatio(metrics.speculativeHits, metrics.actorActions)}; ${metrics.exactReuseHits} exact, ${metrics.inputReuseHits} inputs`,
@@ -673,7 +668,6 @@ async function installController(
 		candidate_materialized: (candidate) => selfSpeculation.addCandidate(candidate),
 		actor_materialized: ({ action }) => selfSpeculation.observeActorAction(action),
 		actor_settled: ({ settlement }) => selfSpeculation.observeActorSettlement(settlement),
-		prediction_settled: (feedback) => selfSpeculation.observePredictionSettlement(feedback),
 	});
 	const refreshExecutionDiagnostics = (refresh = false): Promise<void> =>
 		lifecycle.admit(async () => {
@@ -1235,7 +1229,7 @@ function formatSelfSpeculationStatus(bridge: SelfSpeculationCoordinatorSnapshot)
 		`${bridge.forkCandidates} fork candidates (${bridge.forkAgreements} source agreements, ${bridge.forkExactMatches} exact Actor matches)`,
 		`${bridge.submittedDraftTokens} draft tokens registered (${bridge.acceptedDraftTokens} acknowledged)`,
 		`${bridge.verifiedAcceptedDraftTokens}/${bridge.verifiedDraftTokens} target-verified accepted, ${bridge.verifiedRejectedDraftTokens} rejected, ${bridge.unresolvedDraftTokens} unresolved`,
-		`${formatDuration(bridge.forkLatencyMs)} fork latency${bridge.forkMeanLogprob === undefined ? "" : `, mean logprob ${formatNumber(bridge.forkMeanLogprob)}`}`,
+		`${formatDuration(bridge.forkLatencyMs)} fork latency`,
 		`${bridge.failures} failures${bridge.lastError ? `, last error: ${bridge.lastError}` : ""}`,
 	].join("; ");
 }
