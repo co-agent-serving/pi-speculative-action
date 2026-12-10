@@ -689,18 +689,6 @@ async function installController(
 			await recoverSpeculation(() => host.runtime.settingsChanged());
 			renderFooter();
 		});
-	const isUnboundedProcessTool = (toolName: string): boolean => {
-		const tool = turnTools.find((entry) => entry.name === toolName);
-		const requirements = tool
-			? agentTools.get(toolName) === tool
-				? PI_ACTION_SEMANTICS.requirements(toolName)
-				: sdkToolInvocation(tool, latestContext.cwd).semantics?.requirements
-			: PI_ACTION_SEMANTICS.requirements(toolName);
-		return Boolean(
-			requirements?.capabilities.includes("invocation.process") ||
-				requirements?.capabilities.includes("process.spawn"),
-		);
-	};
 	const controller = {
 		settings,
 		editableSettings: () => normalizeSpeculativeActionSettings(settingsStore.editable()),
@@ -823,8 +811,7 @@ async function installController(
 			signal?: AbortSignal,
 		) => {
 			const turnID = currentTurnID;
-			// Skip streaming previews for unbounded process spawns: their tiny head start cannot beat sandbox overhead.
-			if (!turnID || signal?.aborted || isUnboundedProcessTool(tool)) return;
+			if (!turnID || signal?.aborted) return;
 			void recoverSpeculation(() =>
 				host.previewActorCall({ turnID, id: callID, tool, args: input, tools: turnTools }, signal),
 			);

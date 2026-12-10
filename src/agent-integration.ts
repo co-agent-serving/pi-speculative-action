@@ -1772,7 +1772,25 @@ function assembleAgentExecutionHost(
 				)
 					p.prediction.onRefuted?.();
 			}
-			releaseUnmatchedUnbounded(finalizedActions, false);
+			// Pure read-only observation turns do not invalidate or contend with already-running speculative bash builds/tests;
+			// allow running unbounded predictions to survive 1 follow-up turn so cross-turn builds/tests can finish and be adopted.
+			if (
+				!finalizedActions.length ||
+				finalizedActions.some((action) => actionSemantics.effect(action) !== "observation")
+			) {
+				releaseUnmatchedUnbounded(finalizedActions, false);
+			} else {
+				for (const p of predictions.values()) {
+					if (
+						p.state.kind === "running" &&
+						p.lastDecision === decision &&
+						!p.after &&
+						p.identity.source !== "actor_preview" &&
+						actionSemantics.effect(p.key) === "unbounded"
+					)
+						p.lastDecision = decision + 1;
+				}
+			}
 		},
 		drafterBudgetSnapshot: drafterPlans.snapshot,
 		dispose: async () => {

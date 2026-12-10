@@ -340,18 +340,36 @@ async function startLinuxOverlayfs(
 	const close = (): Promise<void> =>
 		(closing ??= (async () => {
 			const failures: string[] = [];
-			const unmount = async (phase: string) => {
-				if (await mountedAsFuseOverlayfs(root))
+			const isBusyError = (error: unknown) => /device or resource busy|ebusy/i.test(errorMessage(error));
+			const unmount = async (phase: string, retryBusy: boolean) => {
+				const deadline = retryBusy ? performance.now() + speculativeConfig().filesystem.overlayExitMs : 0;
+				for (;;) {
+					if (!(await mountedAsFuseOverlayfs(root))) return true;
 					try {
 						await execText(fusermountBinary, ["-u", root]);
+						return true;
 					} catch (error) {
+						if (retryBusy && isBusyError(error) && performance.now() < deadline) {
+							await new Promise<void>((resolve) =>
+								setTimeout(resolve, speculativeConfig().filesystem.overlayPollMs),
+							);
+							continue;
+						}
+						if (retryBusy && isBusyError(error)) {
+							try {
+								await execText(fusermountBinary, ["-uz", root]);
+								return true;
+							} catch {
+								/* Fall through to report the original EBUSY failure. */
+							}
+						}
 						failures.push(`${phase}: ${errorMessage(error)}`);
 						return false;
 					}
-				return true;
+				}
 			};
 			try {
-				const normal = await unmount("normal unmount failed and required process termination");
+				const normal = await unmount("normal unmount failed and required process termination", true);
 				if (normal) {
 					// After fusermount unmounts, signal foreground fuse-overlayfs so clone_fd threads wake from fuse_dev_do_read immediately.
 					if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
@@ -360,7 +378,7 @@ async function startLinuxOverlayfs(
 					child.kill("SIGKILL");
 					if (!(await exited())) failures.push("FUSE process did not report closure after SIGKILL");
 				}
-				if (!normal) await unmount("post-termination unmount failed");
+				if (!normal) await unmount("post-termination unmount failed", true);
 				if (!(await waitForMountState(root, false, speculativeConfig().filesystem.overlayExitMs)))
 					throw failure(["remained mounted after process shutdown", ...failures].join("; "));
 				if (failures.length) onDegraded?.(failures.join("; "));
