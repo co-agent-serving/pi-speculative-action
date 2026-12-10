@@ -1637,14 +1637,22 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	maxStagedLiveOverlays: 3,
 	atimeShieldMaxTotalBytes: 16 * 1024 * 1024,
 	atimeShieldMaxFileBytes: 1024 * 1024,
+	maxAtimeShieldLayers: 4,
 	abortCheckIntervalMask: 63,
 	syncYieldIntervalMask: 1023,
 	syncMaterializeDirectMaxBytes: 524288,
 	syncMaterializeAsyncChunkMaxBytes: 65536,
 });
-interface SharedLiveOverlayAtimeShield {
-	readonly root: string;
+interface ShieldedOverlayEntry {
+	readonly shieldStat: BigIntStats;
+	readonly isDir: boolean;
+}
+interface LiveOverlayAtimeShield {
+	readonly roots: readonly string[];
 	readonly paths: ReadonlySet<string>;
+	readonly entries: ReadonlyMap<string, ShieldedOverlayEntry>;
+}
+interface SharedLiveOverlayAtimeShield extends LiveOverlayAtimeShield {
 	retain(): (() => Promise<void>) | undefined;
 	releaseOwner(): Promise<void>;
 }
@@ -1657,6 +1665,7 @@ interface SourceBaselineEntry {
 	readonly original: ReadonlyMap<string, BigIntStats>;
 	liveOverlayCache?: LiveOverlayBaselineCache;
 	atimeShield?: Promise<SharedLiveOverlayAtimeShield | undefined>;
+	resolvedAtimeShield?: SharedLiveOverlayAtimeShield;
 	readonly baselineCursor?: ResourceVersionToken;
 	readonly pools: readonly ContentChunkPool[];
 	readonly release: () => Promise<void>;
@@ -2641,30 +2650,9 @@ export class WorkspaceSandboxService {
 						await removeOwnedTree(shieldRoot).catch(() => {});
 						return undefined;
 					}
-					let refs = 1;
-					let ownerReleased = false;
-					const drop = async () => {
-						if (--refs === 0) await removeOwnedTree(built.root).catch(() => {});
-					};
-					return {
-						root: built.root,
-						paths: built.paths,
-						retain: () => {
-							if (refs <= 0) return undefined;
-							refs++;
-							let released = false;
-							return async () => {
-								if (released) return;
-								released = true;
-								await drop();
-							};
-						},
-						releaseOwner: async () => {
-							if (ownerReleased) return;
-							ownerReleased = true;
-							await drop();
-						},
-					};
+					const shared = createSharedAtimeShield(built, () => removeOwnedTree(shieldRoot).catch(() => {}));
+					baseline.resolvedAtimeShield = shared;
+					return shared;
 				} catch {
 					await removeOwnedTree(shieldRoot).catch(() => {});
 					return undefined;
@@ -2694,7 +2682,7 @@ export class WorkspaceSandboxService {
 		const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) => removeOwnedTree(dir));
 		const processRoot = path.join(root, "process");
 		await mkdir(processRoot);
-		let atimeShield: { readonly root: string; readonly paths: ReadonlySet<string> } | undefined;
+		let atimeShield: LiveOverlayAtimeShield | undefined;
 		if (input.baseline) {
 			const shared = await this.sharedAtimeShield(sourceRoot, input.baseline, signal);
 			const releaseShield = shared?.retain();
@@ -2716,7 +2704,7 @@ export class WorkspaceSandboxService {
 		const overlay = leases.adopt(
 			await mountLinuxOverlayfs({
 				lowerRoot: sourceRoot,
-				extraLowerDirs: atimeShield ? [atimeShield.root] : undefined,
+				extraLowerDirs: atimeShield ? atimeShield.roots : undefined,
 				privateRoot: root,
 				options: overlayOpts,
 				capabilityRegistry: this.overlayfsCapabilities,
@@ -2742,9 +2730,10 @@ export class WorkspaceSandboxService {
 			sourceRoot,
 			overlay.root,
 			overlay.upperRoot,
+			overlayRootStat,
 			input.original,
 			signal,
-			atimeShield?.root,
+			atimeShield,
 		);
 		if (signal?.aborted) return undefined;
 		const rootSource = await lstat(sourceRoot, { bigint: true });
@@ -2939,18 +2928,24 @@ export class WorkspaceSandboxService {
 			readonly liveOverlayCache?: LiveOverlayBaselineCache;
 			readonly baselineCursor?: ResourceVersionToken;
 			readonly pools: readonly ContentChunkPool[];
+			readonly atimeShield?: SharedLiveOverlayAtimeShield;
 		},
 	): SourceBaselineEntry | undefined {
 		if (this.lifetime.sealed) {
 			if (entry.baselineCursor) void Promise.resolve(entry.baselineCursor.release()).catch(() => {});
+			if (entry.atimeShield) void entry.atimeShield.releaseOwner().catch(() => {});
 			return undefined;
 		}
 		this.invalidateStagedOverlays(watchKey);
 		const releases = entry.pools.map((pool) => pool.retain());
 		const priorCached = this.sourceBaselines.get(watchKey);
 		if (priorCached) void priorCached.release().catch(() => {});
+		const { atimeShield: initialShield, ...rest } = entry;
 		const stored: SourceBaselineEntry = {
-			...entry,
+			...rest,
+			...(initialShield
+				? { atimeShield: Promise.resolve(initialShield), resolvedAtimeShield: initialShield }
+				: {}),
 			release: async () => {
 				const shield = await stored.atimeShield?.catch(() => undefined);
 				await Promise.allSettled([
@@ -3042,7 +3037,9 @@ export class WorkspaceSandboxService {
 			let captured: WorkspaceCapturedVersions | undefined;
 			let original: ReadonlyMap<string, BigIntStats> | undefined;
 			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
+			let extendedShield: SharedLiveOverlayAtimeShield | undefined;
 			let capturedAtMs = Date.now();
+			try {
 			if (matchesConfig && typeof scan === "object") {
 				const refreshed = await withFilesystemReadView(undefined, (view) =>
 					refreshSourceBaseline(
@@ -3072,6 +3069,17 @@ export class WorkspaceSandboxService {
 					);
 					original = patched.original;
 					liveOverlayCache = patched.cache;
+					if (cached.resolvedAtimeShield) {
+						extendedShield = await extendSharedAtimeShield(
+							sourceRoot,
+							cached.resolvedAtimeShield,
+							refreshed.captured,
+							patched.original,
+							refreshed.changed,
+							refreshed.removed,
+							signal,
+						).catch(() => undefined);
+					}
 				}
 			}
 			if (!captured) {
@@ -3089,6 +3097,8 @@ export class WorkspaceSandboxService {
 			}
 			original ??= new Map([...captured.entries].map(([name, item]) => [name, item.captured.info]));
 			liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot);
+			const shieldToStore = extendedShield;
+			extendedShield = undefined;
 			this.storeSourceBaseline(watchKey, {
 				capturedAtMs,
 				maxTreeBytes: configured.maxTreeBytes,
@@ -3099,7 +3109,11 @@ export class WorkspaceSandboxService {
 				liveOverlayCache,
 				baselineCursor,
 				pools: [],
+				atimeShield: shieldToStore,
 			});
+			} finally {
+				if (extendedShield) await extendedShield.releaseOwner().catch(() => {});
+			}
 		})()
 			.catch(() => undefined)
 			.finally(() => {
@@ -3683,6 +3697,8 @@ export class WorkspaceSandboxService {
 			let captured: WorkspaceCapturedVersions | undefined;
 			let original: ReadonlyMap<string, BigIntStats> | undefined;
 			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
+			let extendedShield: SharedLiveOverlayAtimeShield | undefined;
+			leases.defer(() => (extendedShield ? extendedShield.releaseOwner().catch(() => {}) : undefined));
 			let sharedView: FilesystemReadView | undefined;
 			const cachedBaseline = !nextDirectories && reuseWatcher ? this.sourceBaselines.get(watchKey) : undefined;
 			let baselinePools: ContentChunkPool[] | undefined;
@@ -3764,7 +3780,21 @@ export class WorkspaceSandboxService {
 						refreshed.removed,
 					);
 					original = patched.original;
-					if (live) liveOverlayCache = patched.cache;
+					if (live) {
+						liveOverlayCache = patched.cache;
+						if (cachedBaseline.resolvedAtimeShield) {
+							extendedShield = await extendSharedAtimeShield(
+								sourceRoot,
+								cachedBaseline.resolvedAtimeShield,
+								refreshed.captured,
+								patched.original,
+								refreshed.changed,
+								refreshed.removed,
+								options.signal,
+							).catch(() => undefined);
+							options.signal?.throwIfAborted();
+						}
+					}
 					const retainedSet = new Set<ContentChunkPool>(cachedBaseline.pools);
 					if (refreshed.usedContents && contents && !contents.closed) retainedSet.add(contents);
 					if (settledBaseline && !settledBaseline.cache.pool.closed) retainedSet.add(settledBaseline.cache.pool);
@@ -3840,6 +3870,8 @@ export class WorkspaceSandboxService {
 			if (baselinePools && baselineCapturedAtMs !== undefined && !nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
 				const baselineCursor = nextBaselineCursor;
 				nextBaselineCursor = undefined;
+				const shieldToStore = extendedShield;
+				extendedShield = undefined;
 				activeBaseline = this.storeSourceBaseline(watchKey, {
 					capturedAtMs: baselineCapturedAtMs,
 					maxTreeBytes: configured.maxTreeBytes,
@@ -3850,6 +3882,7 @@ export class WorkspaceSandboxService {
 					liveOverlayCache,
 					baselineCursor,
 					pools: baselinePools,
+					atimeShield: shieldToStore,
 				});
 			}
 			finishBaselineRefresh();
@@ -4229,26 +4262,155 @@ async function captureSnapshotMetadata(sourceRoot: string, copiedRoot = sourceRo
 		return original;
 	});
 }
+function createSharedAtimeShield(
+	shield: LiveOverlayAtimeShield,
+	cleanup: () => Promise<void>,
+): SharedLiveOverlayAtimeShield {
+	let refs = 1;
+	let ownerReleased = false;
+	const drop = async () => {
+		if (--refs === 0) await cleanup();
+	};
+	return {
+		...shield,
+		retain: () => {
+			if (refs <= 0) return undefined;
+			refs++;
+			let released = false;
+			return async () => {
+				if (released) return;
+				released = true;
+				await drop();
+			};
+		},
+		releaseOwner: async () => {
+			if (ownerReleased) return;
+			ownerReleased = true;
+			await drop();
+		},
+	};
+}
+async function extendSharedAtimeShield(
+	sourceRoot: string,
+	prior: SharedLiveOverlayAtimeShield,
+	captured: WorkspaceCapturedVersions,
+	original: ReadonlyMap<string, BigIntStats>,
+	changed: Iterable<string>,
+	removed: Iterable<string>,
+	signal?: AbortSignal,
+): Promise<SharedLiveOverlayAtimeShield | undefined> {
+	if (!LINUX_O_NOATIME || prior.roots.length >= WORKSPACE_SANDBOX_CACHE_POLICY.maxAtimeShieldLayers) return undefined;
+	for (const rel of removed) if (prior.paths.has(rel)) return undefined;
+	const maxFileBytes = BigInt(WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxFileBytes);
+	const subset = new Set<string>();
+	const forcePaths = new Set<string>();
+	for (const rel of changed) {
+		if (!rel) continue;
+		const src = original.get(rel);
+		if (prior.paths.has(rel)) {
+			const prev = prior.entries.get(rel);
+			if (!src || !prev) return undefined;
+			if (prev.isDir) {
+				if (!src.isDirectory() || src.mode !== prev.shieldStat.mode) return undefined;
+				continue;
+			}
+			if (!src.isFile() || src.nlink !== 1n || src.size > maxFileBytes) return undefined;
+			subset.add(rel);
+			forcePaths.add(rel);
+		} else if (
+			src &&
+			src.isFile() &&
+			src.nlink === 1n &&
+			src.size <= maxFileBytes &&
+			!(src.atimeNs > src.mtimeNs && src.atimeNs > src.ctimeNs)
+		) {
+			subset.add(rel);
+		}
+	}
+	const releaseParent = prior.retain();
+	if (!releaseParent) return undefined;
+	if (!subset.size) {
+		return createSharedAtimeShield(
+			{ roots: prior.roots, paths: prior.paths, entries: prior.entries },
+			releaseParent,
+		);
+	}
+	const deltaRoot = await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-shield-"));
+	try {
+		const built = await prepareLiveOverlayAtimeShield(
+			sourceRoot,
+			deltaRoot,
+			original,
+			captured.files,
+			signal,
+			subset,
+			forcePaths,
+		);
+		if (!built) {
+			await removeOwnedTree(deltaRoot).catch(() => {});
+			if (forcePaths.size) {
+				await releaseParent().catch(() => {});
+				return undefined;
+			}
+			return createSharedAtimeShield(
+				{ roots: prior.roots, paths: prior.paths, entries: prior.entries },
+				releaseParent,
+			);
+		}
+		for (const rel of forcePaths) {
+			if (!built.paths.has(rel)) {
+				await removeOwnedTree(deltaRoot).catch(() => {});
+				await releaseParent().catch(() => {});
+				return undefined;
+			}
+		}
+		const mergedPaths = new Set<string>(prior.paths);
+		const mergedEntries = new Map<string, ShieldedOverlayEntry>(prior.entries);
+		for (const p of built.paths) mergedPaths.add(p);
+		for (const [k, v] of built.entries) mergedEntries.set(k, v);
+		return createSharedAtimeShield(
+			{ roots: [...built.roots, ...prior.roots], paths: mergedPaths, entries: mergedEntries },
+			async () => {
+				await Promise.allSettled([removeOwnedTree(deltaRoot), releaseParent()]);
+			},
+		);
+	} catch {
+		await removeOwnedTree(deltaRoot).catch(() => {});
+		await releaseParent().catch(() => {});
+		return undefined;
+	}
+}
 async function prepareLiveOverlayAtimeShield(
 	sourceRoot: string,
 	shieldRoot: string,
 	original: ReadonlyMap<string, BigIntStats>,
 	capturedFiles: ReadonlyMap<string, FileContentVersion | undefined>,
 	signal?: AbortSignal,
-): Promise<{ readonly root: string; readonly paths: ReadonlySet<string> } | undefined> {
+	subset?: ReadonlySet<string>,
+	forcePaths?: ReadonlySet<string>,
+): Promise<LiveOverlayAtimeShield | undefined> {
 	if (!LINUX_O_NOATIME) return undefined;
 	const candidates: [string, BigIntStats][] = [];
 	const maxFileBytes = BigInt(WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxFileBytes);
-	for (const [resource, stat] of original) {
+	const consider = (resource: string, stat: BigIntStats) => {
+		const forced = forcePaths?.has(resource) === true;
 		if (
 			!resource ||
 			!stat.isFile() ||
 			stat.nlink !== 1n ||
 			stat.size > maxFileBytes ||
-			(stat.atimeNs > stat.mtimeNs && stat.atimeNs > stat.ctimeNs)
+			(!forced && stat.atimeNs > stat.mtimeNs && stat.atimeNs > stat.ctimeNs)
 		)
-			continue;
+			return;
 		candidates.push([resource, stat]);
+	};
+	if (subset) {
+		for (const resource of subset) {
+			const stat = original.get(resource);
+			if (stat) consider(resource, stat);
+		}
+	} else {
+		for (const [resource, stat] of original) consider(resource, stat);
 	}
 	if (!candidates.length) return undefined;
 	candidates.sort(([, left], [, right]) =>
@@ -4273,6 +4435,7 @@ async function prepareLiveOverlayAtimeShield(
 	if (!selected.length) return undefined;
 	const createdDirs = new Set<string>();
 	const shieldedPaths = new Set<string>();
+	const shieldedEntries = new Map<string, ShieldedOverlayEntry>();
 	let rootCreated = false;
 	const ensureDir = async (relDir: string) => {
 		if (!rootCreated) {
@@ -4290,13 +4453,14 @@ async function prepareLiveOverlayAtimeShield(
 		selected,
 		async ([resource, stat]) => {
 			signal?.throwIfAborted();
+			const forced = forcePaths?.has(resource) === true;
 			let bytes: Uint8Array | undefined;
 			let effectiveStat = stat;
 			const cached = capturedFiles.get(resource);
 			if (cached) {
 				const liveStat = await lstat(path.join(sourceRoot, resource), { bigint: true }).catch(() => undefined);
 				if (liveStat && sameFilesystemIdentity(stat, liveStat)) {
-					if (liveStat.atimeNs > liveStat.mtimeNs && liveStat.atimeNs > liveStat.ctimeNs) return undefined;
+					if (!forced && liveStat.atimeNs > liveStat.mtimeNs && liveStat.atimeNs > liveStat.ctimeNs) return undefined;
 					effectiveStat = liveStat;
 				}
 				bytes = await readContent(cached.content).catch(() => undefined);
@@ -4309,7 +4473,7 @@ async function prepareLiveOverlayAtimeShield(
 					);
 					const openedStat = await handle.stat({ bigint: true });
 					if (sameFilesystemIdentity(stat, openedStat)) {
-						if (openedStat.atimeNs > openedStat.mtimeNs && openedStat.atimeNs > openedStat.ctimeNs)
+						if (!forced && openedStat.atimeNs > openedStat.mtimeNs && openedStat.atimeNs > openedStat.ctimeNs)
 							return undefined;
 						effectiveStat = openedStat;
 						bytes = await handle.readFile();
@@ -4337,7 +4501,9 @@ async function prepareLiveOverlayAtimeShield(
 			await writeFile(target, bytes, { mode });
 			await chmod(target, mode);
 			await utimes(target, Number(effectiveStat.atimeNs) / NS_PER_SECOND, Number(effectiveStat.mtimeNs) / NS_PER_SECOND);
+			const shieldStat = lstatSync(target, { bigint: true });
 			shieldedPaths.add(resource);
+			shieldedEntries.set(resource, { shieldStat, isDir: false });
 		},
 		signal,
 	);
@@ -4355,8 +4521,10 @@ async function prepareLiveOverlayAtimeShield(
 		const target = path.join(shieldRoot, relDir);
 		await utimes(target, Number(effectiveDir.atimeNs) / NS_PER_SECOND, Number(effectiveDir.mtimeNs) / NS_PER_SECOND);
 		await chmod(target, Number(effectiveDir.mode & POSIX_MODE_MASK));
+		const shieldStat = lstatSync(target, { bigint: true });
+		shieldedEntries.set(relDir, { shieldStat, isDir: true });
 	}
-	return { root: shieldRoot, paths: shieldedPaths };
+	return { roots: [shieldRoot], paths: shieldedPaths, entries: shieldedEntries };
 }
 async function canSynthesizeLiveOverlay(
 	sandboxRoot: string,
@@ -4525,13 +4693,53 @@ function patchLiveOverlayCache(
 	}
 	return { original, cache: { modes, rowsByIno, digestTemplates } };
 }
+async function canSynthesizeShieldOverlay(
+	sourceRoot: string,
+	sandboxRoot: string,
+	overlayRootStat: BigIntStats,
+	original: ReadonlyMap<string, BigIntStats>,
+	entries: ReadonlyMap<string, ShieldedOverlayEntry>,
+): Promise<boolean> {
+	let sampleFile: [string, ShieldedOverlayEntry] | undefined;
+	let sampleDir: [string, ShieldedOverlayEntry] | undefined;
+	for (const [rel, entry] of entries) {
+		if (!original.has(rel)) continue;
+		if (!entry.isDir && !sampleFile) sampleFile = [rel, entry];
+		else if (entry.isDir && !sampleDir) sampleDir = [rel, entry];
+		if (sampleFile && sampleDir) break;
+	}
+	const matches = (probed: BigIntStats | undefined, s: BigIntStats, expectedNlink: bigint) =>
+		probed !== undefined &&
+		probed.dev === overlayRootStat.dev &&
+		probed.ino === s.ino &&
+		probed.mode === s.mode &&
+		probed.nlink === expectedNlink &&
+		probed.size === s.size &&
+		probed.ctimeNs === s.ctimeNs &&
+		probed.mtimeNs === s.mtimeNs &&
+		probed.atimeNs === s.atimeNs;
+	if (sampleFile) {
+		const probed = await lstat(path.join(sandboxRoot, sampleFile[0]), { bigint: true }).catch(() => undefined);
+		if (!matches(probed, sampleFile[1].shieldStat, sampleFile[1].shieldStat.nlink)) return false;
+	}
+	if (sampleDir) {
+		const [probed, liveSrc] = await Promise.all([
+			lstat(path.join(sandboxRoot, sampleDir[0]), { bigint: true }).catch(() => undefined),
+			lstat(path.join(sourceRoot, sampleDir[0]), { bigint: true }).catch(() => undefined),
+		]);
+		const src = liveSrc ?? original.get(sampleDir[0]);
+		if (!src || !matches(probed, sampleDir[1].shieldStat, src.nlink)) return false;
+	}
+	return true;
+}
 async function collectPreseededOverlayStats(
 	sourceRoot: string,
 	sandboxRoot: string,
 	upperRoot: string,
+	overlayRootStat: BigIntStats,
 	original: ReadonlyMap<string, BigIntStats>,
 	signal?: AbortSignal,
-	shieldRoot?: string,
+	shield?: LiveOverlayAtimeShield,
 ): Promise<
 	| {
 			readonly stats: ReadonlyMap<bigint, BigIntStats>;
@@ -4541,8 +4749,8 @@ async function collectPreseededOverlayStats(
 	| undefined
 > {
 	const topUpper = await readdir(upperRoot);
-	const topShield = shieldRoot ? await readdir(shieldRoot).catch(() => [] as string[]) : [];
-	if (!topUpper.length && !topShield.length) return undefined;
+	const hasShield = Boolean(shield && shield.entries.size > 0);
+	if (!topUpper.length && !hasShield) return undefined;
 	const bySourceIno = new Map<bigint, BigIntStats>();
 	const liveSourcesByIno = new Map<bigint, BigIntStats>();
 	const collectRoot = async (layerRoot: string, initial: readonly string[]) => {
@@ -4572,7 +4780,64 @@ async function collectPreseededOverlayStats(
 		}
 	};
 	if (topUpper.length) await collectRoot(upperRoot, topUpper);
-	if (shieldRoot && topShield.length) await collectRoot(shieldRoot, topShield);
+	if (shield && hasShield) {
+		const canSynth =
+			process.platform === "linux" &&
+			(await canSynthesizeShieldOverlay(sourceRoot, sandboxRoot, overlayRootStat, original, shield.entries));
+		if (canSynth) {
+			const dirsToPrime: string[] = [];
+			const localLstat = (target: string): BigIntStats | undefined => {
+				try {
+					return lstatSync(target, { bigint: true });
+				} catch {
+					return undefined;
+				}
+			};
+			let idx = 0;
+			for (const [rel, entry] of shield.entries) {
+				if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
+				if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+				if (!entry.isDir) continue;
+				const src = original.get(rel);
+				if (!src || bySourceIno.has(src.ino)) continue;
+				const curSrc = localLstat(path.join(sourceRoot, rel));
+				if (curSrc && !(curSrc.atimeNs > curSrc.mtimeNs && curSrc.atimeNs > curSrc.ctimeNs))
+					dirsToPrime.push(rel);
+			}
+			if (dirsToPrime.length) {
+				await mapFilesystem(
+					dirsToPrime,
+					(rel) => readdir(path.join(sandboxRoot, rel)).catch(() => undefined),
+					signal,
+				);
+			}
+			idx = 0;
+			for (const [rel, entry] of shield.entries) {
+				if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
+				if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+				const src = original.get(rel);
+				if (!src || bySourceIno.has(src.ino)) continue;
+				const curSrc = localLstat(path.join(sourceRoot, rel));
+				const effectiveSrc = curSrc && sameFilesystemIdentity(src, curSrc) ? curSrc : src;
+				const synthesized = Object.assign(
+					Object.create(Object.getPrototypeOf(entry.shieldStat)),
+					entry.shieldStat,
+					{
+						dev: overlayRootStat.dev,
+						blksize: overlayRootStat.blksize,
+						...(entry.isDir ? { nlink: effectiveSrc.nlink } : {}),
+					},
+				) as BigIntStats;
+				bySourceIno.set(src.ino, synthesized);
+				if (curSrc && sameFilesystemIdentity(src, curSrc)) liveSourcesByIno.set(src.ino, curSrc);
+			}
+		} else {
+			for (const shieldRoot of shield.roots) {
+				const topShield = await readdir(shieldRoot).catch(() => [] as string[]);
+				if (topShield.length) await collectRoot(shieldRoot, topShield);
+			}
+		}
+	}
 	return { stats: bySourceIno, sources: liveSourcesByIno, hasUpper: topUpper.length > 0 };
 }
 async function preserveLiveOverlayMetadata(

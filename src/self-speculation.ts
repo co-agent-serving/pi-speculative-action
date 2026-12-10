@@ -76,13 +76,33 @@ export class ActorForkPlanSource {
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
 				let count = 0;
 				const deliveries: Promise<void>[] = [];
+				const activeRuns = new Map<string, { readonly runID: string; done: boolean }>();
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
 					for (const batch of batches) {
 						deliveries.push((async () => {
+							const priorKeys = new Set(activeRuns.keys());
 							const issued = await Promise.all(batch.calls.map(call => turn.issue({
 								...call, source:"self-speculation", group:"self-speculation:"+turnID+":"+batch.id, feedback,
 							},{signal})));
-							count += issued.filter(Boolean).length;
+							const currentKeys = new Set<string>();
+							for (const item of issued) {
+								if (!item) continue;
+								count++;
+								currentKeys.add(item.key.key);
+								const tracked = { runID: item.run.runID, done: false };
+								activeRuns.set(item.key.key, tracked);
+								void item.run.completion.then(() => { tracked.done = true; }, () => { tracked.done = true; });
+							}
+							// Release still-running speculative work from earlier probes superseded by a newer reasoning snapshot;
+							// already-settled results remain in the session cache for reuse.
+							for (const key of priorKeys) {
+								if (currentKeys.has(key)) continue;
+								const prior = activeRuns.get(key);
+								if (prior && !prior.done) {
+									activeRuns.delete(key);
+									void turn.session.release(prior.runID);
+								}
+							}
 							void Promise.all(issued.map(async p => {
 								const result = await p?.run.completion;
 								return p && result?.status === "completed" ? {...p,output:result.output} : undefined;
