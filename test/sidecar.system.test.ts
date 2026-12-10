@@ -257,7 +257,7 @@ test.each(["resolve", "reject"])(
 	const cwd = await roots.create();
 	const settings = normalizeSelfSpeculationSettings({
 		enabled: true, endpoint: http.endpoint, forkTransport: "sidecar",
-		forkMaxAttempts: 4, forkInitialStreamUpdates: 1, forkRetryStreamUpdates: 2, forkBoundaryStreamUpdates: 1, forkActionMinConfidence: 0.85,
+		forkMaxAttempts: 4, forkInitialStreamUpdates: 1, forkRetryStreamUpdates: 2, forkActionMinConfidence: 0.85,
 	});
 	const coordinator = new SelfSpeculationCoordinator({ settings: () => settings, requestID: () => "req-c" });
 	const host = systemHost(cwd, [createReadTool(cwd)], { actorForkPlanSource: coordinator.actorForkPlanSource }, { selfSpeculation: settings });

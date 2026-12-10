@@ -62,8 +62,8 @@ const inputPartition = (resource: string, descendants = false) =>
 const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
 	minJoinWaitMs: 30,
-	// Break-even remaining-wait multiplier (~1 / (s - 1)) for an in-flight sandboxed command.
-	unseenHeadStartMultiplier: 1.5,
+	// Break-even remaining-wait multiplier (~1 / (s - 1)) for an in-flight sandboxed command (s ~= 1.33).
+	unseenHeadStartMultiplier: 3,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */

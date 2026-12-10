@@ -104,7 +104,6 @@ const { values } = parseArgs({
 		"self-speculation-max-draft-tokens": { type: "string" },
 		"self-speculation-max-attempts": { type: "string" },
 		"self-speculation-retry-updates": { type: "string" },
-		"self-speculation-boundary-updates": { type: "string" },
 		"replay-accepted-taints": { type: "string" },
 		"sandbox-driver": { type: "string" },
 		"prepare-observed-operations": { type: "boolean", default: false },
@@ -172,9 +171,6 @@ const options = {
 		: {}),
 	...(values["self-speculation-retry-updates"]
 		? { selfSpeculationRetryUpdates: numberOption("self-speculation-retry-updates") }
-		: {}),
-	...(values["self-speculation-boundary-updates"]
-		? { selfSpeculationBoundaryUpdates: numberOption("self-speculation-boundary-updates") }
 		: {}),
 	...(values["replay-accepted-taints"]
 		? {
@@ -312,9 +308,6 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 								: {}),
 							...(input.selfSpeculationRetryUpdates !== undefined
 								? { forkRetryStreamUpdates: input.selfSpeculationRetryUpdates }
-								: {}),
-							...(input.selfSpeculationBoundaryUpdates !== undefined
-								? { forkBoundaryStreamUpdates: input.selfSpeculationBoundaryUpdates }
 								: {}),
 						},
 					}

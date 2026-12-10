@@ -3532,6 +3532,12 @@ export class WorkspaceSandboxService {
 					const next = this.baselineWarmups.get(watchKey);
 					warmup = next && next !== warmup ? next : undefined;
 				}
+				if (
+					this.oversize?.root === sourceRoot &&
+					this.oversize !== prior &&
+					(await this.oversize.witness.exceeds(sourceRoot, configured.maxTreeBytes, configured.excludes))
+				)
+					throw this.oversize.witness;
 			}
 			let baselineRefreshResolve: (() => void) | undefined;
 			let baselineRefreshTask: Promise<void> | undefined;
@@ -3603,14 +3609,19 @@ export class WorkspaceSandboxService {
 								? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
 								: "unchanged";
 						} else {
+							registerBaselineRefresh();
 							baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
 						}
 					} else {
+						registerBaselineRefresh();
 						baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
 					}
 				} else {
+					registerBaselineRefresh();
 					baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
 				}
+			} else {
+				registerBaselineRefresh();
 			}
 			let nextBaselineCursor: ResourceVersionToken | undefined;
 			leases.defer(() => (nextBaselineCursor ? Promise.resolve(nextBaselineCursor.release()).catch(() => {}) : undefined));

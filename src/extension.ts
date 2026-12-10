@@ -122,7 +122,6 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 	"selfSpeculation.forkTemperature": "Actor probe temperature",
 	"selfSpeculation.forkMaxAttempts": "Maximum probes per Actor decision",
 	"selfSpeculation.forkRetryStreamUpdates": "Stream updates between retries",
-	"selfSpeculation.forkBoundaryStreamUpdates": "Stream updates before sentence-boundary retry",
 	"selfSpeculation.forkDecoder": "Forked tool-call decoder",
 	"selfSpeculation.forkForcedPrefix": "Forced tool-call prefix override ('auto' to derive)",
 	"selfSpeculation.apiKeyEnv": "Authentication token environment variable name (not the token)",

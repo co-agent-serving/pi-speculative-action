@@ -121,14 +121,11 @@ export interface ActorProbeSchedule {
 	readonly initialStreamUpdates?: number;
 	/** Non-empty Actor stream updates required between sidecar retries. */
 	readonly retryStreamUpdates: number;
-	/** Fewer updates suffice at a sentence end; a finished thought needs one. */
-	readonly boundaryStreamUpdates: number;
 }
 export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 	maxAttempts: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkMaxAttempts,
 	initialStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkInitialStreamUpdates,
 	retryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkRetryStreamUpdates,
-	boundaryStreamUpdates: DEFAULT_SPECULATIVE_CONFIG.selfSpeculation.forkBoundaryStreamUpdates,
 });
 const FORK_PROBING_POLICY = Object.freeze({
 	batchIdHashLength: 32,
@@ -154,8 +151,6 @@ interface PendingFork {
 	attempts: number;
 	lastProbeOutputChunks: number;
 	retryAt: number;
-	boundaryReady: boolean;
-	boundaryProbed: boolean;
 	stopped: boolean;
 }
 /** One turn-scoped Actor probe source, including result delivery and cancellation. */
@@ -248,8 +243,6 @@ export class ActorForkPlanSource {
 			attempts: 0,
 			lastProbeOutputChunks: 0,
 			retryAt: schedule.initialStreamUpdates ?? 1,
-			boundaryReady: false,
-			boundaryProbed: false,
 			stopped: false,
 		});
 	}
@@ -260,34 +253,20 @@ export class ActorForkPlanSource {
 	observeActorDelta(turnID: string, event: AssistantMessageEvent): ActorProbeSnapshot | undefined {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled" || pending.phase === "unbound" || pending.stopped) return undefined;
-		const retrySooner = (updates: number) => {
-			pending.retryAt = Math.min(pending.retryAt, pending.lastProbeOutputChunks + updates);
-		};
-		if (event.type === "thinking_end") {
-			// Never abort an in-flight fork on thinking_end: Actor is ~1 token from toolcall_start.
-			if (pending.phase === "ready" && pending.outputChunks > pending.lastProbeOutputChunks && !pending.boundaryProbed)
-				pending.boundaryReady = true;
-			retrySooner(pending.schedule.boundaryStreamUpdates);
-		} else if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
+		if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
 			return undefined;
-		else {
-			if (event.type === "text_delta") pending.content += event.delta;
-			else pending.reasoning += event.delta;
-			pending.generatedText += event.delta;
-			pending.outputChunks++;
-		}
+		if (event.type === "text_delta") pending.content += event.delta;
+		else pending.reasoning += event.delta;
+		pending.generatedText += event.delta;
+		pending.outputChunks++;
 		return this.claimProbe(pending);
-	}
-	canSettleOnStabilized(turnID: string): boolean {
-		const pending = this.pending.get(turnID);
-		return !pending || !pending.reasoning || pending.boundaryProbed;
 	}
 	finishProbe(turnID: string): boolean {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return true;
 		if (pending.phase === "probing") pending.phase = "ready";
 		if (pending.stopped) return true;
-		return pending.attempts >= pending.schedule.maxAttempts && (!pending.reasoning || pending.boundaryProbed);
+		return pending.attempts >= pending.schedule.maxAttempts;
 	}
 	stopProbing(turnID: string): void {
 		const pending = this.pending.get(turnID);
@@ -301,22 +280,11 @@ export class ActorForkPlanSource {
 	}
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
 		if (pending.phase !== "ready" || pending.stopped) return undefined;
-		const boundaryProbe =
-			pending.boundaryReady &&
-			!pending.boundaryProbed &&
-			pending.outputChunks > pending.lastProbeOutputChunks;
-		if (
-			!boundaryProbe &&
-			(pending.attempts >= pending.schedule.maxAttempts || pending.outputChunks < pending.retryAt)
-		)
+		if (pending.attempts >= pending.schedule.maxAttempts || pending.outputChunks < pending.retryAt)
 			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
 		pending.lastProbeOutputChunks = pending.outputChunks;
-		if (boundaryProbe) {
-			pending.boundaryReady = false;
-			pending.boundaryProbed = true;
-		}
 		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates;
 		pending.attempts++;
 		return {
@@ -579,7 +547,6 @@ export class SelfSpeculationCoordinator {
 					maxAttempts: settings.forkMaxAttempts,
 					initialStreamUpdates: settings.forkInitialStreamUpdates,
 					retryStreamUpdates: settings.forkRetryStreamUpdates,
-					boundaryStreamUpdates: settings.forkBoundaryStreamUpdates,
 				};
 			});
 		this.draftFork = options.draftFork;
@@ -825,9 +792,7 @@ export class SelfSpeculationCoordinator {
 				const batches = settings.forkActionEnabled ? (outcome?.batches ?? []) : [];
 				if (settings.forkActionEnabled && outcome?.committed && batches.length) {
 					const batchKey = batches.map((batch) => batch.id).join(",");
-					const stabilized =
-						state.lastCommittedBatchKey === batchKey &&
-						this.actorForkPlanSource.canSettleOnStabilized(state.turnID);
+					const stabilized = state.lastCommittedBatchKey === batchKey;
 					state.lastCommittedBatchKey = batchKey;
 					if (exhausted || stabilized) this.actorForkPlanSource.publish(state.turnID, batches);
 					else this.actorForkPlanSource.emit(state.turnID, batches);
