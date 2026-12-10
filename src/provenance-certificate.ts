@@ -53,6 +53,7 @@ export interface ExecPrototype {
 	readonly byteStreamContextDigest?: Sha256Digest;
 	readonly silentStderrContextDigest?: Sha256Digest;
 	readonly distinctObservedStderr?: true;
+	readonly observedOutputStreams?: true;
 	readonly silentStderr?: true;
 	readonly streamMetadataObserved?: boolean;
 	readonly environmentContract?: {
@@ -259,6 +260,7 @@ export function byteStreamPrototype(prototype: ExecPrototype): ExecPrototype | u
 		processContextDigest: context,
 		silentStderrContextDigest: undefined,
 		distinctObservedStderr: undefined,
+		observedOutputStreams: undefined,
 		silentStderr: undefined,
 		streamMetadataObserved: false,
 		// Every descriptor digest includes the entire context. Re-key stdin too;
@@ -287,6 +289,7 @@ export function silentStderrPrototype(prototype: ExecPrototype): ExecPrototype |
 		processContextDigest: context,
 		byteStreamContextDigest: undefined,
 		distinctObservedStderr: undefined,
+		observedOutputStreams: undefined,
 		streamMetadataObserved: false,
 		silentStderr: true,
 		inheritedFDs: prototype.inheritedFDs.map((descriptor) => ({
@@ -561,6 +564,8 @@ function normalizePrototype(input: ExecPrototype): ExecPrototype {
 		throw new Error("invalid silent-stderr context");
 	if (input.distinctObservedStderr !== undefined && input.distinctObservedStderr !== true)
 		throw new Error("invalid distinct stderr flag");
+	if (input.observedOutputStreams !== undefined && input.observedOutputStreams !== true)
+		throw new Error("invalid observed output streams flag");
 	if (input.silentStderr !== undefined && input.silentStderr !== true)
 		throw new Error("invalid silent-stderr flag");
 	if (input.streamMetadataObserved !== undefined && typeof input.streamMetadataObserved !== "boolean")
@@ -585,6 +590,7 @@ function normalizePrototype(input: ExecPrototype): ExecPrototype {
 		...(input.byteStreamContextDigest ? { byteStreamContextDigest: input.byteStreamContextDigest } : {}),
 		...(input.silentStderrContextDigest ? { silentStderrContextDigest: input.silentStderrContextDigest } : {}),
 		...(input.distinctObservedStderr === true ? { distinctObservedStderr: true as const } : {}),
+		...(input.observedOutputStreams === true ? { observedOutputStreams: true as const } : {}),
 		...(input.silentStderr === true ? { silentStderr: true as const } : {}),
 		...(input.streamMetadataObserved === false ? { streamMetadataObserved: false } : {}),
 		...(input.environmentContract
@@ -755,11 +761,16 @@ function normalizeResult(result: ProcessResultRecord, prototype: ExecPrototype):
 		.sort((left, right) => left.sequence - right.sequence);
 	if (prototype.streamMetadataObserved === false && result.streamMetadataObserved !== false)
 		throw new Error("stream projection lacks observed evidence");
-	if (
-		prototype.silentStderr === true &&
-		(result.streamMetadataObserved !== false || journal.some((event) => event.kind !== "output" || event.fd === 2))
-	)
-		throw new Error("silent-stderr projection lacks observed evidence");
+	if (prototype.silentStderr === true) {
+		const hasOutput = journal.some((event) => event.kind === "output");
+		const hasWorkspace = journal.some((event) => event.kind === "workspace");
+		if (
+			result.streamMetadataObserved !== false ||
+			journal.some((event) => event.kind === "output" && event.fd === 2) ||
+			(hasWorkspace && hasOutput)
+		)
+			throw new Error("silent-stderr projection lacks observed evidence");
+	}
 	const artifactSizes = new Map<Sha256Digest, number>();
 	for (let index = 0; index < journal.length; index++) {
 		const event = journal[index]!;

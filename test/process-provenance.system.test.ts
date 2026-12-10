@@ -164,6 +164,17 @@ linux.for((["none", "provenance"] as const).flatMap((actorObservationMode) => ([
 		expect(await b.run(`${command} | head -n 1`)).toBe("first\n");
 		expect(b.fixture.backend.actorMetrics().hits - before, b.fixture.backend.actorMetrics().lastError).toBe(mode === "bytes" ? 1 : 0);
 		if (mode === "bytes") expect(b.host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
+		if (mode === "bytes" && actorObservationMode === "provenance") {
+			await b.fixture.compile("silent-copy", {
+				code: `#include <fcntl.h>\n#include <unistd.h>\nint main(int c, char **v) {\n  if (c != 3) return 2;\n  int i = open(v[1], O_RDONLY), o = open(v[2], O_WRONLY|O_CREAT|O_TRUNC, 0600);\n  if (i < 0 || o < 0) return 3;\n  char b[64]; ssize_t n = read(i, b, sizeof(b));\n  return (n <= 0 || write(o, b, n) != n || close(i) || close(o)) ? 4 : 0;\n}`,
+			});
+			await b.host.preview("bash", { command: "./silent-copy input.txt copied.txt 2>&1 | cat; printf P" });
+			await b.host.ready(2);
+			const beforeSilentWrite = b.fixture.backend.actorMetrics().hits;
+			expect(await b.run("./silent-copy input.txt copied.txt 2>/dev/null; printf Q")).toBe("Q");
+			expect(b.fixture.backend.actorMetrics().hits - beforeSilentWrite, b.fixture.backend.actorMetrics().lastError).toBe(1);
+			expect(await readFile(path.join(b.fixture.workspace, "copied.txt"), "utf8")).toBe("first\nsecond\n");
+		}
 	},
 );
 

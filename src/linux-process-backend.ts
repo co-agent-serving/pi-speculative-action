@@ -140,6 +140,7 @@ import {
 	captureProcessScheduling,
 	forkedProcessScheduling,
 	hasDistinctObservedStderr,
+	hasObservedOutputStreams,
 	processLaunchOptions,
 	routedProcessIdentity,
 	silentStderrContextKey,
@@ -694,10 +695,13 @@ export class LinuxProcessReuseBackend {
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
 		allowByteStream = true,
 	) {
+		const silentAllOutput =
+			input.prototype.observedOutputStreams === true &&
+			input.result.journal.every((event) => event.kind !== "output");
 		const bytesOnly =
 			allowByteStream &&
 			input.result.streamMetadataObserved === false &&
-			input.result.journal.every((event) => event.kind === "output") &&
+			(silentAllOutput || input.result.journal.every((event) => event.kind === "output")) &&
 			byteStreamPrototype(input.prototype);
 		return bytesOnly ? sealProcessCertificate({ ...input, prototype: bytesOnly }) : undefined;
 	}
@@ -705,11 +709,16 @@ export class LinuxProcessReuseBackend {
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
 		allowByteStream = true,
 	) {
+		const silentAllOutput =
+			input.prototype.observedOutputStreams === true &&
+			input.result.journal.every((event) => event.kind !== "output");
+		const readOnlySilentStderr =
+			input.prototype.distinctObservedStderr === true &&
+			input.result.journal.every((event) => event.kind === "output" && event.fd === 1);
 		const silent =
 			allowByteStream &&
-			input.prototype.distinctObservedStderr === true &&
 			input.result.streamMetadataObserved === false &&
-			input.result.journal.every((event) => event.kind === "output" && event.fd === 1) &&
+			(silentAllOutput || readOnlySilentStderr) &&
 			silentStderrPrototype(input.prototype);
 		return silent ? sealProcessCertificate({ ...input, prototype: silent }) : undefined;
 	}
@@ -1210,6 +1219,45 @@ export class LinuxProcessReuseBackend {
 				})();
 				const preparedCertificates: PreparedActorProcess[] = [];
 				if (snapshotTrace && recordedChildren.length && !request.signal?.aborted) {
+					const stableDevices = speculativeConfig().processReuse.stableDevices;
+					const writesByPid = new Map<number, number>();
+					for (const write of snapshotTrace.writes) {
+						if (write.pid === undefined) continue;
+						const realWrite =
+							!write.paths?.length ||
+							write.paths.some(
+								(target) =>
+									!stableDevices.includes(target) &&
+									!/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target),
+							);
+						if (realWrite) writesByPid.set(write.pid, Math.max(writesByPid.get(write.pid) ?? -Infinity, write.at));
+					}
+					const subtreeUnpublishable = (
+						rootPid: number,
+						start: number,
+						rootEvents: readonly { readonly child?: number; readonly at: number }[],
+					): "replayed" | "writes" | undefined => {
+						if (replayed.has(rootPid)) return "replayed";
+						const startAt = rootEvents[start]?.at ?? -Infinity;
+						const rootWrite = writesByPid.get(rootPid);
+						if (rootWrite !== undefined && rootWrite >= startAt) return "writes";
+						const stack: number[] = [];
+						for (let i = start; i < rootEvents.length; i++) {
+							const child = rootEvents[i]!.child;
+							if (child !== undefined) stack.push(child);
+						}
+						const seen = new Set<number>([rootPid]);
+						while (stack.length) {
+							const pid = stack.pop()!;
+							if (seen.has(pid)) continue;
+							seen.add(pid);
+							if (replayed.has(pid)) return "replayed";
+							if (writesByPid.has(pid)) return "writes";
+							for (const rec of snapshotTrace.journal(pid) ?? [])
+								if (rec.child !== undefined) stack.push(rec.child);
+						}
+						return undefined;
+					};
 					const maxChildren = speculativeConfig().processReuse.learnedLaunches;
 					const publishCandidates =
 						recordedChildren.length > maxChildren
@@ -1236,6 +1284,12 @@ export class LinuxProcessReuseBackend {
 									events.slice(0, start).some((event) => event.name === "terminated")
 								)
 									return undefined;
+								const skipReason = subtreeUnpublishable(entry.pid, start, events);
+								if (skipReason) {
+									if (skipReason === "writes" && speculativeConfig().processReuse.persistCompletedCertificates)
+										this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
+									return undefined;
+								}
 								let observed = await observeExecution(finalTraceSource, entry.image.executable, entry.image.cwd, {
 									execution: { pid: entry.pid, start },
 									captureOutput: true,
@@ -3485,7 +3539,6 @@ export class LinuxProcessReuseBackend {
 				aliasKey,
 				silentStderrKey,
 				scope,
-				join: false,
 				signal: process.signal,
 				lookup: (live, excludedCertificates, artifacts) =>
 					this.planPrototype(prototype, projection, accepted, {
@@ -3670,6 +3723,7 @@ function bufferedProcessPrototype(
 	const streamKey = byteStreamContextKey(context);
 	const silentStderrKey = silentStderrContextKey(context);
 	const distinctStderr = hasDistinctObservedStderr(context);
+	const observedOutputs = hasObservedOutputStreams(context);
 	return createExecPrototype({
 		executablePath: projection.toLogical(snapshot.executable),
 		invocation: snapshot.invocation,
@@ -3682,6 +3736,7 @@ function bufferedProcessPrototype(
 		...(streamKey ? { byteStreamContextDigest: contextDigest(streamKey) } : {}),
 		...(silentStderrKey ? { silentStderrContextDigest: contextDigest(silentStderrKey) } : {}),
 		...(distinctStderr ? { distinctObservedStderr: true as const } : {}),
+		...(observedOutputs ? { observedOutputStreams: true as const } : {}),
 		stdin: { type: "closed", eof: true },
 		fileDescriptorTableComplete: true,
 		inheritedFDs: context.descriptorTypes.map((type, fd) => ({

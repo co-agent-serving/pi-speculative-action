@@ -484,3 +484,10 @@ export function hasDistinctObservedStderr(context) {
 	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
 	return Boolean(stdout && stderr && ["pipe", "socket"].includes(stderr.type) && stderr.alias !== stdout.alias);
 }
+/** True when both fd 1 and fd 2 are observed pipes/sockets (neither /dev/null), so zero output events prove zero writes to both streams. @param {Pick<ProcessExecutionContext, "key">} context */
+export function hasObservedOutputStreams(context) {
+	const semantic = JSON.parse(context.key);
+	const stdout = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 1);
+	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
+	return Boolean(stdout && stderr && ["pipe", "socket"].includes(stdout.type) && ["pipe", "socket"].includes(stderr.type));
+}
