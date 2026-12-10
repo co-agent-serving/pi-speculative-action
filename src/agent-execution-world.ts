@@ -868,8 +868,15 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 							(request.action.executionFingerprint === executionFingerprint ? version.root : undefined);
 						if (!owned || !execute || !root) return undefined;
 						if (
-							invocation.requiresCapturedContent &&
-							!versions.some((token) => token.view?.hasPreparedInputs || token.view?.hasCapturedFileContent)
+							invocation.canReconstruct &&
+							!invocation.canReconstruct(
+								{
+									hasPrepared: (binding, predicate) =>
+										versions.some((token) => token.view?.hasPrepared(binding, predicate)),
+									hasCapturedFileContent: versions.some((token) => token.view?.hasCapturedFileContent),
+								},
+								request.args,
+							)
 						)
 							return undefined;
 						await invocation.checkCaptureBudget?.(request);
@@ -1001,10 +1008,10 @@ export function bindResourceOperation(
 	native?: NonNullable<ToolInvocation["authoritative"]>,
 	completeObservation: boolean | "single_query" = false,
 	checkCaptureBudget?: ToolInvocation["checkCaptureBudget"],
-	requiresCapturedContent = false,
+	canReconstruct?: ToolInvocation["canReconstruct"],
 ): Pick<
 	ToolInvocation,
-	"authoritative" | "captureInputs" | "filesystem" | "filesystemRoot" | "checkCaptureBudget" | "requiresCapturedContent"
+	"authoritative" | "captureInputs" | "filesystem" | "filesystemRoot" | "checkCaptureBudget" | "canReconstruct"
 > {
 	type Capture = {
 		maxBytes: number;
@@ -1023,7 +1030,7 @@ export function bindResourceOperation(
 		filesystem: execute,
 		filesystemRoot: root,
 		checkCaptureBudget,
-		...(requiresCapturedContent ? { requiresCapturedContent: true } : {}),
+		...(canReconstruct ? { canReconstruct } : {}),
 		captureInputs: (action, maxBytes, callID, session) => {
 			if (active.has(callID) || !Number.isFinite(maxBytes) || maxBytes <= 0)
 				throw new Error("resource_snapshot_budget_invalid");

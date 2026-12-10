@@ -837,6 +837,15 @@ export class ResourceReadView {
 			[...entries.values()].some((entry) => entry.phase === "retained" && entry.destination.retained),
 		);
 	}
+	hasPrepared(binding: object, predicate?: (key: string) => boolean): boolean {
+		const identity = preparationBindings.get(binding)?.id ?? binding;
+		const entries = this.prepared?.bindings.get(identity);
+		if (!entries) return false;
+		for (const [key, entry] of entries) {
+			if (entry.phase === "retained" && entry.destination.retained && (!predicate || predicate(key))) return true;
+		}
+		return false;
+	}
 	get hasCapturedFileContent(): boolean {
 		for (const entry of this.entries.values()) {
 			if (entry.type === "file" && entry.content !== undefined) return true;

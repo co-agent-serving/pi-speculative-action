@@ -62,6 +62,8 @@ const inputPartition = (resource: string, descendants = false) =>
 const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
 	minJoinWaitMs: 30,
+	// Break-even remaining-wait multiplier (~1 / (s - 1)) for an in-flight sandboxed command.
+	unseenHeadStartMultiplier: 1.5,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -907,7 +909,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									maxWait,
 									Math.max(
 										effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : floorWait,
-										Math.round(headStartMs),
+										Math.round(headStartMs * JOIN_WAIT_POLICY.unseenHeadStartMultiplier),
 									),
 								);
 					joinController = new AbortController();

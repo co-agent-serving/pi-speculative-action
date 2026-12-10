@@ -551,8 +551,14 @@ export interface ToolInvocation {
 	readonly filesystemRoot?: string;
 	/** Decline a live-workspace capture before collecting evidence when its declared budget is exhausted. */
 	readonly checkCaptureBudget?: (request: { readonly args: unknown; readonly signal: AbortSignal }) => Promise<void>;
-	/** Skip cold snapshot reconstruction when the source snapshot holds neither file content nor prepared inputs. */
-	readonly requiresCapturedContent?: boolean;
+	/** Decide whether a sealed input snapshot holds reusable evidence worth reconstructing for this action. */
+	readonly canReconstruct?: (
+		inputs: {
+			readonly hasPrepared: (binding: object, predicate?: (key: string) => boolean) => boolean;
+			readonly hasCapturedFileContent: boolean;
+		},
+		args: unknown,
+	) => boolean;
 	/** Explicit selected Actor semantics; the host invokes this inside its original execution callback. */
 	readonly authoritative?: (
 		request: Parameters<NonNullable<ToolInvocation["filesystem"]>>[1],

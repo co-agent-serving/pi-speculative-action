@@ -264,16 +264,30 @@ export async function createClosedSearchProfile(cwd: string) {
 					return action && { ...action, input: asRecord(input)! };
 				},
 			},
-			...bindResourceOperation(
-				(view, request) => tool === "find"
-					? runCapturedFind(view, cwd, request.args, request.signal)
-					: runCapturedGrep(view, cwd, request.args as GrepInput, request.signal, engine!),
-				root,
-				tool === "grep" ? (request) => engine!.search(cwd, request.args as GrepInput, request.signal) : undefined,
-				"single_query",
-				tool === "grep" ? (request) => engine!.checkCaptureBudget(cwd, request.args as GrepInput, request.signal) : undefined,
-				tool === "grep",
-			),
+			...(tool === "grep"
+				? {
+						filesystem: (view: ToolFilesystemOperations, request: Parameters<NonNullable<ToolInvocation["filesystem"]>>[1]) =>
+							runCapturedGrep(view, cwd, request.args as GrepInput, request.signal, engine!),
+						filesystemRoot: root,
+						checkCaptureBudget: (request: { readonly args: unknown; readonly signal: AbortSignal }) =>
+							engine!.checkCaptureBudget(cwd, request.args as GrepInput, request.signal),
+						canReconstruct: (
+							inputs: { readonly hasPrepared: (binding: object, predicate?: (key: string) => boolean) => boolean },
+							args: unknown,
+						) => {
+							const query = args as GrepInput;
+							const suffix = `,${JSON.stringify([query.pattern, !!query.ignoreCase, !!query.literal]).slice(1)}`;
+							return inputs.hasPrepared(engine!.matchesBinding, (key) => key.endsWith(suffix));
+						},
+						authoritative: (request: Parameters<NonNullable<ToolInvocation["filesystem"]>>[1]) =>
+							engine!.search(cwd, request.args as GrepInput, request.signal),
+					}
+				: bindResourceOperation(
+						(view, request) => runCapturedFind(view, cwd, request.args, request.signal),
+						root,
+						undefined,
+						"single_query",
+					)),
 		});
 	}
 	return { profile, unavailable, invocations, dispose: async () => engine?.release() };
