@@ -493,6 +493,25 @@ export class TimelineInterval {
 			timeOrigin: computationTimeOrigin(computation),
 		};
 	}
+	/** Fast serialized-size upper bound without allocating intermediate node graphs. */
+	static estimateBytes(computation: TimelineInterval): number {
+		const NODE_BYTES = 240, SPAN_BYTES = 32, GROUP_BYTES = 48, INPUT_BYTES = 64;
+		const visited = new Set<TimelineInterval>();
+		const pending = [computation];
+		let bytes = INPUT_BYTES;
+		while (pending.length) {
+			const current = pending.pop()!;
+			if (visited.has(current)) continue;
+			visited.add(current);
+			const { spans, groups, inputs } = evidence(current);
+			bytes += NODE_BYTES + (spans?.length ?? 0) * SPAN_BYTES + (groups?.size ?? 0) * GROUP_BYTES + (inputs?.length ?? 0) * INPUT_BYTES;
+			for (let i = (inputs?.length ?? 0) - 1; i >= 0; i--) {
+				bytes += (inputs![i]!.shared?.length ?? 0) * SPAN_BYTES;
+				pending.push(inputs![i]!.computation);
+			}
+		}
+		return bytes;
+	}
 	/** Persist the complete immutable evidence used by recordCall, regardless of graph size. */
 	static serialize(computation: TimelineInterval): SerializedTimelineComputation | undefined {
 		const selected = new Map<

@@ -56,7 +56,6 @@ import {
 } from "./filesystem-evidence.ts";
 import {
 	containsFilesystemPath,
-	estimateStructuredBytes,
 	filesystemPathKey,
 	hasErrorCode,
 	isSafeCount,
@@ -1381,7 +1380,7 @@ export class ResourceReadView {
 							pending.computation = TimelineInterval.own(evaluation.computation);
 							TimelineInterval.group(pending.computation, owner);
 							pending.cancellation.signal.throwIfAborted();
-							computationBytes = estimateStructuredBytes(TimelineInterval.serialize(pending.computation));
+							computationBytes = TimelineInterval.estimateBytes(pending.computation);
 							shareable = !frame.foreignInputs && resource.cacheable !== false;
 							if (!shareable) updatePreparedSharing(pending, { kind: "settled", shareable: false });
 							else if (frame.collectProofs?.size) retainProofs(frame.collectProofs.values());

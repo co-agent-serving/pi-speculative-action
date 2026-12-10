@@ -501,18 +501,16 @@ export class PatternAwareStore {
 		seen.add(id);
 		const existing = this.rules.get(id);
 		const nonPathKeys = Object.fromEntries(Object.entries(target.input).filter(([k]) => k !== "path"));
+		const bareCoverage =
+			Object.keys(nonPathKeys).length > 0 &&
+			this.canCoverBarePath(target.tool, targetPath, target.input, target.schemaHash);
 		if (existing) {
 			existing.occurrences++;
 			existing.minGap = Math.min(existing.minGap, gap);
 			existing.maxGap = Math.max(existing.maxGap, gap);
-			// If extra slice arguments (e.g. offset/limit) vary across samples, fall back to bare resource coverage
-			// whenever action semantics confirms bare { path } covers the observed call's inputs.
-			const prevNonPath = Object.fromEntries(Object.entries(existing.inputTemplate).filter(([k]) => k !== "path"));
-			if (stableStringify(prevNonPath) !== stableStringify(nonPathKeys)) {
-				if (this.canCoverBarePath(target.tool, targetPath, target.input, target.schemaHash)) {
-					existing.inputTemplate = {};
-					existing.inputCoverage = true;
-				}
+			if (!existing.inputCoverage && bareCoverage) {
+				existing.inputTemplate = {};
+				existing.inputCoverage = true;
 			}
 			return;
 		}
@@ -525,8 +523,8 @@ export class PatternAwareStore {
 			...(target.schemaHash ? { schemaHash: target.schemaHash } : {}),
 			kind: "output_path",
 			pathSourceOffset: matchedOffset,
-			inputTemplate: nonPathKeys,
-			inputCoverage: false,
+			inputTemplate: bareCoverage ? {} : nonPathKeys,
+			inputCoverage: bareCoverage,
 			occurrences: 1,
 			minGap: gap,
 			maxGap: gap,

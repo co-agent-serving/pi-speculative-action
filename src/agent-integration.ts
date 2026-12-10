@@ -73,7 +73,6 @@ import { PythonImportStep } from "./python-compilation.ts";
 import { TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
 const PREPARED_OPERATION_POLICY = Object.freeze({
 	maxSlotsPerMutation: 2,
-	minPreferredExecutionMs: 50,
 	maxUnadoptedPasses: 2,
 });
 export interface DraftOptionsContext {
@@ -1366,15 +1365,10 @@ function assembleAgentExecutionHost(
 							!changed.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))))
 				)
 					return;
-				// Prefer recently observed non-trivial operations so active edit-test loops beat ancient cold builds.
-				const minPreferred = PREPARED_OPERATION_POLICY.minPreferredExecutionMs;
+				// Prefer higher-cost operations first so active test/build loops beat trivial reads.
 				const candidates = [...remembered.entries()]
 					.reverse()
-					.sort(([, left], [, right]) => {
-						const leftHeavy = (left.binding.executionMs ?? 0) >= minPreferred ? 1 : 0;
-						const rightHeavy = (right.binding.executionMs ?? 0) >= minPreferred ? 1 : 0;
-						return rightHeavy - leftHeavy;
-					})
+					.sort(([, left], [, right]) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0))
 					.filter(([id, { key, binding }]) => {
 						if (
 							excludeIds?.has(id) ||
@@ -1536,8 +1530,6 @@ function assembleAgentExecutionHost(
 					(p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target),
 				),
 			);
-		const now = performance.now();
-		const minHeadStartMs = speculativeConfig().runtime.exclusiveJoinWaitBaseMs;
 		let retainedUnmatched = allMatched ? 0 : 1;
 		for (const [id, p] of predictions.entries()) {
 			if (
@@ -1550,7 +1542,7 @@ function assembleAgentExecutionHost(
 				keep.some((target) => actionKeyMatch(p.key, target))
 			)
 				continue;
-			if (retainedUnmatched > 0 && now - p.startedAt >= minHeadStartMs) {
+			if (retainedUnmatched > 0) {
 				retainedUnmatched--;
 				continue;
 			}

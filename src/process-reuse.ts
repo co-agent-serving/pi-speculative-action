@@ -1072,8 +1072,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						},
 					};
 				}
-				// Each producer advances independently; join up to known execution duration (capped by maxWait) or head start.
-				const { exclusiveJoinWaitBaseMs, exclusiveJoinWaitMaxMs } = speculativeConfig().runtime;
+				// Each producer advances independently; apply empirical break-even check first, then known duration or configured ceiling.
+				const { exclusiveJoinWaitMaxMs } = speculativeConfig().runtime;
 				const elapsedMs = performance.now() - acquireStartedAt;
 				const nativeKnownMs = records.reduce((best, record) => Math.max(best, record.binding?.executionMs ?? 0), 0);
 				const specKnownMs = records.reduce(
@@ -1082,7 +1082,6 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				);
 				const knownMs = Math.max(nativeKnownMs, specKnownMs);
 				const budgetFor = (record: HandoffRecord) => {
-					if (exclusiveJoinWaitMaxMs <= 0) return undefined;
 					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
 					if (
 						!producer &&
@@ -1092,10 +1091,11 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						specKnownMs - headStartMs >= nativeKnownMs
 					)
 						return 0;
-					return Math.min(
-						exclusiveJoinWaitMaxMs,
-						Math.max(exclusiveJoinWaitBaseMs, Math.round(knownMs > 0 ? knownMs : headStartMs)),
-					);
+					if (knownMs > 0) {
+						const bound = Math.round(knownMs);
+						return exclusiveJoinWaitMaxMs > 0 ? Math.min(exclusiveJoinWaitMaxMs, bound) : bound;
+					}
+					return exclusiveJoinWaitMaxMs > 0 ? exclusiveJoinWaitMaxMs : undefined;
 				};
 				const eligible =
 					request.join === false

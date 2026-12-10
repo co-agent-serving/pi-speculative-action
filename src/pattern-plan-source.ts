@@ -220,14 +220,13 @@ export function createPatternPlanSource({
 		after?: string,
 	) => {
 		const baseSeq = turnIndex.get(turn) ?? turnCounter;
-		const peerEmit = group.startsWith("pattern:peer:");
 		const foreground = candidates.filter((c) => {
 			if (c.background) return false;
 			const targetDecision = baseSeq + c.horizon;
 			let emitted = emittedForDecision.get(targetDecision);
 			if (!emitted) emittedForDecision.set(targetDecision, (emitted = new Set()));
-			const peerObs = peerEmit && actionSemantics.definition(c.tool)?.effect === "observation";
-			const dedupKey = `${c.actionIdentity}\0${peerObs ? "peer" : (after ?? "")}`;
+			const obs = actionSemantics.definition(c.tool)?.effect === "observation";
+			const dedupKey = `${c.actionIdentity}\0${obs ? "" : (after ?? "")}`;
 			if (emitted.has(dedupKey)) return false;
 			emitted.add(dedupKey);
 			return true;
@@ -456,9 +455,6 @@ export function createPatternPlanSource({
 				// Optional learning cannot poison later observations or the Actor lifecycle.
 			});
 	};
-	const clearSession = async () => {
-		await lifecycle.drain();
-	};
 	return {
 		source,
 		connect: (runtime) =>
@@ -471,14 +467,14 @@ export function createPatternPlanSource({
 				},
 				session_closed: () =>
 					lifecycle.run(async () => {
-						await clearSession();
+						await lifecycle.drain();
 						await flushStores(true);
 					}),
 			}),
 		dispose: () =>
 			lifecycle.close(async () => {
 				await analysisTail;
-				await clearSession();
+				await lifecycle.drain();
 				const leases = [...ownedStores.values()];
 				ownedStores.clear();
 				openedStore = undefined;

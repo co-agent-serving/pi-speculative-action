@@ -59,10 +59,7 @@ interface ResultCacheLimits {
 }
 const inputPartition = (resource: string, descendants = false) =>
 	`inputs:${descendants ? "tree" : "path"}:` + filesystemPathKey(resource);
-const JOIN_WAIT_POLICY = Object.freeze({
-	observedDurationCacheMaxEntries: 128,
-	minJoinWaitMs: 30,
-});
+const OBSERVED_DURATION_CACHE_MAX_ENTRIES = 128;
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
 class CandidateStore<Entry extends CandidateStoreEntry> {
@@ -466,7 +463,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const put = (k: string, v: number) => {
 			this.observedDurations.delete(k);
 			this.observedDurations.set(k, v);
-			if (this.observedDurations.size > JOIN_WAIT_POLICY.observedDurationCacheMaxEntries)
+			if (this.observedDurations.size > OBSERVED_DURATION_CACHE_MAX_ENTRIES)
 				this.observedDurations.delete(this.observedDurations.keys().next().value!);
 		};
 		if (explicitKey) {
@@ -895,35 +892,34 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					: undefined;
 				let joinController: AbortController | undefined;
 				let joinTimer: ReturnType<typeof setTimeout> | undefined;
-				if (exclusiveRunning && executionState.status === "running" && runtimeCfg.exclusiveJoinWaitBaseMs > 0) {
-					const expectedMs =
-						this.observedDurations.get(key.hash) ??
-						(effect === "unbounded" ? 0 : (this.observedDurations.get("tool:" + call.tool) ?? 0));
+				if (exclusiveRunning && executionState.status === "running") {
 					if (entry.preparing && entry.executionReadyAt === undefined && effect !== "workspace_mutation") {
 						rejectRunning(cause("control", "join_budget_exceeded"));
 						continue;
 					}
+					const expectedMs =
+						this.observedDurations.get(key.hash) ??
+						(effect === "unbounded" ? 0 : (this.observedDurations.get("tool:" + call.tool) ?? 0));
 					const headStartMs = Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
-					const maxWait = runtimeCfg.exclusiveJoinWaitMaxMs > 0 ? runtimeCfg.exclusiveJoinWaitMaxMs : runtimeCfg.exclusiveJoinWaitBaseMs;
-					const floorWait = effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : JOIN_WAIT_POLICY.minJoinWaitMs;
 					const observedSpecMs = this.observedDurations.get("spec:" + key.hash) ?? 0;
 					if (expectedMs > 0 && observedSpecMs > 0 && observedSpecMs - headStartMs >= expectedMs) {
 						rejectRunning(cause("control", "join_budget_exceeded"));
 						continue;
 					}
+					const maxWait = runtimeCfg.exclusiveJoinWaitMaxMs;
 					const budget =
 						expectedMs > 0
-							? Math.max(floorWait, Math.round(expectedMs))
-							: Math.min(
-									maxWait,
-									Math.max(
-										effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : floorWait,
-										Math.round(headStartMs),
-									),
-								);
-					joinController = new AbortController();
-					joinTimer = setTimeout(() => joinController!.abort(), budget);
-					joinTimer.unref?.();
+							? maxWait > 0
+								? Math.min(maxWait, Math.round(expectedMs))
+								: Math.round(expectedMs)
+							: maxWait > 0
+								? maxWait
+								: undefined;
+					if (budget !== undefined) {
+						joinController = new AbortController();
+						joinTimer = setTimeout(() => joinController!.abort(), budget);
+						joinTimer.unref?.();
+					}
 				}
 				const extraSignals = [joinController?.signal, unadoptableController?.signal].filter(
 					(s): s is AbortSignal => s !== undefined,
@@ -1232,9 +1228,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				const opening = this.capturing.get(key.key);
 				const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
-				const skipAdmission =
-					(this.observedDurations.get("tool:" + call.tool) ?? Infinity) < JOIN_WAIT_POLICY.minJoinWaitMs ||
-					effect === "unbounded";
+				const skipAdmission = effect === "unbounded";
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
 					if (item.abortUnadoptable) item.abortUnadoptable();

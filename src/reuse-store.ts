@@ -143,6 +143,7 @@ export class ArtifactCAS {
 	) => Promise<boolean>;
 	private readonly readers = new Set<ArtifactReadView>();
 	private readonly capture = new AsyncLocalStorage<ArtifactReadView>();
+	private readonly inflightPuts = new Map<string, Promise<ArtifactReference>>();
 	constructor(
 		root: string,
 		publish: (
@@ -166,9 +167,19 @@ export class ArtifactCAS {
 		});
 		const target = this.artifactPath(reference.digest);
 		const captured = this.capture.getStore();
-		if (captured) await captured.addOwned(reference, bytes);
-		else await this.publish(target, bytes);
-		return reference;
+		if (captured) {
+			await captured.addOwned(reference, bytes);
+			return reference;
+		}
+		const pending = this.inflightPuts.get(reference.digest);
+		if (pending) return pending;
+		const work = this.publish(target, bytes).then(() => reference);
+		this.inflightPuts.set(reference.digest, work);
+		try {
+			return await work;
+		} finally {
+			if (this.inflightPuts.get(reference.digest) === work) this.inflightPuts.delete(reference.digest);
+		}
 	}
 	/** A producer owns its versions directly. Only an accepted persistent root writes them to history. */
 	async withCapture<T>(operation: () => Promise<T>, limits: Partial<ArtifactReadLimits>): Promise<T> {
@@ -703,9 +714,11 @@ export class ProvenanceCertificateStore {
 		this.root = path.resolve(root);
 		this.configure(options);
 		this.reservedRoot = options.reservedRoot === true;
-		this.artifacts = new ArtifactCAS(path.join(this.root, "cas"), (target, bytes, _reservedRoot, readView) =>
-			this.exclusive(
+		this.artifacts = new ArtifactCAS(path.join(this.root, "cas"), (target, bytes, _reservedRoot, readView) => {
+			if (this.publication.getStore()?.verifiedSizes.get(target) === bytes.byteLength) return Promise.resolve(false);
+			return this.exclusive(
 				async () => {
+					if (this.publication.getStore()?.verifiedSizes.get(target) === bytes.byteLength) return false;
 					const created = await publishImmutable(
 						target,
 						bytes,
@@ -716,8 +729,8 @@ export class ProvenanceCertificateStore {
 					return created;
 				},
 				[this.objectKey(target)],
-			),
-		);
+			);
+		});
 		this.acceptedTaints = options.acceptedTaints && Object.freeze([...options.acceptedTaints]);
 		this.configuration.bind(this);
 	}
