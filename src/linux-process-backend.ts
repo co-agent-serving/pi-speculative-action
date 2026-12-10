@@ -1016,6 +1016,7 @@ export class LinuxProcessReuseBackend {
 				learning ||
 				this.hasReusableWork ||
 				(await this.store.mayHaveCertificates(undefined, request.signal));
+			let ended = began;
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
 				const native = this.nativeObservation(
@@ -1088,10 +1089,11 @@ export class LinuxProcessReuseBackend {
 						});
 					},
 				);
+				ended = performance.now();
 				if (recordedChildren.length && !request.signal?.aborted) {
 					const snapshotTrace = await trace.read();
 					finalTraceSource = { ...trace, read: () => Promise.resolve(snapshotTrace) };
-					const maxChildren = speculativeConfig().processReuse.maxProcesses;
+					const maxChildren = speculativeConfig().processReuse.learnedLaunches;
 					const publishCandidates =
 						recordedChildren.length > maxChildren
 							? [...recordedChildren]
@@ -1181,8 +1183,8 @@ export class LinuxProcessReuseBackend {
 						...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
 					});
 				});
+				ended = performance.now();
 			}
-			const ended = performance.now();
 			const platformFingerprint =
 				prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
 			let observation = await observeExecution(finalTraceSource, invocation.shell, request.cwd, {

@@ -214,7 +214,8 @@ export function createPatternPlanSource({
 					if (!issued) return;
 					void issued.run.completion
 						.then(async (result) => {
-							if (result.status !== "completed" || turn.signal.aborted) return;
+							const contSignal = turn.continuationSignal ?? turn.signal;
+							if (result.status !== "completed" || contSignal.aborted) return;
 							const policy = sourceSettings(turn.settings);
 							if (
 								!policy.multiStepEnabled ||
@@ -272,7 +273,8 @@ export function createPatternPlanSource({
 				!calls.length
 			)
 				return;
-			const store = await predictionStore(policy, turn.signal);
+			const contSignal = turn.continuationSignal ?? turn.signal;
+			const store = await predictionStore(policy, contSignal);
 			if (!store) return;
 			let peerSeen = peerSignaturesByTurn.get(turn);
 			if (!peerSeen) peerSignaturesByTurn.set(turn, (peerSeen = new Set()));
@@ -330,9 +332,10 @@ export function createPatternPlanSource({
 			for (const d of emittedForDecision.keys()) if (d >= baseSeq) emittedForDecision.delete(d);
 		}
 		const policy = sourceSettings(settings);
-		if (!turn || turn.signal.aborted || !settings.enabled || !policy.enabled || !policy.multiStepEnabled)
+		const contSignal = turn ? (turn.continuationSignal ?? turn.signal) : undefined;
+		if (!turn || contSignal?.aborted || !settings.enabled || !policy.enabled || !policy.multiStepEnabled)
 			return;
-		const store = await predictionStore(policy, turn.signal);
+		const store = await predictionStore(policy, contSignal);
 		if (!store) return;
 		const ordered = [...batch.entries()].sort(([a], [b]) => a - b).map(([, v]) => v);
 		const next = await store.predictAfterBatch(

@@ -4545,6 +4545,7 @@ async function collectPreseededOverlayStats(
 			if (!info) continue;
 			const src = original.get(rel);
 			if (src && !bySourceIno.has(src.ino)) {
+				if (info.isDirectory()) await readdir(path.join(sandboxRoot, rel)).catch(() => undefined);
 				const [ovl, curSrc] = await Promise.all([
 					lstat(path.join(sandboxRoot, rel), { bigint: true }).catch(() => undefined),
 					lstat(path.join(sourceRoot, rel), { bigint: true }).catch(() => undefined),

@@ -139,7 +139,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		environmentKeys: [] as string[],
 		isolatedEnvironment: {} as Record<string, string>,
 		replayAcceptedTaints: [] as ProvenanceTaint[],
-		maxProcesses: 64,
+		maxProcesses: 512,
 		maxRequestBytes: 4 * 1024 * 1024,
 		maxCaptureBytes: 512 * 1024 * 1024,
 		maxActorFileInputs: 16,
