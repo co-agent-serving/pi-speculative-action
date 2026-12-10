@@ -55,7 +55,6 @@ import {
 	hasErrorCode,
 	ignoreMissing,
 	digestObject,
-	estimateStructuredBytes,
 	filesystemPathKey,
 	isSafeCount,
 	isSha256Digest,
@@ -668,6 +667,7 @@ export class ProvenanceCertificateStore {
 		touched: Set<string>;
 		verifiedSizes: Map<string, number>;
 		statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
+		preparedUpdates: Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>;
 		active: boolean;
 	}>();
 	private control?: DatabaseSync;
@@ -694,8 +694,8 @@ export class ProvenanceCertificateStore {
 	private readonly lastPreparedCatalogs = new Map<
 		string,
 		{
-			readonly revision: number;
-			readonly byKey: ReadonlyMap<string, readonly Sha256Digest[]>;
+			revision: number;
+			readonly byKey: Map<string, Sha256Digest[]>;
 		}
 	>();
 	constructor(root: string, options: ProvenanceStoreOptions = {}) {
@@ -832,9 +832,12 @@ export class ProvenanceCertificateStore {
 			this.statement(database, "INSERT OR REPLACE INTO input_versions(id, root, value) VALUES (?, ?, ?)")
 				.run(id, input.root, encoded);
 			const index = this.statement(database, "INSERT OR IGNORE INTO input_preparations VALUES (?, ?, ?, ?, ?)");
+			const activePub = this.publication.getStore();
 			for (const { binding, key } of input.preparations) {
 				if (typeof binding !== "string" || typeof key !== "string") throw new Error("invalid preparation key");
-				index.run(input.root, binding, digestObject(key), id, record.createdAt);
+				const prepKey = digestObject(key);
+				index.run(input.root, binding, prepKey, id, record.createdAt);
+				activePub?.preparedUpdates.push({ root: input.root, composite: `${binding}\0${prepKey}`, id });
 			}
 			this.rememberInputEntrySummary(id, record.payload);
 			return record;
@@ -1602,7 +1605,7 @@ export class ProvenanceCertificateStore {
 			const maxReadBytes = this.maxReadBytes;
 			for (const row of prepareCached(sql).iterate(...parameters)) {
 				signal.throwIfAborted();
-				bytes += estimateStructuredBytes(row);
+				bytes += sqliteRowBytes(row);
 				if (bytes > maxReadBytes) throw new Error("SQLite read result budget exceeded");
 				rows.push(row);
 			}
@@ -1641,18 +1644,35 @@ export class ProvenanceCertificateStore {
 				touched: new Set(touched),
 				verifiedSizes: new Map<string, number>(),
 				statements: new Map<string, ReturnType<DatabaseSync["prepare"]>>(),
+				preparedUpdates: [] as Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>,
 				active: true,
 			};
 			// Cancellation ends at admission. Finish owned filesystem work before releasing the transaction.
 			try {
 				const value = await this.publication.run(publication, () => operation(database));
-				const version = changeRevision(database) + 1;
+				const prevVersion = changeRevision(database);
+				const version = prevVersion + 1;
 				const update = this.statement(
 					database,
 					"INSERT INTO changes VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET revision=excluded.revision",
 				);
 				for (const key of ["", ...publication.touched]) update.run(key, version);
 				database.exec("COMMIT");
+				if (!publication.touched.has(".clear") && this.lastPreparedCatalogs.size) {
+					const deletedInput = [...publication.touched].some((key) => key.startsWith("input:")) && !publication.preparedUpdates.length;
+					if (!deletedInput) {
+						for (const [root, catalog] of this.lastPreparedCatalogs) {
+							if (catalog.revision !== prevVersion) continue;
+							for (const item of publication.preparedUpdates) {
+								if (item.root !== root) continue;
+								let list = catalog.byKey.get(item.composite);
+								if (!list) catalog.byKey.set(item.composite, [item.id]);
+								else if (!list.includes(item.id)) list.unshift(item.id);
+							}
+							catalog.revision = version;
+						}
+					}
+				}
 				return value;
 			} catch (error) {
 				if (database.isTransaction) database.exec("ROLLBACK");
@@ -2072,6 +2092,19 @@ async function verifyArtifact(reference: ArtifactReference, bytes?: Buffer): Pro
 	if (bytes && (bytes.byteLength !== reference.size || (await sha256DigestAsync(bytes)) !== reference.digest))
 		throw new Error(`artifact integrity check failed for ${reference.digest}`);
 	return bytes;
+}
+const SQLITE_ROW_OVERHEAD_BYTES = 32;
+const SQLITE_SCALAR_BYTES = 8;
+function sqliteRowBytes(row: Record<string, SQLOutputValue>): number {
+	let total = SQLITE_ROW_OVERHEAD_BYTES;
+	for (const key in row) {
+		total += key.length;
+		const value = row[key];
+		if (typeof value === "string") total += value.length;
+		else if (value instanceof Uint8Array) total += value.byteLength;
+		else total += SQLITE_SCALAR_BYTES;
+	}
+	return total;
 }
 function digestHex(digest: Sha256Digest): string {
 	if (!isSha256Digest(digest)) throw new Error("invalid sha256 digest");

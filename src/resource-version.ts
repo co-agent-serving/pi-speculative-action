@@ -1379,6 +1379,7 @@ export class ResourceReadView {
 							);
 							resource = evaluation.output;
 							pending.computation = TimelineInterval.own(evaluation.computation);
+							TimelineInterval.group(pending.computation, owner);
 							pending.cancellation.signal.throwIfAborted();
 							computationBytes = estimateStructuredBytes(TimelineInterval.serialize(pending.computation));
 							shareable = !frame.foreignInputs && resource.cacheable !== false;
@@ -1911,6 +1912,7 @@ export class ResourceReadView {
 				scope === "content" ? "content" : !evaluation.missing,
 			) ?? []) {
 				if (source.view.entries === this.entries || !source.view.retained) continue;
+				if (!source.view.covers(query, scope)) continue;
 				try {
 					source.view.assertComplete(true);
 					// The caller already owns the boundary proof; the source contributes only its resource evidence.
@@ -1965,20 +1967,21 @@ export class ResourceReadView {
 			return proofs;
 		};
 	}
-	private entry(
+	/** Fast read-only coverage probe before allocating a child evaluation or throwing on metadata-only views. */
+	covers(target: string, scope: ResourceDependency["scope"]): boolean {
+		return this.retained && this.sealed && resourceCovers(this.resolveEntry(target, followsResource(scope)).entry, scope);
+	}
+	private resolveEntry(
 		target: string,
-		follow = true,
-		scope: ResourceDependency["scope"] = "content",
-	): {
-		entry?: CapturedResource;
-		resolved: string;
-	} {
-		this.assertComplete();
+		follow: boolean,
+		onVisit?: (entry: CapturedResource | undefined) => void,
+	): { entry?: CapturedResource; resolved: string } {
 		let current = filesystemPathKey(target);
 		const visited = new Set<string>();
 		while (!visited.has(current) && visited.size <= this.entries.size) {
 			visited.add(current);
-			const exact = this.observe(this.entries.get(current), scope);
+			const exact = this.entries.get(current);
+			onVisit?.(exact);
 			if (exact?.type === "alias" && follow) {
 				if (!exact.target) break;
 				current = exact.target;
@@ -1994,10 +1997,23 @@ export class ResourceReadView {
 				parent = path.dirname(parent);
 			const alias = this.entries.get(parent);
 			if (alias?.type !== "alias" || !alias.target) break;
-			this.observe(alias);
+			onVisit?.(alias);
 			current = filesystemPathKey(path.resolve(alias.target, path.relative(parent, current)));
 		}
 		return { resolved: current };
+	}
+	private entry(
+		target: string,
+		follow = true,
+		scope: ResourceDependency["scope"] = "content",
+	): {
+		entry?: CapturedResource;
+		resolved: string;
+	} {
+		this.assertComplete();
+		return this.resolveEntry(target, follow, (entry) => {
+			this.observe(entry, entry?.type === "alias" ? undefined : scope);
+		});
 	}
 	private observe(
 		entry: CapturedResource | undefined,

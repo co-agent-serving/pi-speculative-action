@@ -63,6 +63,7 @@ export type PatternAwareActionSemantics = {
 	) => ActionKey | undefined;
 	readonly coversInputs?: (speculative: ActionKey, actor: ActionKey) => boolean;
 	readonly exists?: (target: string) => boolean;
+	readonly normalizePath?: (target: string) => string;
 };
 
 export type PatternAwareEvent = PatternAwareEventInput & {
@@ -146,6 +147,7 @@ export function patternAwareActionSemantics(
 			);
 		},
 		...(exists ? { exists } : {}),
+		normalizePath: (target: string) => normalizeResourcePath(target, cwd),
 	});
 }
 
@@ -482,8 +484,9 @@ export class PatternAwareStore {
 		target: PatternAwareEvent,
 		seen: Set<string>,
 	): void {
-		const targetPath = typeof target.input.path === "string" ? target.input.path : undefined;
-		if (!targetPath) return;
+		const rawTargetPath = typeof target.input.path === "string" ? target.input.path : undefined;
+		if (!rawTargetPath) return;
+		const targetPath = this.actionSemantics?.normalizePath?.(rawTargetPath) ?? slash(rawTargetPath);
 		let matchedOffset: number | undefined;
 		for (let offset = 0; offset < ctx.length; offset++) {
 			const source = ctx[ctx.length - 1 - offset]!;

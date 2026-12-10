@@ -1084,14 +1084,18 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				const budgetFor = (record: HandoffRecord) => {
 					if (exclusiveJoinWaitMaxMs <= 0) return undefined;
 					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
-					if (!producer && record.state.status === "running") {
-						if (nativeKnownMs <= 0) return 0;
-						if (specKnownMs > 0 && specKnownMs - headStartMs >= nativeKnownMs) return 0;
-						return Math.min(exclusiveJoinWaitMaxMs, Math.round(Math.min(nativeKnownMs, headStartMs)));
-					}
-					if (knownMs > 0)
-						return Math.min(exclusiveJoinWaitMaxMs, Math.max(exclusiveJoinWaitBaseMs, Math.round(knownMs)));
-					return Math.min(exclusiveJoinWaitMaxMs, Math.max(exclusiveJoinWaitBaseMs, Math.round(headStartMs)));
+					if (
+						!producer &&
+						record.state.status === "running" &&
+						nativeKnownMs > 0 &&
+						specKnownMs > 0 &&
+						specKnownMs - headStartMs >= nativeKnownMs
+					)
+						return 0;
+					return Math.min(
+						exclusiveJoinWaitMaxMs,
+						Math.max(exclusiveJoinWaitBaseMs, Math.round(knownMs > 0 ? knownMs : headStartMs)),
+					);
 				};
 				const eligible =
 					request.join === false

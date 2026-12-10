@@ -538,16 +538,21 @@ export async function evaluateResourceQuery<Output>(
 												(source) => resourceVersions.get(source)?.() ?? [],
 											),
 										];
+										const seenViews = new Set<ResourceReadView>();
 										for (const tokens of owners)
-											for (const token of tokens)
-												if (token.view)
-													yield {
-														view: token.view.readOnly(),
-														observed: (dependencies, commit) =>
-															dependencies
-																? [observe(token, dependencies, commit)]
-																: observeOwner(tokens, undefined, commit),
-													};
+											for (const token of tokens) {
+												const candidate = token.view;
+												if (!candidate || seenViews.has(candidate)) continue;
+												seenViews.add(candidate);
+												if (preparation && !candidate.hasPreparedInputs) continue;
+												yield {
+													view: candidate.readOnly(),
+													observed: (dependencies, commit) =>
+														dependencies
+															? [observe(token, dependencies, commit)]
+															: observeOwner(tokens, undefined, commit),
+												};
+											}
 										if (!cold && !preparation) return;
 										for await (const token of recover?.(target, preparation, cold === "content") ?? [])
 											if (token.view)

@@ -814,6 +814,7 @@ function assembleAgentExecutionHost(
 	const supersededPreparedRuns = new Set<string>();
 	const pendingPreparedAdoption = new Set<string>();
 	const unadoptedPasses = new Map<string, number>();
+	let activeActorUnbounded = 0;
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
 		pendingPreparedAdoption.delete(id);
@@ -1405,6 +1406,7 @@ function assembleAgentExecutionHost(
 						await releaseRun(runningId);
 					}
 				}
+				if (closed || activeActorUnbounded > 0) return;
 				const slotBudget = Math.min(PREPARED_OPERATION_POLICY.maxSlotsPerMutation, Math.max(1, settings.maxConcurrentActions ?? 1));
 				for (const {
 					entry: [id, { key, binding }],
@@ -1520,6 +1522,13 @@ function assembleAgentExecutionHost(
 	};
 	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
 		const unbounded = keep.filter((target) => actionSemantics.effect(target) === "unbounded");
+		if (unbounded.length && activePreparedRuns.size) {
+			for (const [id, runningId] of [...activePreparedRuns]) {
+				activePreparedRuns.delete(id);
+				supersededPreparedRuns.add(runningId);
+				void releaseRun(runningId);
+			}
+		}
 		const allMatched =
 			!unbounded.length ||
 			unbounded.every((target) =>
@@ -1629,14 +1638,20 @@ function assembleAgentExecutionHost(
 						tool: call.tool,
 						input: action.input,
 					});
+				const isUnboundedActor = Boolean(action && actionSemantics.effect(action) === "unbounded");
 				const knownActions = turn ? finalizedOutputs.get(turn) : undefined;
 				if (
-					action &&
-					actionSemantics.effect(action) === "unbounded" &&
+					isUnboundedActor &&
 					(knownActions || !turn || (previews.get(turn)?.size ?? 0) <= 1)
 				)
-					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action], true);
-				const result = await measured(call, () => session.execute(call, { signal }));
+					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action!], true);
+				if (isUnboundedActor) activeActorUnbounded++;
+				let result: Awaited<ReturnType<typeof session.execute>>;
+				try {
+					result = await measured(call, () => session.execute(call, { signal }));
+				} finally {
+					if (isUnboundedActor) activeActorUnbounded--;
+				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());
