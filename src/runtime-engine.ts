@@ -62,8 +62,6 @@ const inputPartition = (resource: string, descendants = false) =>
 const JOIN_WAIT_POLICY = Object.freeze({
 	observedDurationCacheMaxEntries: 128,
 	minJoinWaitMs: 30,
-	// Measured sandbox-to-native runtime ratio s; break-even remaining wait for unseen commands is headStart / (s - 1).
-	sandboxSlowdownFactor: 2.2,
 });
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
@@ -463,7 +461,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly actorExecuting = new Map<string, number>();
 	private readonly observedDurations = new Map<string, number>();
 	private sequence = 0;
-	private recordObservedDuration(tool: string, key: ActionKey | undefined, ms: number) {
+	private recordObservedDuration(tool: string, key: ActionKey | undefined, ms: number, explicitKey?: string) {
 		if (!Number.isFinite(ms) || ms <= 0) return;
 		const put = (k: string, v: number) => {
 			this.observedDurations.delete(k);
@@ -471,6 +469,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (this.observedDurations.size > JOIN_WAIT_POLICY.observedDurationCacheMaxEntries)
 				this.observedDurations.delete(this.observedDurations.keys().next().value!);
 		};
+		if (explicitKey) {
+			put(explicitKey, ms);
+			return;
+		}
 		if (key) put(key.hash, ms);
 		const tk = "tool:" + tool;
 		const prev = this.observedDurations.get(tk);
@@ -799,6 +801,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				work.controller.signal.throwIfAborted();
 			}
 			this.retain(entry, branch, evaluation.computation);
+			if (route.reuse === "exclusive_branch" && key)
+				this.recordObservedDuration(call.tool, undefined, performance.now() - (entry.executionReadyAt ?? started), "spec:" + key.hash);
 			this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 		} catch (error) {
 			const failure = cause("execution", "candidate_failed", errorDetail(error));
@@ -902,25 +906,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const headStartMs = Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
 					const maxWait = runtimeCfg.exclusiveJoinWaitMaxMs > 0 ? runtimeCfg.exclusiveJoinWaitMaxMs : runtimeCfg.exclusiveJoinWaitBaseMs;
 					const floorWait = effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : JOIN_WAIT_POLICY.minJoinWaitMs;
-					const excessRatio = Math.max(0.1, JOIN_WAIT_POLICY.sandboxSlowdownFactor - 1);
-					const headStartBudget = Math.round(headStartMs / excessRatio);
-					if (expectedMs > 0 && effect === "unbounded" && headStartMs <= expectedMs * excessRatio) {
+					const observedSpecMs = this.observedDurations.get("spec:" + key.hash) ?? 0;
+					if (expectedMs > 0 && observedSpecMs > 0 && observedSpecMs - headStartMs >= expectedMs) {
 						rejectRunning(cause("control", "join_budget_exceeded"));
 						continue;
 					}
 					const budget =
 						expectedMs > 0
-							? Math.max(
-									floorWait,
-									effect === "unbounded"
-										? Math.min(Math.round(expectedMs), Math.round(expectedMs * JOIN_WAIT_POLICY.sandboxSlowdownFactor - headStartMs + floorWait))
-										: Math.round(expectedMs),
-								)
+							? Math.max(floorWait, Math.round(expectedMs))
 							: Math.min(
 									maxWait,
 									Math.max(
 										effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : floorWait,
-										headStartBudget,
+										Math.round(headStartMs),
 									),
 								);
 					joinController = new AbortController();

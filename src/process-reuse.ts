@@ -830,9 +830,6 @@ interface AcquireOptions<Plan> {
 		readonly executablePath: string;
 	};
 }
-const HANDOFF_JOIN_POLICY = Object.freeze({
-	sandboxSlowdownFactor: 2.2,
-});
 /** Owns completed process evidence and pending producers. */
 export class ProcessHandoffRegistry<Invocation = never> {
 	private readonly executions = new Map<ProcessHandoff, HandoffRecord>();
@@ -1078,26 +1075,19 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				// Each producer advances independently; join up to known execution duration (capped by maxWait) or head start.
 				const { exclusiveJoinWaitBaseMs, exclusiveJoinWaitMaxMs } = speculativeConfig().runtime;
 				const elapsedMs = performance.now() - acquireStartedAt;
-				const knownMs = records.reduce(
-					(best, record) =>
-						Math.max(
-							best,
-							record.binding?.executionMs ?? 0,
-							record.state.status === "completed" ? record.state.result.executionMs : 0,
-						),
+				const nativeKnownMs = records.reduce((best, record) => Math.max(best, record.binding?.executionMs ?? 0), 0);
+				const specKnownMs = records.reduce(
+					(best, record) => Math.max(best, record.state.status === "completed" ? record.state.result.executionMs : 0),
 					0,
 				);
+				const knownMs = Math.max(nativeKnownMs, specKnownMs);
 				const budgetFor = (record: HandoffRecord) => {
 					if (exclusiveJoinWaitMaxMs <= 0) return undefined;
 					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
 					if (!producer && record.state.status === "running") {
-						const excessRatio = Math.max(0.1, HANDOFF_JOIN_POLICY.sandboxSlowdownFactor - 1);
-						if (knownMs <= 0 || headStartMs <= knownMs * excessRatio) return 0;
-						return Math.min(
-							exclusiveJoinWaitMaxMs,
-							Math.round(knownMs),
-							Math.max(exclusiveJoinWaitBaseMs, Math.round(knownMs * HANDOFF_JOIN_POLICY.sandboxSlowdownFactor - headStartMs)),
-						);
+						if (nativeKnownMs <= 0) return 0;
+						if (specKnownMs > 0 && specKnownMs - headStartMs >= nativeKnownMs) return 0;
+						return Math.min(exclusiveJoinWaitMaxMs, Math.round(Math.min(nativeKnownMs, headStartMs)));
 					}
 					if (knownMs > 0)
 						return Math.min(exclusiveJoinWaitMaxMs, Math.max(exclusiveJoinWaitBaseMs, Math.round(knownMs)));
