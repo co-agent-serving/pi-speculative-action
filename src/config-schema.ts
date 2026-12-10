@@ -12,7 +12,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		drafterTemperatureMin: 0.25,
 		drafterTemperatureMax: 0.6,
 		drafterMaxOutputTokens: 384,
-		drafterInflightLookaheadDelayMs: 400,
+		drafterInflightLookaheadDelayMs: 250,
 	},
 	nativeBuild: {
 		domainValues: 4096,
@@ -62,11 +62,11 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		forkActionMinConfidence: 0.5,
 		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
 		forkTemperature: 0,
-		forkMaxAttempts: 6,
+		forkMaxAttempts: 3,
 		forkMaxCalls: 1,
 		forkMaxTokens: 256,
-		forkInitialStreamUpdates: 16,
-		forkRetryStreamUpdates: 48,
+		forkInitialStreamUpdates: 48,
+		forkRetryStreamUpdates: 96,
 		forkBoundaryStreamUpdates: 1,
 		forkDecoder: "auto",
 		forkForcedPrefix: "auto",
@@ -226,10 +226,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	},
 	prediction: {
 		sessions: 64,
-		calibrationBuckets: 128,
 		calibrationWindow: 32,
-		calibrationSuccessPrior: 1,
-		calibrationFailurePrior: 1,
 		decoderEvidenceCapacity: 4,
 		decoderEvidenceMinimum: 2,
 		actionEvidenceCapacity: 2,
@@ -252,7 +249,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		recentEvents: 50,
 		resourceCacheMaxEntries: 512,
 		resourceCacheMaxBytes: 268435456,
-		eventHistory: 256,
 		hotFraction: 0.8,
 		preparedOperations: 128,
 		preparedCommands: 16,
@@ -372,10 +368,8 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 		return value;
 	};
 	const config = copy(input, DEFAULT_SPECULATIVE_CONFIG, "") as SpeculativeConfig;
-	const { storage, prediction, filesystem, nativeBuild } = config;
+	const { storage, filesystem, nativeBuild } = config;
 	if (storage.sqliteRetryInitialMs > storage.sqliteRetryMaxMs) fail("storage.sqliteRetryMaxMs");
-	if (prediction.calibrationSuccessPrior + prediction.calibrationFailurePrior <= 0)
-		fail("prediction calibration prior");
 	if (nativeBuild.domainValues < 8 || nativeBuild.domainValues * 8 + 16 > 2147483647)
 		fail("nativeBuild.domainValues");
 	if (nativeBuild.domainRingBytes < 4096 || Math.log2(nativeBuild.domainRingBytes) % 1)

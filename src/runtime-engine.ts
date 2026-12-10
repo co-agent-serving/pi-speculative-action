@@ -907,7 +907,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							: Math.min(
 									maxWait,
 									Math.max(
-										runtimeCfg.exclusiveJoinWaitBaseMs,
+										effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : floorWait,
 										Math.round(headStartMs * JOIN_WAIT_POLICY.unseenHeadStartMultiplier),
 									),
 								);

@@ -21,7 +21,14 @@ import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { getSystemErrorName } from "node:util";
 import { speculativeConfig } from "./config-schema.ts";
-import { containsFilesystemPath, digestObject, sha256Digest, slash, type Sha256Digest } from "./primitives.ts";
+import {
+	containsFilesystemPath,
+	digestObject,
+	isNormalizedAbsolutePosix,
+	sha256Digest,
+	slash,
+	type Sha256Digest,
+} from "./primitives.ts";
 import { ensureNativeFilesystem, nativeFilesystem } from "./process-startup.mjs";
 import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
@@ -664,10 +671,7 @@ export class FilesystemReadView {
 		// /proc/self/mountinfo is a small kernel procfs pseudo-file (~3KB in RAM); reading synchronously
 		// avoids saturating libuv's 4-thread pool under high concurrent verification load.
 		const current = readFileSync("/proc/self/mountinfo", "utf8");
-		if (current === this.mounts) return;
-		const paths = [...(targets ?? this.observed)].map((target) => path.resolve(target));
-		const relevant = (image: string) => filesystemMountTopology(image, paths, targets !== undefined);
-		if (relevant(this.mounts) !== relevant(current))
+		if (mountTopologyChanged(this.mounts, current, targets ?? this.observed, targets !== undefined))
 			throw new Error("filesystem mount topology changed during capture");
 	}
 	async close(): Promise<void> {
@@ -679,28 +683,56 @@ export class FilesystemReadView {
 		return this.close();
 	}
 }
-/** Mount records affecting these lookups; optional roots also qualify their descendants. */
-export function filesystemMountTopology(
-	image: string,
-	paths: readonly string[],
+function mountPointFromLine(line: string): string {
+	const raw = line.split(" ")[4] ?? "";
+	return raw.indexOf("\\") === -1
+		? raw
+		: raw.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+function fastMountContains(parent: string, target: string, posix: boolean): boolean {
+	if (!posix) return containsFilesystemPath(parent, target);
+	if (parent === "/") return target === "/" || isNormalizedAbsolutePosix(target) || containsFilesystemPath(parent, target);
+	if (isNormalizedAbsolutePosix(parent) && (target === "/" || isNormalizedAbsolutePosix(target)))
+		return target === parent || (target.startsWith(parent) && target.charCodeAt(parent.length) === 47);
+	return containsFilesystemPath(parent, target);
+}
+/** Fast exact equivalence check for whether any mount affecting `paths` changed between two mountinfo snapshots. */
+export function mountTopologyChanged(
+	before: string,
+	after: string,
+	paths: Iterable<string>,
 	descendants = false,
-): string {
-	return image
-		.split("\n")
-		.filter((line) => {
-			const mount = (line.split(" ")[4] ?? "").replace(/\\([0-7]{3})/g, (_match, octal: string) =>
-				String.fromCharCode(Number.parseInt(octal, 8)),
-			);
-			return (
-				mount &&
-				paths.some(
-					(target) =>
-						containsFilesystemPath(mount, target) || (descendants && containsFilesystemPath(target, mount)),
-				)
-			);
-		})
-		.sort()
-		.join("\n");
+): boolean {
+	if (before === after) return false;
+	const beforeLines = new Set(before.split("\n"));
+	const afterLines = new Set(after.split("\n"));
+	const changedMounts: string[] = [];
+	for (const line of beforeLines) {
+		if (!afterLines.has(line)) {
+			const mount = mountPointFromLine(line);
+			if (mount) changedMounts.push(mount);
+		}
+	}
+	for (const line of afterLines) {
+		if (!beforeLines.has(line)) {
+			const mount = mountPointFromLine(line);
+			if (mount) changedMounts.push(mount);
+		}
+	}
+	if (!changedMounts.length) return false;
+	const posix = path.sep === "/";
+	for (const target of paths) {
+		const resolved = posix && (target === "/" || isNormalizedAbsolutePosix(target)) ? target : path.resolve(target);
+		for (let i = 0; i < changedMounts.length; i++) {
+			const mount = changedMounts[i]!;
+			if (
+				fastMountContains(mount, resolved, posix) ||
+				(descendants && fastMountContains(resolved, mount, posix))
+			)
+				return true;
+		}
+	}
+	return false;
 }
 function filesystemDescriptorHandle(fd: number, readable = false): FilesystemObjectHandle {
 	let closed = false;

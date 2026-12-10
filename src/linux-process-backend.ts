@@ -55,7 +55,7 @@ import {
 	captureStableFile,
 	FILESYSTEM_METADATA_FIELDS,
 	filesystemMetadataDigest,
-	filesystemMountTopology,
+	mountTopologyChanged,
 	filesystemObservationDigest,
 	FilesystemReadView,
 	hashExecutableFile,
@@ -1428,14 +1428,13 @@ export class LinuxProcessReuseBackend {
 								]
 							: [],
 					) ?? [];
-				const policy = (mounts: string) =>
-					JSON.stringify([
-						filesystemMountTopology(mounts, [session.sourceRoot], true),
-						filesystemMountTopology(mounts, paths),
-					]);
 				const proof = executionDomainProof(ready.collector, session.sourceRoot);
 				try {
-					if (policy(readFileSync("/proc/self/mountinfo", "utf8")) !== policy(session.sourceMounts))
+					const currentMounts = readFileSync("/proc/self/mountinfo", "utf8");
+					if (
+						mountTopologyChanged(session.sourceMounts, currentMounts, [session.sourceRoot], true) ||
+						mountTopologyChanged(session.sourceMounts, currentMounts, paths)
+					)
 						return admissionFailure("stale", "source_mount_policy_changed");
 					const result = await validateTransferredProcessEvidence(
 						evidence,
@@ -1633,8 +1632,7 @@ export class LinuxProcessReuseBackend {
 		const sourceMounts = readFileSync("/proc/self/mountinfo", "utf8");
 		if (
 			input.workspace.metadataMounts !== undefined &&
-			filesystemMountTopology(input.workspace.metadataMounts, [sourceRoot], true) !==
-				filesystemMountTopology(sourceMounts, [sourceRoot], true)
+			mountTopologyChanged(input.workspace.metadataMounts, sourceMounts, [sourceRoot], true)
 		)
 			throw new Error("source mount policy changed during workspace capture");
 		const projection = new ExecutionPathProjection({
@@ -3723,8 +3721,19 @@ async function captureDependencies(
 		if (dependency.kind !== "lock" && external.before.has(dependency.path)) {
 			const initial = external.before.get(dependency.path);
 			// Only a private object created AND removed by this run can discard its metadata.
-			// A retained output's identity must still agree with the object the Actor will see.
+			// A retained output's identity must still agree with the object the Actor will see,
+			// unless replay accepts both clock and confinement_observation taints (matching parent afterWrite).
 			if (dependency.kind !== "metadata" || (await vanishedPrivateObject(dependency.path))) return initial;
+			const accepted = acceptedReplayTaints();
+			if (
+				initial !== undefined &&
+				accepted.includes("clock") &&
+				accepted.includes("confinement_observation")
+			) {
+				taints.add("clock");
+				taints.add("confinement_observation");
+				return initial;
+			}
 		}
 		const physical = session.projection.toPhysical(dependency.path);
 		const relative = physical && relativeFilesystemPath(snapshot.root, physical);
@@ -3752,7 +3761,16 @@ async function captureDependencies(
 			};
 		switch (dependency.kind) {
 			case "metadata":
-				if (entry || changed.has(dependency.path) || !created.has(physical)) return dependency;
+				if (changed.has(dependency.path)) {
+					const accepted = acceptedReplayTaints();
+					if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
+						taints.add("clock");
+						taints.add("confinement_observation");
+						return workspaceDependency(physical, dependency.path, "input");
+					}
+					return dependency;
+				}
+				if (entry || !created.has(physical)) return dependency;
 				break;
 			case "absence":
 				if (

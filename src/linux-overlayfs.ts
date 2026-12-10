@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
@@ -373,6 +373,9 @@ async function startLinuxOverlayfs(
 				throw failure("exited before mount was ready");
 		});
 		if (!ready) throw failure("mount timed out");
+		// Prime fuse-overlayfs root opendir before capturing overlayRootStat so upperRoot's
+		// relatime does not spuriously advance during a tracee's first openat(O_DIRECTORY).
+		await readdir(root);
 		return { root, upperRoot, workRoot, close };
 	} catch (error) {
 		onDegraded?.(`mount startup failed: ${errorMessage(error)}`);

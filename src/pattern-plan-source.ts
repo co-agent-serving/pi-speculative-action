@@ -461,7 +461,7 @@ export function createPatternPlanSource({
 				turn_started: ({ startInput, settings }) => observeTurn(startInput, settings),
 				turn_finished: async ({ startInput, settings, terminal }) => {
 					observeTurn(startInput, settings, terminal);
-					await lifecycle.run(() => flushStores());
+					if (terminal) await lifecycle.run(() => flushStores());
 				},
 				session_closed: () =>
 					lifecycle.run(async () => {

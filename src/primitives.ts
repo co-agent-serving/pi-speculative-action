@@ -81,9 +81,6 @@ export function isSafeCount(value: unknown, minimum = 0, maximum = Number.MAX_SA
 export function isFiniteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
-export function isNonNegativeFinite(value: unknown): value is number {
-	return isFiniteNumber(value) && value >= 0;
-}
 /** Clamp measured values; non-finite and missing evidence contributes zero. */
 export function nonNegativeFinite(value: unknown): number {
 	return isFiniteNumber(value) ? Math.max(0, value) : 0;
@@ -96,9 +93,6 @@ export function positiveCount(value: unknown): number {
 }
 export function finiteNumber(value: unknown): number | undefined {
 	return isFiniteNumber(value) ? value : undefined;
-}
-export function clampProbability(value: number): number {
-	return Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
 }
 /** Copy and increment own data keys; arbitrary names never address inherited properties. */
 export function incrementCounts(
@@ -121,7 +115,7 @@ export function normalizeLogicalPath(value: string): string {
 }
 /** Preserve the spelling of a resolved physical path; the backing volume may distinguish case. */
 /** An absolute POSIX path without an empty, `.` or `..` segment, or trailing slash (optionally disallowing `\`). */
-function isNormalizedAbsolutePosix(value: string, rejectBackslash = false): boolean {
+export function isNormalizedAbsolutePosix(value: string, rejectBackslash = false): boolean {
 	const len = value.length;
 	if (len === 0 || value.charCodeAt(0) !== 47) return false;
 	if (len === 1) return rejectBackslash;

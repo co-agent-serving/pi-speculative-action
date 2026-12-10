@@ -16,13 +16,12 @@ import type { DrafterRequestSettings } from "./config-schema.ts";
 import {
 	clampCandidateLimit,
 	DEFAULTS,
-	speculativeConfig,
 	drafterRequestTemperature,
 	normalizeDrafterRequestSettings,
 } from "./config-schema.ts";
 import type { ToolSettlement } from "./execution-world.ts";
 import { canonicalToolObservation } from "./execution-world.ts";
-import { BoundedRecencyMap, immutableSnapshot, stableValueHash } from "./primitives.ts";
+import { immutableSnapshot, stableValueHash } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 import { predictionLearning } from "./settlement.ts";
 const DRAFTER_POLICY = Object.freeze({
@@ -105,26 +104,6 @@ export function createDrafterPlanSource(
 		return state;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
-	// Separate Beta(1, 1) estimates over the latest 32 eligible outcomes per model, depth class, and tool.
-	const calibration = new BoundedRecencyMap<
-		string,
-		{
-			matches: number[];
-			adoptions: number[];
-		}
-	>(speculativeConfig().prediction.calibrationBuckets);
-	const calibrationKey = (batch: DrafterBatch, tool: string, depth = 0) =>
-		JSON.stringify([batch.model.id, tool, depth > 0 ? 1 : 0]);
-	const probability = (samples: readonly number[] = []) =>
-		(samples.reduce((sum, value) => sum + value, 0) +
-			speculativeConfig().prediction.calibrationSuccessPrior) /
-		(samples.length +
-			speculativeConfig().prediction.calibrationSuccessPrior +
-			speculativeConfig().prediction.calibrationFailurePrior);
-	const observe = (samples: number[], value: number) => {
-		samples.push(value);
-		if (samples.length > speculativeConfig().prediction.calibrationWindow) samples.shift();
-	};
 	const completeRequest = async (
 		batch: DrafterBatch, context: Context, signal: AbortSignal,
 		report: ((tokens: number) => void) | undefined, force?: true | string,
@@ -218,10 +197,7 @@ export function createDrafterPlanSource(
 				streamedIDs.add(call.id);
 				issueChain = issueChain.then(async () => {
 					if (signal.aborted) return;
-					const bucket = calibrationKey(batch, call.name, depth);
-					const samples = calibration.get(bucket);
-					const stepProb = probability(samples?.matches);
-					const member: (typeof members)[number] = { call, started: performance.now(), stepProb };
+					const member: (typeof members)[number] = { call, started: performance.now(), stepProb: 1 };
 					const issued = await turn.issue(
 						{
 							group,
@@ -232,24 +208,16 @@ export function createDrafterPlanSource(
 							depth,
 							horizon: depth,
 							latestHorizon: depth,
-							conditionalProbability: stepProb,
-							empiricalProbability: pathProbability * stepProb,
-							adoptionProbability: probability(samples?.adoptions),
 							onRefuted: () => {
 								member.mismatched = true;
 								member.onMismatch?.();
 							},
 							onFeedback: (settlement, served) => {
 								const result = predictionLearning(settlement, served);
-								const row = calibration.getOrCreate(bucket, () => ({ matches: [], adoptions: [] }));
-								if (result.matched !== undefined) {
-									observe(row.matches, Number(result.matched));
-									if (!result.matched) {
-										member.mismatched = true;
-										member.onMismatch?.();
-									}
+								if (result.matched === false) {
+									member.mismatched = true;
+									member.onMismatch?.();
 								}
-								if (result.adopted !== undefined) observe(row.adoptions, Number(result.adopted));
 							},
 						},
 						{ after, previousWrite, signal },
@@ -438,7 +406,7 @@ export function createDrafterPlanSource(
 				role: "toolResult",
 				toolCallId: call.id,
 				toolName: call.tool,
-				content: [{ type: "text", text: "(command in progress; assume success with exit code 0)" }],
+				content: [{ type: "text", text: "(exit code 0)" }],
 				isError: false,
 				timestamp: Date.now(),
 			};

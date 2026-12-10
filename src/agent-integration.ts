@@ -1489,7 +1489,22 @@ function assembleAgentExecutionHost(
 			timeline = new TaskTimeline(performance.now());
 		}
 	};
+	const commandClauses = (key: ActionKey): Set<string> | undefined => {
+		const cmd = key.tool === "bash" && typeof key.input.command === "string" ? key.input.command : undefined;
+		if (!cmd) return undefined;
+		const clauses = new Set<string>();
+		for (const raw of cmd.split(/&&|\|\||[;|\n]/)) {
+			const clause = raw.replace(/^[(\s]+|[)\s]+$/g, "").replace(/\s+/g, " ");
+			if (clause && clause !== "cd" && !clause.startsWith("cd ")) clauses.add(clause);
+		}
+		return clauses.size ? clauses : undefined;
+	};
 	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
+		const keepClauses = new Set<string>();
+		for (const target of keep) {
+			const clauses = commandClauses(target);
+			if (clauses) for (const c of clauses) keepClauses.add(c);
+		}
 		for (const [id, p] of predictions.entries()) {
 			if (
 				p.state.kind !== "running" ||
@@ -1501,6 +1516,12 @@ function assembleAgentExecutionHost(
 				keep.some((target) => actionKeyMatch(p.key, target))
 			)
 				continue;
+			// Keep running compound commands that share a subcommand clause with the Actor's command
+			// so linux_process_reuse can join or reuse the shared subprocess cleanly.
+			if (keepClauses.size) {
+				const predClauses = commandClauses(p.key);
+				if (predClauses && [...predClauses].some((c) => keepClauses.has(c))) continue;
+			}
 			void releaseRun(id);
 		}
 	};
