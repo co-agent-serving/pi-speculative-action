@@ -130,7 +130,6 @@ export const ACTOR_PROBE_SCHEDULE: ActorProbeSchedule = Object.freeze({
 const FORK_PROBING_POLICY = Object.freeze({
 	batchIdHashLength: 32,
 	prewarmWaitMaxMs: 3500,
-	retryScaleDivisor: 2,
 });
 interface PendingFork {
 	readonly schedule: ActorProbeSchedule;
@@ -283,11 +282,7 @@ export class ActorForkPlanSource {
 			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
-		const retryGap = Math.max(
-			pending.schedule.retryStreamUpdates,
-			Math.floor(pending.outputChunks / FORK_PROBING_POLICY.retryScaleDivisor),
-		);
-		pending.retryAt = pending.outputChunks + retryGap;
+		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates;
 		pending.attempts++;
 		return {
 			attempt: pending.attempts,

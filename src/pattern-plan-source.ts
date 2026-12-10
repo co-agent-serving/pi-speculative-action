@@ -19,11 +19,7 @@ import { stableValueHash } from "./primitives.ts";
 import { SourceRequestSuppressed, type SpeculativeActionSettings } from "./settlement.ts";
 import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
-const PATTERN_SOURCE_POLICY = Object.freeze({
-	maxPeerSignaturesPerTurn: 2,
-	peerPathPriorProbability: 0.5,
-	predictionIdHashLength: 16,
-});
+const PATTERN_ID_HASH_LENGTH = 16;
 export interface PatternPlanSourceController {
 	readonly source: CallGenerator;
 	readonly connect: (runtime: AgentRuntime) => () => void;
@@ -278,7 +274,6 @@ export function createPatternPlanSource({
 			if (!store) return;
 			let peerSeen = peerSignaturesByTurn.get(turn);
 			if (!peerSeen) peerSignaturesByTurn.set(turn, (peerSeen = new Set()));
-			if (peerSeen.size >= PATTERN_SOURCE_POLICY.maxPeerSignaturesPerTurn) return;
 			const events = calls.map((p) =>
 				predictedEvent(turn.startInput, p.key, p.output, 0, turn.data.patternIdentities),
 			);
@@ -298,7 +293,7 @@ export function createPatternPlanSource({
 				policy,
 				{
 					visitedPatternIDs: [group],
-					pathProbability: PATTERN_SOURCE_POLICY.peerPathPriorProbability,
+					pathProbability: 1,
 					baseHorizon: 1,
 				},
 				turn.data.patternIdentities,
@@ -406,5 +401,5 @@ export function createPatternPlanSource({
 	};
 }
 function patternPredictionID(actionIdentity: string, parentActionID = "root"): string {
-	return `pattern:${stableValueHash({ actionIdentity, parentActionID }).slice(0, PATTERN_SOURCE_POLICY.predictionIdHashLength)}`;
+	return `pattern:${stableValueHash({ actionIdentity, parentActionID }).slice(0, PATTERN_ID_HASH_LENGTH)}`;
 }

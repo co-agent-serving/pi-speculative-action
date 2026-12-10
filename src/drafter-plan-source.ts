@@ -177,14 +177,12 @@ export function createDrafterPlanSource(
 		group: string,
 		depth = 0,
 		after?: string,
-		pathProbability = 1,
 		allowCascade = true,
 	): Promise<void> => {
 		await turn.request("drafter", depth ? "continuation" : "proposal", signal, async (signal, report) => {
 			const members: (DrafterCall & {
 				issued?: GeneratedCall;
 				started: number;
-				stepProb: number;
 				mismatched?: boolean;
 				onMismatch?: () => void;
 			})[] = [];
@@ -201,7 +199,7 @@ export function createDrafterPlanSource(
 				streamedIDs.add(call.id);
 				issueChain = issueChain.then(async () => {
 					if (signal.aborted) return;
-					const member: (typeof members)[number] = { call, started: performance.now(), stepProb: 1 };
+					const member: (typeof members)[number] = { call, started: performance.now() };
 					const issued = await turn.issue(
 						{
 							group,
@@ -283,7 +281,6 @@ export function createDrafterPlanSource(
 				members.length > 0 &&
 				members.every((m) => Boolean(m.issued))
 			) {
-				const nextPathProb = pathProbability * Math.max(...members.map((m) => m.stepProb));
 				const continueAfterActual = async () => {
 					const parentMismatch = new AbortController();
 					for (const m of members) {
@@ -320,7 +317,6 @@ export function createDrafterPlanSource(
 						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
 						depth + 1,
 						previousWrite ?? after,
-						nextPathProb,
 						false,
 					);
 				};
@@ -359,7 +355,7 @@ export function createDrafterPlanSource(
 			[...results],
 		);
 		const options = temperature === undefined ? batch.options : { ...batch.options, temperature };
-		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, 1, false);
+		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, false);
 	};
 	const source: CallGenerator = {
 		async start(turn) {
@@ -375,7 +371,6 @@ export function createDrafterPlanSource(
 						turn.signal,
 						"drafter:" + turn.startInput.turnID + ":" + index,
 						0, undefined,
-						1,
 						index === 0,
 					),
 				),
