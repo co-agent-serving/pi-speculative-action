@@ -548,6 +548,7 @@ export class LinuxProcessReuseBackend {
 	readonly storage: ExecutionWorldStorageControl;
 	private readonly options: LinuxProcessBackendOptions;
 	private ready?: Promise<ReadyBackend>;
+	private platformFingerprint?: Promise<Sha256Digest>;
 	private heldExec?: {
 		readonly controller: AbortController;
 		readonly ready: Promise<LinuxHeldExecBoundary>;
@@ -1864,12 +1865,17 @@ export class LinuxProcessReuseBackend {
 		this.ready ??= TimelineInterval.collect(() => this.probe()).then((result) => result.output);
 		return this.ready;
 	}
-	private async resolvePlatformFingerprint(): Promise<Sha256Digest> {
-		const native =
-			nativeFilesystem ?? nativeProcessLibrary(await resolveLinuxExecHelper(this.options.heldExecBinary));
-		const uts = Buffer.alloc(UTSNAME_BYTES);
-		if (native(-16, uts) !== 0) throw new Error("cannot read the kernel UTS identity");
-		return sha256Digest(uts);
+	private resolvePlatformFingerprint(): Promise<Sha256Digest> {
+		return (this.platformFingerprint ??= (async () => {
+			const native =
+				nativeFilesystem ?? nativeProcessLibrary(await resolveLinuxExecHelper(this.options.heldExecBinary));
+			const uts = Buffer.alloc(UTSNAME_BYTES);
+			if (native(-16, uts) !== 0) throw new Error("cannot read the kernel UTS identity");
+			return sha256Digest(uts);
+		})().catch((error) => {
+			this.platformFingerprint = undefined;
+			throw error;
+		}));
 	}
 	private async probe() {
 		if (process.platform !== "linux") throw new Error("Linux host required");

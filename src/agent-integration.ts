@@ -1521,26 +1521,7 @@ function assembleAgentExecutionHost(
 			timeline = new TaskTimeline(performance.now());
 		}
 	};
-	const commandClauses = (key: ActionKey): Set<string> | undefined => {
-		const cmd = key.tool === "bash" && typeof key.input.command === "string" ? key.input.command : undefined;
-		if (!cmd) return undefined;
-		const clauses = new Set<string>();
-		for (const raw of cmd.split(/&&|\|\||[;|\n]/)) {
-			const clause = raw
-				.replace(/(?:^|\s)(?:\d*>>?|\d*<&|\d*>&|&>>?)\s*(?:&\d+|\S+)/g, "")
-				.replace(/^[(\s]+|[)\s]+$/g, "")
-				.replace(/^(?:then|do|else|elif|!)\s+/, "")
-				.replace(/\s+/g, " ");
-			if (clause && clause !== "cd" && !clause.startsWith("cd ")) clauses.add(clause);
-		}
-		return clauses.size ? clauses : undefined;
-	};
 	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
-		const keepClauses = new Set<string>();
-		for (const target of keep) {
-			const clauses = commandClauses(target);
-			if (clauses) for (const c of clauses) keepClauses.add(c);
-		}
 		for (const [id, p] of predictions.entries()) {
 			if (
 				p.state.kind !== "running" ||
@@ -1552,12 +1533,6 @@ function assembleAgentExecutionHost(
 				keep.some((target) => actionKeyMatch(p.key, target))
 			)
 				continue;
-			// Keep running compound commands that share a subcommand clause with the Actor's command
-			// so linux_process_reuse can join or reuse the shared subprocess cleanly.
-			if (keepClauses.size) {
-				const predClauses = commandClauses(p.key);
-				if (predClauses && [...predClauses].some((c) => keepClauses.has(c))) continue;
-			}
 			void releaseRun(id);
 		}
 	};
@@ -1649,39 +1624,7 @@ function assembleAgentExecutionHost(
 					(knownActions || !turn || (previews.get(turn)?.size ?? 0) <= 1)
 				)
 					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action], true);
-				const lookaheadDelayMs = speculativeConfig().drafter.drafterInflightLookaheadDelayMs;
-				let lookaheadTimer: ReturnType<typeof setTimeout> | undefined;
-				if (
-					turn &&
-					lookaheadDelayMs > 0 &&
-					currentSettings.enabled &&
-					(!knownActions || knownActions.length <= 1)
-				) {
-					lookaheadTimer = setTimeout(() => {
-						lookaheadTimer = undefined;
-						if (closed || signal?.aborted || (turn.continuationSignal ?? turn.signal).aborted) return;
-						for (const generator of generators)
-							if (generator.onLongAction)
-								void pending
-									.track(
-										Promise.resolve(
-											generator.onLongAction(turn, {
-												id: identity.id,
-												tool: call.tool,
-												input: call.input,
-											}),
-										),
-									)
-									.catch(() => {});
-					}, lookaheadDelayMs);
-					lookaheadTimer.unref?.();
-				}
-				let result: Awaited<ReturnType<typeof session.execute>>;
-				try {
-					result = await measured(call, () => session.execute(call, { signal }));
-				} finally {
-					if (lookaheadTimer !== undefined) clearTimeout(lookaheadTimer);
-				}
+				const result = await measured(call, () => session.execute(call, { signal }));
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());

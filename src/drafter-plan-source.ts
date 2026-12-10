@@ -402,32 +402,6 @@ export function createDrafterPlanSource(
 				writers[0]?.run.runID,
 			);
 		},
-		async onLongAction(turn, call) {
-			if (!enabled(turn)) return;
-			const agentCall: AgentToolCall = {
-				type: "toolCall",
-				id: call.id,
-				name: call.tool,
-				arguments: { ...call.input },
-			};
-			const synthetic: ToolResultMessage = {
-				role: "toolResult",
-				toolCallId: call.id,
-				toolName: call.tool,
-				content: [{ type: "text", text: "(exit code 0)" }],
-				isError: false,
-				timestamp: Date.now(),
-			};
-			await continueFrom(
-				turn,
-				[agentCall],
-				[synthetic],
-				"inflight:" + stableValueHash([call.tool, call.input]),
-				"drafter:inflight:" + turn.startInput.turnID,
-				undefined,
-				0,
-			);
-		},
 	};
 	return {
 		source,
