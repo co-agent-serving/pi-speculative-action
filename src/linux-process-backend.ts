@@ -427,6 +427,7 @@ const MAX_PROCESS_ANCESTOR_DEPTH = 32;
 interface ObservedProcessLineage {
 	readonly pid: number;
 	readonly ancestors: readonly number[];
+	readonly exitOrder: number;
 }
 function readProcessAncestors(pid: number): readonly number[] {
 	const ancestors: number[] = [];
@@ -449,20 +450,28 @@ function readProcessAncestors(pid: number): readonly number[] {
 	}
 	return ancestors;
 }
-/** Drop learned child launches whose ancestor process is already retained in the same native observation. */
+/** Drop learned child launches whose enclosing ancestor process is already retained in the same native observation. */
 function dominantBindings(
 	bindings: ReadonlyMap<number, ProcessExecutionBinding>,
 	lineage: ReadonlyMap<number, ObservedProcessLineage>,
 ): readonly ProcessExecutionBinding[] {
-	const learnedPids = new Set<number>();
+	const activeByPid = new Map<number, Array<{ readonly startOrder: number; readonly exitOrder: number }>>();
 	for (const order of bindings.keys()) {
 		const info = lineage.get(order);
-		if (info) learnedPids.add(info.pid);
+		if (!info) continue;
+		const spans = activeByPid.get(info.pid) ?? [];
+		spans.push({ startOrder: order, exitOrder: info.exitOrder });
+		activeByPid.set(info.pid, spans);
 	}
 	const filtered = new Map<number, ProcessExecutionBinding>();
 	for (const [order, binding] of bindings) {
 		const info = lineage.get(order);
-		if (info?.ancestors.some((ancestor) => learnedPids.has(ancestor))) continue;
+		const subsumed = info?.ancestors.some((ancestorPid) =>
+			activeByPid
+				.get(ancestorPid)
+				?.some((span) => span.startOrder < order && order <= span.exitOrder),
+		);
+		if (subsumed) continue;
 		filtered.set(order, binding);
 	}
 	return orderedBindings(filtered);
@@ -3216,7 +3225,7 @@ export class LinuxProcessReuseBackend {
 						: undefined,
 				});
 			}
-			const lineage: ObservedProcessLineage | undefined =
+			const lineage: Omit<ObservedProcessLineage, "exitOrder"> | undefined =
 				observation && !observation.closed
 					? { pid: process.pid, ancestors: readProcessAncestors(process.pid) }
 					: undefined;
@@ -3254,7 +3263,11 @@ export class LinuxProcessReuseBackend {
 							}
 							if (observation!.bindings.size < limit) {
 								observation!.bindings.set(order, binding);
-								if (lineage) observation!.bindingLineage.set(order, lineage);
+								if (lineage)
+									observation!.bindingLineage.set(order, {
+										...lineage,
+										exitOrder: Atomics.load(observation!.ordering, 0),
+									});
 								observation!.learned.set(weakKey, order);
 							}
 						}
@@ -3316,7 +3329,11 @@ export class LinuxProcessReuseBackend {
 							observation.bindings.size < this.store.limits.maxCertificates
 						) {
 							observation.bindings.set(order, binding);
-							if (lineage) observation.bindingLineage.set(order, lineage);
+							if (lineage)
+								observation.bindingLineage.set(order, {
+									...lineage,
+									exitOrder: Atomics.load(observation.ordering, 0),
+								});
 						}
 						// Native acknowledgement consumes borrowed inputs; lookup alone is validation.
 						observation.computations.push(computation);

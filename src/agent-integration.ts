@@ -809,6 +809,7 @@ function assembleAgentExecutionHost(
 	];
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
 	const activePreparedRuns = new Map<string, string>();
+	const supersededPreparedRuns = new Set<string>();
 	const pendingPreparedAdoption = new Set<string>();
 	const preparedUnadopted = new Set<string>();
 	const forgetRemembered = (id: string) => {
@@ -1403,7 +1404,8 @@ function assembleAgentExecutionHost(
 					const runningId = activePreparedRuns.get(id);
 					if (runningId) {
 						activePreparedRuns.delete(id);
-						void releaseRun(runningId);
+						supersededPreparedRuns.add(runningId);
+						await releaseRun(runningId);
 					}
 				}
 				const slotBudget = Math.min(PREPARED_OPERATION_POLICY.maxSlotsPerMutation, Math.max(1, settings.maxConcurrentActions ?? 1));
@@ -1439,12 +1441,14 @@ function assembleAgentExecutionHost(
 							run.completion.then(
 								(completion) => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
-									if (completion.status !== "completed" && !closed) forgetRemembered(id);
+									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
+									if (completion.status !== "completed" && !wasSuperseded && !closed) forgetRemembered(id);
 									return releaseRun(run.runID);
 								},
 								() => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
-									if (!closed) forgetRemembered(id);
+									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
+									if (!wasSuperseded && !closed) forgetRemembered(id);
 									return releaseRun(run.runID);
 								},
 							),
@@ -1525,6 +1529,7 @@ function assembleAgentExecutionHost(
 			const clause = raw
 				.replace(/(?:^|\s)(?:\d*>>?|\d*<&|\d*>&|&>>?)\s*(?:&\d+|\S+)/g, "")
 				.replace(/^[(\s]+|[)\s]+$/g, "")
+				.replace(/^(?:then|do|else|elif|!)\s+/, "")
 				.replace(/\s+/g, " ");
 			if (clause && clause !== "cd" && !clause.startsWith("cd ")) clauses.add(clause);
 		}

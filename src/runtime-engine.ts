@@ -902,7 +902,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const floorWait = effect === "workspace_mutation" ? runtimeCfg.exclusiveJoinWaitBaseMs : JOIN_WAIT_POLICY.minJoinWaitMs;
 					const budget =
 						expectedMs > 0
-							? Math.min(maxWait, Math.max(floorWait, Math.round(expectedMs - headStartMs) + floorWait))
+							? Math.max(floorWait, Math.round(expectedMs))
 							: Math.min(
 									maxWait,
 									Math.max(
