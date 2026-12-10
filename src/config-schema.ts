@@ -178,7 +178,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		maxDigestEntries: 65536,
 		maxSymlinkDepth: 40,
 		stabilityAttempts: 3,
-		sandboxDriver: "in_memory" as "in_memory" | "overlayfs" | "git",
+		sandboxDriver: "in_memory" as "in_memory" | "overlayfs",
 		maxPinnedObjects: 64,
 		maxHistoryEntries: 4096,
 		maxTreeEntries: 100000,
@@ -265,7 +265,7 @@ const choices: Readonly<Record<string, readonly string[]>> = {
 	"processReuse.actorObservationMode": ["none", "provenance"],
 	"processReuse.environmentMode": ["exact", "allowlist", "denylist", "isolated"],
 	"selfSpeculation.forkTransport": ["provider", "sidecar", "drafter"],
-	"filesystem.sandboxDriver": ["in_memory", "overlayfs", "git"],
+	"filesystem.sandboxDriver": ["in_memory", "overlayfs"],
 };
 const positiveFields = new Set([
 	"filesystem.concurrency",

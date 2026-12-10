@@ -275,6 +275,7 @@ export function executionDomainProof(
 		seal(
 			dependencies: readonly DynamicDependency[],
 			resolve: (target: string) => string | undefined,
+			ephemeralAbsences?: ReadonlySet<string>,
 		): () => boolean {
 			const objects = new Map<
 				string,
@@ -359,6 +360,7 @@ export function executionDomainProof(
 							supported = false;
 							continue;
 						}
+						const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
 						if (input.kind === "absence") {
 							target = path.dirname(target);
 							for (;;) {
@@ -375,12 +377,12 @@ export function executionDomainProof(
 								}
 							}
 						}
-						const mayHaveSymlink = observe(target, true);
+						const mayHaveSymlink = observe(target, !ephemeralAbsence);
 						// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
 						if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
 							try {
 								const resolved = realpathSync.native(target);
-								if (resolved !== target) observe(resolved, true);
+								if (resolved !== target) observe(resolved, !ephemeralAbsence);
 							} catch (error) {
 								if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 							}

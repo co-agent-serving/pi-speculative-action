@@ -677,3 +677,34 @@ linux("replays output status flag changes onto the caller shared OFD across pipe
 	expect(await b.run(`${probe} | tail -2`)).toBe("line2\nNB=True\n");
 	expect(b.fixture.backend.actorMetrics().hits, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(first.hits);
 });
+
+linux("replays Actor subtrees whose only writes are exclusively created and removed ephemeral paths", async () => {
+	await using b = await openBench("pi-ephemeral-writes-", {
+		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, { enabled: false, prepareObservedOperations: false });
+	await b.fixture.write("preexisting.tmp", "keep\n");
+	await b.fixture.prepare();
+	// Prime workspace directory atime before test so Python's initial os.listdir/stat does not trigger relatime drift.
+	fs.readdirSync(b.fixture.workspace);
+	await b.host.start();
+	const ephemeralScript =
+		"python3 -B -c '" +
+		'import os, tempfile; ' +
+		'd = tempfile.mkdtemp(prefix="pi_eph_"); ' +
+		'p = os.path.join(d, "a.txt"); ' +
+		'fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600); ' +
+		'os.write(fd, b"ok"); os.close(fd); ' +
+		'os.unlink(p); os.rmdir(d); ' +
+		'print("L1\\nL2")' +
+		"'";
+	expect(await b.run(`${ephemeralScript} | head -1`)).toBe("L1\n");
+	const afterFirst = b.fixture.backend.actorMetrics();
+	expect(afterFirst.published, afterFirst.lastError).toBeGreaterThan(0);
+	expect(await b.run(`${ephemeralScript} | tail -1`)).toBe("L2\n");
+	expect(b.fixture.backend.actorMetrics().hits, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(afterFirst.hits);
+	// Soundness: a surviving write or a non-exclusive write to an existing file must not publish.
+	const beforeUnsafe = b.fixture.backend.actorMetrics();
+	expect(await b.run(`python3 -B -c 'open("survive.tmp", "w").write("x"); print("S")' | head -1`)).toBe("S\n");
+	expect(await b.run(`python3 -B -c 'import os; open("preexisting.tmp", "w").write("y"); os.unlink("preexisting.tmp"); print("D")' | head -1`)).toBe("D\n");
+	expect(b.fixture.backend.actorMetrics().published).toBe(beforeUnsafe.published);
+});

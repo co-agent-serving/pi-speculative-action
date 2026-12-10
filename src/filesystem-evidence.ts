@@ -414,10 +414,22 @@ export class FilesystemReadView {
 	private readonly mounts: string;
 	private readonly observed = new Set<string>(["/"]);
 	private readonly reader: typeof nativeFilesystem;
-	private constructor(descriptor: number | "ambient", mounts: string, reader = nativeFilesystem) {
+	private readonly borrowed: boolean;
+	private constructor(
+		descriptor: number | "ambient",
+		mounts: string,
+		reader = nativeFilesystem,
+		borrowed = false,
+	) {
 		this.descriptor = descriptor;
 		this.mounts = mounts;
 		this.reader = reader;
+		this.borrowed = borrowed;
+	}
+	/** Lightweight per-caller view sharing the detached mount tree fd with isolated observed-path tracking. */
+	forkScope(): FilesystemReadView {
+		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
+		return new FilesystemReadView(this.descriptor, this.mounts, this.reader, true);
 	}
 	private get ambient(): boolean {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
@@ -677,7 +689,7 @@ export class FilesystemReadView {
 	async close(): Promise<void> {
 		const descriptor = this.descriptor;
 		this.descriptor = "closed";
-		if (typeof descriptor === "number") closeSync(descriptor);
+		if (!this.borrowed && typeof descriptor === "number") closeSync(descriptor);
 	}
 	[Symbol.asyncDispose](): Promise<void> {
 		return this.close();
@@ -841,9 +853,10 @@ export async function withFilesystemReadView<T>(
 			shared.references++;
 			scope.held = shared;
 		}
-		const result = await capture(owned);
+		const callerView = owned.forkScope();
+		const result = await capture(callerView);
 		try {
-			await owned.verify();
+			await callerView.verify();
 			return result;
 		} catch (error) {
 			const activeScope = scopedReadView.getStore();
@@ -1435,7 +1448,12 @@ export async function captureFilesystemDirectory<Value = undefined>(
 			image.length !== afterEntries.length ||
 			image.some((entry, index) => entry !== identity(afterEntries[index]!))
 		) {
-			throw new FilesystemCaptureChangedError("directory_changed_during_capture");
+			const reason = !info.isDirectory()
+				? "not_directory"
+				: !sameFilesystemIdentity(before, info)
+					? "stat"
+					: "entries";
+			throw new FilesystemCaptureChangedError(`directory_changed_during_capture:${target}:${reason}`);
 		}
 		return { info, entries, computation, value };
 	});

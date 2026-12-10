@@ -97,6 +97,8 @@ export interface ExecutionObservationOptions {
 	readonly guardFilesystemSemanticsWithin?: readonly string[];
 	/** The capture sockets serving the traced command's output (`socket:[inode]`): naming them reveals no outside peer. */
 	readonly outputEndpoints?: readonly string[];
+	/** Paths proven to be exclusively created and removed within this execution with zero net host effect. */
+	readonly ephemeralPaths?: ReadonlySet<string>;
 }
 // Linux x86-64 syscall numbers carried by the collector ABI.
 // Each row starts at its first Linux x86-64 syscall number. Gaps have no entry.
@@ -958,6 +960,121 @@ const unmodeled = new Set(
 		" ",
 	),
 );
+const LINUX_O_CREAT = 0o100;
+const LINUX_O_CREAT_EXCL = 0o300;
+const LINUX_AT_REMOVEDIR = 0x200;
+const EPHEMERAL_ESCAPE_CALLS = new Set([
+	"rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "mknod", "mknodat", "mount", "umount2", "move_mount",
+]);
+function isIgnoredDeviceTarget(target: string, stableDevices: readonly string[]): boolean {
+	return stableDevices.includes(target) || /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target);
+}
+/**
+ * Prove whether every non-device write in an execution subtree only touched paths that were
+ * exclusively created, never escaped via rename/link, never touched outside the subtree, and
+ * removed before exit. Caller must still confirm returned top-level paths are ENOENT on disk.
+ */
+export function findEphemeralSubtreeWrites(
+	snap: TraceTail,
+	stableDevices: readonly string[],
+	execution?: { readonly pid: number; readonly start: number },
+): Set<string> | undefined {
+	const byPid = snap.index?.byPid;
+	if (!byPid) return undefined;
+	const selected = new Map<number, number>();
+	const ordered: BinaryRecord[] = [];
+	if (execution) {
+		if (!byPid.has(execution.pid)) return undefined;
+		selected.set(execution.pid, execution.start);
+		for (const [pid, start] of selected) {
+			for (const record of byPid.get(pid)?.slice(start) ?? []) {
+				if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
+				if (!record.broker) ordered.push(record);
+			}
+		}
+	} else {
+		for (const [pid, lines] of byPid) {
+			selected.set(pid, 0);
+			for (const record of lines) if (!record.broker) ordered.push(record);
+		}
+	}
+	ordered.sort((a, b) => a.order - b.order);
+	const writtenPaths = new Set<string>();
+	for (const record of ordered) {
+		const ok = record.result !== undefined && record.result >= 0;
+		if (!ok || !writesFile(record)) continue;
+		if (!record.paths?.length) {
+			if (!endpoint(record.anchors[0])) return undefined;
+			continue;
+		}
+		for (const target of record.paths) {
+			if (!isIgnoredDeviceTarget(target, stableDevices)) writtenPaths.add(target);
+		}
+	}
+	if (!writtenPaths.size) return writtenPaths;
+	if (execution) {
+		for (const [pid, lines] of byPid) {
+			const cutoff = selected.get(pid);
+			const end = cutoff === undefined ? lines.length : cutoff;
+			for (let i = 0; i < end; i++) {
+				for (const target of lines[i]!.paths ?? []) {
+					if (writtenPaths.has(target)) return undefined;
+				}
+			}
+		}
+	}
+	const states = new Map<string, "absent" | "file" | "dir">();
+	const completed = new Set<string>();
+	for (const record of ordered) {
+		if (record.incomplete || record.unsupported || record.pending) {
+			if (!record.paths?.length || record.paths.some((p) => writtenPaths.has(p))) return undefined;
+			continue;
+		}
+		if (!record.paths?.length) continue;
+		const ok = record.result !== undefined && record.result >= 0;
+		const { name, args } = record;
+		for (const target of record.paths) {
+			if (!writtenPaths.has(target)) continue;
+			if (EPHEMERAL_ESCAPE_CALLS.has(name)) return undefined;
+			const state = states.get(target) ?? "absent";
+			if (!ok) {
+				if (state === "absent" && record.result !== -2 && record.result !== -20) return undefined;
+				continue;
+			}
+			const openFlags = name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
+			const parentOwnedDir = states.get(path.posix.dirname(target)) === "dir";
+			const isExclFileCreate =
+				((name === "open" || name === "openat") &&
+					((openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
+						(parentOwnedDir && (openFlags & LINUX_O_CREAT) !== 0))) ||
+				(parentOwnedDir && name === "creat");
+			const isDirCreate = name === "mkdir" || name === "mkdirat";
+			const isFileRemove =
+				name === "unlink" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) === 0);
+			const isDirRemove =
+				name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0);
+			if (state === "absent") {
+				if (isExclFileCreate) states.set(target, "file");
+				else if (isDirCreate) states.set(target, "dir");
+				else return undefined;
+			} else if (state === "file") {
+				if (isFileRemove) {
+					states.set(target, "absent");
+					completed.add(target);
+				} else if (isExclFileCreate || isDirCreate || isDirRemove) return undefined;
+			} else {
+				if (isDirRemove) {
+					states.set(target, "absent");
+					completed.add(target);
+				} else if (isExclFileCreate || isDirCreate || isFileRemove) return undefined;
+			}
+		}
+	}
+	for (const target of writtenPaths) {
+		if (states.get(target) !== "absent" || !completed.has(target)) return undefined;
+	}
+	return writtenPaths;
+}
 export async function observeExecution(
 	source: TraceTail,
 	executable: string,
@@ -1056,11 +1173,13 @@ export async function observeExecution(
 	let outputBytes = 0;
 	let lastOutputEnd = -Infinity;
 	let streamMetadataObserved = false;
+	const ephemeral = options.ephemeralPaths;
 	const add = (name: string, role: DependencyRole, failure?: "ENOENT" | "ENOTDIR") => {
 		if (mapped.get(name) !== "executable") mapped.set(name, role);
 		failures.set(name, failures.has(name) && failures.get(name) !== failure ? undefined : failure);
 	};
 	const mutation = (name: string) => {
+		if (ephemeral?.has(name)) return;
 		const local = relative(name);
 		if (local !== undefined) written.add(local);
 		else external.add(name);
@@ -1317,9 +1436,11 @@ export async function observeExecution(
 		}
 		if (name === "getdents" || name === "getdents64") {
 			if (ok && paths?.length) {
-				listed.add(paths[0]!);
-				add(paths[0]!, "input");
-				taints.add("descriptor_observation");
+				if (!ephemeral?.has(paths[0]!)) {
+					listed.add(paths[0]!);
+					add(paths[0]!, "input");
+					taints.add("descriptor_observation");
+				}
 			} else if (ok) {
 				unsupported(name);
 				incomplete.add("unmodeled_metadata:" + name + ":" + pid);
@@ -1342,6 +1463,7 @@ export async function observeExecution(
 			}
 			const followSymlinks = name !== "lstat" && !(Number(args[name === "statx" ? 2 : 3] ?? 0n) & 0x100);
 			for (const path of paths) {
+				if (ephemeral?.has(path)) continue;
 				const key = [path, followSymlinks, record.stat.fields?.join(",")].join("\0");
 				const afterWrite = external.has(path) || written.has(relative(path) ?? "\0");
 				const before = metadata.get(key);
@@ -1368,6 +1490,7 @@ export async function observeExecution(
 				: undefined;
 		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
 		for (const file of paths ?? []) {
+			if (ephemeral?.has(file)) continue;
 			add(file, isExec(name) ? "executable" : "input", failure);
 			if (
 				(result === -39 || result === -17) &&
@@ -1399,9 +1522,15 @@ export async function observeExecution(
 			if (path.posix.isAbsolute(item)) external.add(item);
 			else written.add(item);
 		}
+	if (ephemeral?.size) {
+		for (const target of ephemeral) {
+			if (!ephemeral.has(path.posix.dirname(target))) add(target, "input", "ENOENT");
+		}
+	}
 	const touched = new Set(
 		[
 			...external,
+			...(ephemeral ?? []),
 			...[...written].flatMap((name) => roots.map((root) => path.posix.join(root, name))),
 		].flatMap((name) => [name, path.posix.dirname(name)]),
 	);

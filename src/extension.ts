@@ -44,14 +44,9 @@ import {
 	executionCapabilityStatus,
 	type ExecutionWorldDiagnosticSnapshot,
 	type ExecutionWorldHealthState,
-	type SpeculativeExecution,
 	type WorldReuseMetrics,
 } from "./execution-world.ts";
-import {
-	checkLinuxEnvironment,
-	installLinuxDependencies,
-	LinuxProcessReuseBackend,
-} from "./linux-process-backend.ts";
+import { LinuxProcessReuseBackend } from "./linux-process-backend.ts";
 import {
 	adaptProcessToolOperations,
 	createControlledBashOperations,
@@ -73,7 +68,6 @@ import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts"
 import {
 	SelfSpeculationCoordinator,
 	type SelfSpeculationCoordinatorSnapshot,
-	type SelfSpeculationSettings,
 } from "./self-speculation.ts";
 import { ActorStreamPreviewTracker } from "./settlement.ts";
 import {
@@ -84,57 +78,7 @@ import {
 } from "./task-timing.ts";
 import { resolvePatternWorkspaceIdentity, WorkspaceSandboxService } from "./workspace-sandbox.ts";
 const STATUS_KEY = "speculative-action";
-const CLOSE = "Close";
-const BACK = "Back";
-const USE_ACTIVE_MODEL = "Use active model";
-const CUSTOM_MODEL = "Custom model...";
 export type EffectiveSpeculativeActionSettings = ReturnType<typeof normalizeSpeculativeActionSettings>;
-const SETTING_LABELS: Readonly<Record<string, string>> = {
-	enabled: "Speculative production",
-	reuseEnabled: "Cache & reuse",
-	candidateLimit: "Candidate requests per Actor decision",
-	maxConcurrentActions: "Speculative resource units per session",
-	resourceCacheMaxEntries: "Live result entries",
-	resourceCacheMaxBytes: "Live result memory",
-	executionStoreMaxEntries: "Reusable command history entries",
-	executionStoreMaxBytes: "Reusable command history memory",
-	drafterTemperatureMin: "Minimum sampling temperature",
-	drafterTemperatureMax: "Maximum sampling temperature",
-	prepareObservedOperations: "Prepare observed operations",
-	"executionRouting.primary": "Unified execution environment",
-	"executionRouting.nativeFallback": "Local safe fallback",
-	searchExecution: "Search execution",
-	drafterMaxDepth: "Drafter out-of-order follow-up batches",
-	drafterDeterministicCandidates: "Temperature-0 Drafter candidates",
-	"selfSpeculation.endpoint": "Control service URL",
-	"selfSpeculation.requestIDField": "Provider request ID field",
-	"selfSpeculation.candidatePath": "Candidate registration path",
-	"selfSpeculation.forkPath": "Actor probe path",
-	"selfSpeculation.clearPath": "Clear request path",
-	"selfSpeculation.capabilitiesPath": "Capabilities path",
-	"selfSpeculation.maxCandidates": "Candidates sent per Actor decision",
-	"selfSpeculation.maxDraftTokens": "Draft-token limit per candidate",
-	"selfSpeculation.actorProfile": "Actor tool-call Profile ('auto' to derive)",
-	"selfSpeculation.draftFormat": "Target tool-call format",
-	"selfSpeculation.draftBoundary": "Target tool-call boundary override ('auto' to derive)",
-	"selfSpeculation.timeoutMs": "Control request timeout (ms)",
-	"selfSpeculation.forkTemperature": "Actor probe temperature",
-	"selfSpeculation.forkDecoder": "Forked tool-call decoder",
-	"selfSpeculation.forkForcedPrefix": "Forced tool-call prefix override ('auto' to derive)",
-	"selfSpeculation.apiKeyEnv": "Authentication token environment variable name (not the token)",
-	"patternAware.maxContextLength": "Previous actions used as context",
-	"patternAware.maxFutureGap": "Maximum skipped Actor decisions",
-	"patternAware.maxPatterns": "Stored pattern limit",
-	"patternAware.beamWidth": "Alternatives retained per tool",
-	"patternAware.maxPredictionDepth": "Maximum predicted tool steps",
-	drafterEnabled: "Enabled",
-	"selfSpeculation.enabled": "Verify predicted calls during Actor decoding",
-	"selfSpeculation.forkEnabled": "Actor probe prediction",
-	"selfSpeculation.forkActionEnabled": "Use forked calls for tool pre-execution",
-	"selfSpeculation.forkTransport": "Integration",
-	"patternAware.enabled": "Pattern predictions (learning stays active)",
-	"patternAware.multiStepEnabled": "Predict follow-up tool steps",
-};
 export type SpeculativeActionMetrics = SpeculativeTraceSummary & {
 	/** Reuse on the authoritative Actor path, excluding reuse internal to speculative branches. */
 	readonly actorProcessReuse: WorldReuseMetrics;
@@ -200,41 +144,13 @@ export function formatSpeculativeActionStatus(input: {
 }): string {
 	const { settings, metrics } = input;
 	const cache = metrics.cache;
-	const self = settings.selfSpeculation;
 	return [
-		`Speculative production: ${onOff(settings.enabled)}; cache & reuse: ${onOff(settings.reuseEnabled)}; observation and learning remain active`,
-		`Model Drafter: ${onOff(settings.drafterEnabled)}`,
-		`Drafter model: ${settings.draftModel ?? "active model"}`,
-		`Candidate requests per Actor decision: ${settings.candidateLimit}`,
-		`Model Drafter policy: ${settings.drafterMaxDepth} out-of-order follow-up batches; ${settings.drafterDeterministicCandidates} temperature-0 candidates; sampling ${formatNumber(settings.drafterTemperatureMin)}-${formatNumber(settings.drafterTemperatureMax)}`,
-		`Speculative resource units per session: ${settings.maxConcurrentActions}`,
-		`Storage policy: ${settings.resourceCacheMaxEntries} live results/${formatBytes(settings.resourceCacheMaxBytes)}; ${settings.executionStoreMaxEntries} reusable commands/${formatBytes(settings.executionStoreMaxBytes)}`,
-		`Pattern predictions: ${onOff(settings.patternAware.enabled)}; learning active; follow-up steps: ${onOff(settings.patternAware.multiStepEnabled)} (alternatives/tool ${settings.patternAware.beamWidth}, depth ${settings.patternAware.maxPredictionDepth}, gap ${settings.patternAware.maxFutureGap})`,
-
-		`Actor probe: ${self.enabled && self.forkEnabled ? `On (${self.forkTransport})` : "Off"}; target verification ${onOff(self.enabled)}; early tool execution ${self.enabled && self.forkTransport !== "provider" && self.forkEnabled && self.forkActionEnabled ? (self.forkTransport === "drafter" ? "On (Drafter)" : "On") : "Off"}; ${self.maxCandidates} candidates × ${self.maxDraftTokens} draft tokens; Actor Profile=${self.actorProfile}; ${self.draftFormat} (${self.draftBoundary === "auto" ? "automatic" : self.draftBoundary} boundary); ${self.forkTransport === "sidecar" ? self.endpoint : FORK_TRANSPORT_LABELS[self.forkTransport]}`,
-		`Execution routing: admitted providers ${onOff(settings.executionRouting.primary)}; local routes ${onOff(settings.executionRouting.nativeFallback)}; Actor always available`,
-		`Search execution: ${searchExecutionLabel(settings.searchExecution)}`,
-		`Tool calls reused: ${formatRatio(metrics.speculativeHits, metrics.actorActions)}; ${metrics.exactReuseHits} exact, ${metrics.inputReuseHits} inputs`,
-		...formatSubcomputations(metrics),
-		...(hasProcessReuse(metrics.actorProcessReuse)
-			? [`Bash Actor reuse: ${formatActorProcessReuse(metrics.actorProcessReuse)}`]
-			: []),
-		...(hasProcessReuse(metrics.processReuse)
-			? [`Bash work reused inside speculative branches: ${formatProcessWorkReuse(metrics.processReuse)}`]
-			: []),
-		`Predictions: ${formatRatio(metrics.predictionsMatched, metrics.predictionsObserved)} matched; ${formatRatio(metrics.predictionsAdopted, metrics.predictionsMatched)} adopted; unobserved: ${metrics.predictionsSettled - metrics.predictionsObserved}`,
-		`Predictions by source (matched/observed, adopted): ${tallySummary(metrics.predictionsBySource, ([observed = 0, matched = 0, adopted = 0]) => `${matched}/${observed}, ${adopted}`)}`,
-		`Mode results: ${modeSummary(metrics.modesBySource)}`,
-		`Tool calls reused by tool: ${tallySummary(metrics.actorActionsByTool, ([actions = 0, reused = 0]) => `${reused}/${actions}`)}`,
-		...(metrics.lastSourceFailure ? [`Last prediction source failure: ${metrics.lastSourceFailure}`] : []),
-		`Prediction rejections after match: ${countSummary(metrics.predictionRejectedAfterMatch)}`,
-		`Actor candidate rejections: ${countSummary(metrics.actorCandidateRejections)}`,
-		`Candidates: ${metrics.candidateStarted} started; ${metrics.candidateSucceeded} succeeded; ${metrics.candidateFailed} failed; ${metrics.candidateCancelled} cancelled`,
-		metrics.tasks > 0
-			? `Tool timing (${metrics.tasks} completed tasks): ${formatTaskTiming(metrics)}.`
-			: "Tool timing: n/a (no completed task).",
-		`Prediction Drafter tokens (input + output): ${metrics.totalDraftTokens}${metrics.hiddenComputeMs > 0 && !metrics.hiddenComputeIncomplete ? `; ${Math.round((metrics.totalDraftTokens * 1000) / metrics.hiddenComputeMs)} per second of tool computation hidden` : ""}`,
-		`Live speculative results: ${cache.resultEntries}/${cache.cacheCapacity}, ${formatBytes(cache.resultBytes)}/${formatBytes(cache.cacheByteCapacity ?? 0)}; cold: ${cache.cacheCold}; hot: ${cache.cacheHot}; jobs: ${cache.inFlightJobs}; branches: ${cache.branchEntries} (${formatBytes(cache.branchBytes)})`,
+		`spec=${onOff(settings.enabled)} reuse=${onOff(settings.reuseEnabled)} drafter=${onOff(settings.drafterEnabled)} pattern=${onOff(settings.patternAware.enabled)} selfSpec=${onOff(settings.selfSpeculation.enabled)}`,
+		`reused=${formatRatio(metrics.speculativeHits, metrics.actorActions)} (${metrics.exactReuseHits} exact, ${metrics.inputReuseHits} inputs) predictions=${formatRatio(metrics.predictionsMatched, metrics.predictionsObserved)} matched, ${formatRatio(metrics.predictionsAdopted, metrics.predictionsMatched)} adopted`,
+		`candidates=${metrics.candidateStarted} started/${metrics.candidateSucceeded} ok/${metrics.candidateFailed} fail/${metrics.candidateCancelled} cancel`,
+		metrics.tasks > 0 ? `timing (${metrics.tasks}): ${formatTaskTiming(metrics)}` : "timing: n/a",
+		`cache=${cache.resultEntries}/${cache.cacheCapacity} (${formatBytes(cache.resultBytes)}/${formatBytes(cache.cacheByteCapacity ?? 0)}), jobs=${cache.inFlightJobs}, branches=${cache.branchEntries}`,
+		...(metrics.lastSourceFailure ? [`lastSourceFailure=${metrics.lastSourceFailure}`] : []),
 	].join("\n");
 }
 export function createSpeculativeActionExtension(
@@ -575,7 +491,7 @@ async function installController(
 		searchDetail:
 			!closedSearchEnabled() || (search && !search.profile)
 				? "Native Pi"
-				: `${searchExecutionLabel(currentSettings.searchExecution)}; ${search?.profile ? [...search.profile.invocations.keys()].join(", ") + " prepared" : "not checked"}`,
+				: `${currentSettings.searchExecution === "captured" ? "Captured search" : "Native Pi"}; ${search?.profile ? [...search.profile.invocations.keys()].join(", ") + " prepared" : "not checked"}`,
 	});
 	const agentTools = new Map(
 		[
@@ -967,406 +883,95 @@ async function runCommand(
 		ui.notify("Active speculative action settings reset.", "info");
 	} else if (command === "events") {
 		ui.notify(controller.recentEvents().join("\n") || "No speculative action events recorded yet.", "info");
-	} else if (command === "status" || (!command && ctx.mode !== "tui")) {
+	} else if (command === "status" || !command) {
 		await recoverSpeculation(() => controller.refreshExecutionDiagnostics(true));
 		ui.notify(controller.statusText(), "info");
-	} else if (command) ui.notify("Usage: /speculative-action [on|off|status|events|reset]", "warning");
-	else await openSettings(ctx, controller);
-}
-const SETTINGS_PAGES: Readonly<Record<string, readonly string[]>> = {
-	"Speculative action": [
-		"enabled", "reuseEnabled", "Save settings to", "Prediction sources", "Tools & execution",
-		"Advanced settings", "Apply changes", "Discard changes", "Status", "Recent events", "Restore defaults",
-	],
-	"Prediction sources": ["Model Drafter", "Prediction tools", "Actor probe", "Learned patterns"],
-	"Advanced settings": ["Model Drafter", "Actor probe", "Learned patterns", "Concurrency and storage"],
-	"Model Drafter": ["draftModel", ...Object.keys(SETTING_LABELS).filter((k) => k.startsWith("drafter") || k === "candidateLimit")],
-	"Prediction tools": ["tools"],
-	"Tools & execution": ["prepareObservedOperations", "Execution routes", "Check Linux environment", "Install / update Linux dependencies"],
-	"Execution routes": ["executionRouting.primary", "executionRouting.nativeFallback", "searchExecution", "Refresh and show capabilities"],
-	"Actor probe": Object.keys(SETTING_LABELS).filter((k) => k.startsWith("selfSpeculation.")),
-	"Learned patterns": Object.keys(SETTING_LABELS).filter((k) => k.startsWith("patternAware.")),
-	"Concurrency and storage": [
-		...Object.keys(SETTING_LABELS).filter((k) => /^(maxConcurrentActions|resourceCache|executionStore)/.test(k)),
-		"Reclaim reusable command history", "Clear reusable command history",
-	],
-};
-
-async function openSettings(ctx: ExtensionContext, controller: SpeculativeActionController): Promise<void> {
-	const { ui } = ctx;
-	const pages = ["Speculative action"];
-	let applied = controller.editableSettings();
-	let draft = applied;
-	const reload = () => {
-		applied = controller.editableSettings();
-		draft = applied;
-	};
-	const refresh = async () => {
-		await recoverSpeculation(() => controller.refreshExecutionDiagnostics(true));
-		ui.notify(executionWorldSummary(controller.toolCapabilities(), controller.executionRoutes()), "info");
-	};
-	while (pages.length) {
-		const page = pages.at(-1)!;
-		const dirty = !isDeepStrictEqual(draft, applied);
-		const global = controller.settingsScope() === "global";
-		const menu = new Map<string, string>();
-		const available = page === "Prediction tools" ? [...controller.toolCapabilities().keys()] : [];
-		const tools = draft.tools ?? available;
-		const labels: Record<string, string> =
-			pages.length === 1
-				? {
-						"Apply changes": dirty ? "Apply changes (pending)" : "Apply changes",
-						"Prediction sources": `Prediction sources › ${sourceSummary(draft)}`,
-						"Advanced settings": "Advanced settings › tuning, decoding, concurrency, storage",
-						"Save settings to": `Save settings to: ${global ? "All projects" : "This project"}${isDeepStrictEqual(applied, controller.settings()) ? "" : " (this project overrides shared settings)"}`,
-					}
-				: page === "Model Drafter"
-					? { draftModel: `Model: ${draft.draftModel ?? activeModelReference(ctx)}` }
-					: {};
-		const fieldValue = (settings: EffectiveSpeculativeActionSettings, field: string) => {
-			const [group, member] = field.split(".");
-			const record: Record<string, unknown> = member ? Reflect.get(settings, group!) : settings;
-			return record[member ?? group!];
-		};
-		for (const field of SETTINGS_PAGES[page]!) {
-			if (!dirty && field === "Discard changes") continue;
-			if (!global && ["selfSpeculation.endpoint", "selfSpeculation.apiKeyEnv"].includes(field)) continue;
-			if (field === "tools") {
-				menu.set("Use all available tools", field);
-				for (const tool of available)
-					menu.set(`[${tools.includes(tool) ? "x" : " "}] ${tool}`, `tool:${tool}`);
-			} else if (SETTING_LABELS[field]) {
-				const value = fieldValue(draft, field);
-				const display =
-					typeof value === "boolean"
-						? onOff(value)
-						: field.endsWith("Bytes")
-							? formatBytes(Number(value))
-							: (value ?? "None");
-				menu.set(`${SETTING_LABELS[field]}: ${display}`, field);
-			} else menu.set(labels[field] ?? field, field);
-		}
-		const choice = await ui.select(page, [...menu.keys(), pages.length === 1 ? CLOSE : BACK]);
-		const field = choice && menu.get(choice);
-		if (!field) {
-			if (pages.length > 1 || !dirty || (await ui.confirm("Discard changes?", "Close without applying the pending speculative-action changes?")))
-				pages.pop();
-		} else if (SETTINGS_PAGES[field]) pages.push(field);
-		else if (field === "Save settings to") {
-			const scope = await ui.select(field, ["All projects", "This project", BACK]);
-			if (scope !== "All projects" && scope !== "This project") continue;
-			if (dirty && !(await ui.confirm("Discard changes?", "Switch configuration scope without applying?"))) continue;
-			controller.setSettingsScope(scope === "All projects" ? "global" : "project");
-			reload();
-		} else if (field === "Apply changes") {
-			if (!dirty) { ui.notify("No pending speculative-action changes.", "info"); continue; }
-			try {
-				await controller.setSettings(draft);
-				ui.notify("Speculative-action settings applied.", "info");
-			} catch (error) {
-				ui.notify(`Speculative-action settings apply to this session but were not saved: ${errorMessage(error)}`, "error");
-			}
-			reload();
-		} else if (field === "Discard changes") draft = applied;
-		else if (field === "Status" || field === "Recent events") await runCommand(field === "Status" ? "status" : "events", ctx, controller);
-		else if (field === "Check Linux environment") await checkLinuxEnvironment(ctx, refresh);
-		else if (field === "Install / update Linux dependencies") await installLinuxDependencies(ctx, refresh);
-		else if (field === "Refresh and show capabilities") await refresh();
-		else if (field.endsWith("reusable command history")) {
-			const operation = field.startsWith("Clear") ? "clear" : "gc";
-			if (operation === "clear" && !(await ui.confirm("Clear reusable command history?", "Delete all reusable command results and file effects?")))
-				continue;
-			const report = await recoverSpeculation(() => controller.maintainExecutionStorage(operation));
-			ui.notify(report?.text ?? "Reusable command history maintenance failed.", report && !report.failed ? "info" : "warning");
-		} else if (field === "Restore defaults") {
-			if (!(await ui.confirm("Restore defaults?", "Restore tuning values while keeping the production, reuse and source switches?")))
-				continue;
-			const { enabled, reuseEnabled, drafterEnabled, tools, prepareObservedOperations } = draft;
-			const { multiStepEnabled } = draft.patternAware;
-			const { forkEnabled, forkActionEnabled } = draft.selfSpeculation;
-			draft = normalizeSpeculativeActionSettings({
-				enabled, reuseEnabled, drafterEnabled, tools, prepareObservedOperations,
-				patternAware: { enabled: draft.patternAware.enabled, multiStepEnabled },
-				selfSpeculation: { enabled: draft.selfSpeculation.enabled, forkEnabled, forkActionEnabled },
-			});
-		} else if (field === "tools" || field.startsWith("tool:")) {
-			const tool = field.slice(5);
-			const selection = tools.includes(tool) ? tools.filter((name) => name !== tool) : [...tools, tool];
-			draft = normalizeSpeculativeActionSettings({ ...draft, tools: field === "tools" ? undefined : selection });
-		} else if (field === "draftModel") {
-			const models = ctx.modelRegistry.getAvailable().map((m) => `${m.provider}/${m.id}`).sort();
-			const active = `${USE_ACTIVE_MODEL} (${activeModelReference(ctx)})`;
-			let model = await ui.select("Drafter model", [active, ...models, CUSTOM_MODEL, BACK]);
-			if (!model || model === BACK) continue;
-			if (model === CUSTOM_MODEL) model = await ui.input("Custom drafter model", "provider/model");
-			if (model !== undefined)
-				draft = normalizeSpeculativeActionSettings({ ...draft, draftModel: model === active ? undefined : model });
-		} else {
-			const label = SETTING_LABELS[field]!;
-			const value = fieldValue(draft, field);
-			const bytes = field.endsWith("Bytes");
-			if (field === "executionRouting.primary" && !controller.executionRoutes().primaryIDs.size) {
-				ui.notify("No unified execution environment is installed for this profile.", "info");
-				continue;
-			}
-			let next: unknown = !value;
-			const choices = field === "selfSpeculation.forkTransport"
-				? FORK_TRANSPORT_LABELS
-				: field === "searchExecution"
-					? { native: "Native Pi", captured: "Captured search (shared fixed search engine)" }
-					: undefined;
-			if (choices) {
-				const picked = await ui.select(label, [...Object.values(choices), BACK]);
-				next = Object.entries(choices).find(([, name]) => name === picked)?.[0];
-				if (!next) continue;
-			} else if (typeof value !== "boolean") {
-				const input = await ui.input(label + (bytes ? " (MiB)" : ""), String(bytes ? Number(value) / 1048576 : (value ?? "")));
-				if (input === undefined) continue;
-				next = typeof value === "number" ? (input.trim() ? Number(input) * (bytes ? 1048576 : 1) : NaN) : input.trim() || undefined;
-				if (bytes && !Number.isSafeInteger(next)) { ui.notify(`Invalid ${label}.`, "warning"); continue; }
-			}
-			const [group, member] = field.split(".");
-			const updated = { ...draft, [group!]: member ? { ...Reflect.get(draft, group!), [member]: next } : next };
-			if (typeof next === "number") {
-				if (field === "drafterTemperatureMin" && next > draft.drafterTemperatureMax) updated.drafterTemperatureMax = next;
-				if (field === "drafterTemperatureMax" && next < draft.drafterTemperatureMin) updated.drafterTemperatureMin = next;
-			}
-			const normalized = normalizeSpeculativeActionSettings(updated);
-			if (!isDeepStrictEqual(fieldValue(normalized, field), next)) ui.notify(`Invalid ${label}.`, "warning");
-			else draft = normalized;
-		}
+	} else if (command === "gc" || command === "clear") {
+		const report = await recoverSpeculation(() => controller.maintainExecutionStorage(command));
+		ui.notify(report?.text ?? "Reusable command history maintenance failed.", report && !report.failed ? "info" : "warning");
+	} else {
+		ui.notify("Usage: /speculative-action [on|off|status|events|reset|gc|clear]", "warning");
 	}
 }
 export function formatSpeculativeActionEvent(event: SpeculativeActionEvent<string>): string {
-	const parts = [
-		`[${event.type}]`,
-		`session ${compactEventText(String(event.sessionID))}`,
-		`turn ${compactEventText(event.turnID)}`,
-	];
-	switch (event.type) {
-		case "task":
-			parts.push(formatTaskTiming(event.timing));
-			break;
-		case "source_request":
-			parts.push(
-				event.request.request.source,
-				event.request.settlement.status,
-				formatDuration(event.request.durationMs),
-			);
-			break;
-		case "prediction": {
-			const settlement = event.settlement;
-			parts.push(settlement.prediction.source, settlement.prediction.actionID);
-			if (settlement.observation === "unobserved") parts.push(`unobserved ${causeSummary(settlement.cause)}`);
-			else if (!settlement.match.matched) parts.push("not matched");
-			else if (settlement.match.adoption.status === "adopted") parts.push("matched and adopted");
-			else parts.push(`matched, rejected ${causeSummary(settlement.match.adoption.cause)}`);
-			break;
-		}
-		case "candidate": {
-			const { candidate, state } = event;
-			const { route } = candidate;
-			parts.push(
-				`candidate ${compactEventText(candidate.id)}`,
-				candidate.tool,
-				candidate.source,
-				`${route.backend}/${executionKinds[route.isolation]}/${route.reuse}`,
-				state.status,
-			);
-			if (state.status === "running")
-				parts.push(
-					`${candidate.origin === "actor_preview" ? "previewed" : "predicted"} ${compactEventText(candidate.predictedAction)}`,
-				);
-			else if (state.status === "succeeded") {
-				parts.push(formatDuration(state.executionMs));
-				const reuse = candidate.world?.executionMetrics.reuse;
-				if (reuse && hasProcessReuse(reuse)) parts.push(`Bash branch work ${formatProcessWorkReuse(reuse)}`);
-			} else parts.push(causeSummary(state.cause), formatDuration(state.executionMs));
-			break;
-		}
-		case "actor_action": {
-			const { provider, tool, matchedPredictions } = event.settlement;
-			const sources = [...new Set(matchedPredictions.map((prediction) => prediction.source))];
-			parts.push(tool, sources.join("+") || (provider.kind === "speculative" ? "cache" : "no prediction"));
-			if (provider.kind === "speculative") {
-				const { match } = provider;
-				parts.push(match.kind === "inputs" ? "sealed-input reuse" : "exact-action reuse");
-			} else parts.push(`${formatDuration(provider.durationMs)} Actor ${provider.origin} execution`);
-			parts.push(compactEventText(event.actualAction));
-			break;
-		}
+	const head = `[${event.type}] turn ${compactEventText(event.turnID)}`;
+	if (event.type === "task") return `${head} · ${formatTaskTiming(event.timing)}`;
+	if (event.type === "source_request")
+		return `${head} · ${event.request.request.source} ${event.request.settlement.status} ${formatDuration(event.request.durationMs)}`;
+	if (event.type === "prediction") {
+		const s = event.settlement;
+		const outcome = s.observation === "unobserved" ? `unobserved ${causeSummary(s.cause)}`
+			: !s.match.matched ? "unmatched"
+			: s.match.adoption.status === "adopted" ? "adopted" : `rejected ${causeSummary(s.match.adoption.cause)}`;
+		return `${head} · ${s.prediction.source} ${s.prediction.actionID} ${outcome}`;
 	}
-	return parts.join(" · ");
+	if (event.type === "candidate") {
+		const { candidate: c, state: st } = event;
+		const detail = st.status === "running" ? compactEventText(c.predictedAction)
+			: st.status === "succeeded" ? formatDuration(st.executionMs)
+			: `${causeSummary(st.cause)} ${formatDuration(st.executionMs)}`;
+		return `${head} · ${c.id} ${c.tool} ${c.source} ${st.status} ${detail}`;
+	}
+	const { provider: p, tool } = event.settlement;
+	return `${head} · ${tool} ${p.kind === "speculative" ? p.match.kind : `${p.origin} ${formatDuration(p.durationMs)}`} ${compactEventText(event.actualAction)}`;
 }
-function causeSummary(value: {
-	readonly stage: string;
-	readonly code: string;
-	readonly detail?: string;
-}): string {
-	return `${value.stage}:${value.code}${value.detail ? ` (${compactEventText(value.detail)})` : ""}`;
-}
+const causeSummary = (v: { readonly stage: string; readonly code: string; readonly detail?: string }) =>
+	`${v.stage}:${v.code}${v.detail ? ` (${compactEventText(v.detail)})` : ""}`;
 function compactEventText(value: string): string {
 	const compact = value.replace(/\s+/g, " ").trim();
 	const limit = speculativeConfig().runtime.logCharacters;
 	return compact.length <= limit ? compact : `${compact.slice(0, Math.max(0, limit - 3))}...`;
 }
-function findExactModelReferenceMatch(
-	reference: string,
-	models: readonly Model<Api>[],
-): Model<Api> | undefined {
+function findExactModelReferenceMatch(reference: string, models: readonly Model<Api>[]): Model<Api> | undefined {
 	const normalized = reference.trim().toLowerCase();
 	if (!normalized) return undefined;
-	const canonical = models.filter((model) => `${model.provider}/${model.id}`.toLowerCase() === normalized);
+	const canonical = models.filter((m) => `${m.provider}/${m.id}`.toLowerCase() === normalized);
 	if (canonical.length === 1) return canonical[0];
 	if (canonical.length > 1 || normalized.includes("/")) return undefined;
-	const byID = models.filter((model) => model.id.toLowerCase() === normalized);
+	const byID = models.filter((m) => m.id.toLowerCase() === normalized);
 	return byID.length === 1 ? byID[0] : undefined;
 }
 const onOff = (value: boolean) => (value ? "On" : "Off");
-function sourceSummary(settings: EffectiveSpeculativeActionSettings): string {
-	if (!settings.enabled) return "Predictions off";
-	const sources = [
-		settings.drafterEnabled && "Model Drafter",
-		settings.selfSpeculation.enabled && settings.selfSpeculation.forkEnabled && "Actor probe",
-		settings.patternAware.enabled && "Learned patterns",
-	]
-		.filter(Boolean)
-		.join(" + ");
-	return sources || "No source enabled";
-}
-function formatDrafterBudgetStatus(snapshot: ActionDrafterBudgetSnapshot): string {
-	const { budget } = snapshot;
-	return `Action Drafter usage: ${budget.requests} requests, ${budget.reportedTokens} reported tokens, ${budget.unreportedRequests} requests without usage`;
-}
-const FORK_TRANSPORT_LABELS: Readonly<Record<SelfSpeculationSettings["forkTransport"], string>> = {
-	provider: "Provider-integrated",
-	sidecar: "Sidecar service",
-	drafter: "Drafter reads Actor reasoning",
-};
-function formatSelfSpeculationStatus(bridge: SelfSpeculationCoordinatorSnapshot): string {
-	return [
-		`Self-speculation: ${bridge.bufferedCandidates} buffered`,
-		...(bridge.resolvedActorProfile
-			? [
-					`Resolved Actor Profile: ${bridge.resolvedActorProfile}${bridge.profileResolutionSource ? ` (${bridge.profileResolutionSource})` : ""}`,
-				]
-			: []),
-		`${bridge.candidateSubmissions} bundles/${bridge.candidateReceipts} receipts`,
-		`${bridge.forkRequests}/${bridge.forkCompletions} probes completed (${bridge.forkRetries} later-snapshot retries)`,
-		`${bridge.forkCandidates} fork candidates (${bridge.forkAgreements} source agreements, ${bridge.forkExactMatches} exact Actor matches)`,
-		`${bridge.submittedDraftTokens} draft tokens registered (${bridge.acceptedDraftTokens} acknowledged)`,
-		`${bridge.verifiedAcceptedDraftTokens}/${bridge.verifiedDraftTokens} target-verified accepted, ${bridge.verifiedRejectedDraftTokens} rejected, ${bridge.unresolvedDraftTokens} unresolved`,
-		`${formatDuration(bridge.forkLatencyMs)} fork latency`,
-		`${bridge.failures} failures${bridge.lastError ? `, last error: ${bridge.lastError}` : ""}`,
-	].join("; ");
-}
-const activeModelReference = (ctx: ExtensionContext) => (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "active model");
+const formatDrafterBudgetStatus = ({ budget }: ActionDrafterBudgetSnapshot) =>
+	`Drafter: ${budget.requests} reqs, ${budget.reportedTokens} tokens`;
+const formatSelfSpeculationStatus = (b: SelfSpeculationCoordinatorSnapshot) =>
+	`Self-spec: ${b.forkCompletions}/${b.forkRequests} forks, ${b.forkCandidates} cands, ${b.verifiedAcceptedDraftTokens}/${b.verifiedDraftTokens} D3, ${b.failures} err`;
 const bestCapabilityState = (states: readonly ExecutionWorldHealthState[]): ExecutionWorldHealthState =>
 	states.includes("ready") ? "ready" : states.includes("registered") ? "registered" : "unavailable";
 const processRouteCapability = (state: ProcessRouteSnapshot["state"]): ExecutionWorldHealthState =>
 	state === "ready" ? "ready" : state === "idle" || state === "probing" ? "registered" : "unavailable";
-const searchExecutionLabel = (mode: string) => (mode === "captured" ? "Captured search" : "Native Pi");
-const PROCESS_ROUTE_LABELS: Record<ProcessRouteSnapshot["state"], string> = {
-	disabled: "Disabled", idle: "Idle", probing: "Checking", ready: "Ready", unavailable: "Unavailable",
-};
-const processRouteLabel = (state: ProcessRouteSnapshot["state"]) => PROCESS_ROUTE_LABELS[state];
-const executionKinds: Record<SpeculativeExecution, string> = {
-	runtime_sandbox: "isolated runtime", resource_snapshot: "sealed file inputs", workspace_branch: "private workspace",
-};
-const capabilityLabels: Record<ExecutionWorldHealthState, string> = {
-	ready: "Ready", registered: "Check", unavailable: "Unavailable",
-};
-const formatSubcomputations = (metrics: SpeculativeTraceSummary): string[] =>
-	Object.entries(metrics.subcomputations ?? {}).map(([name, { hits, misses, reusedMs }]) =>
-		`Step ${name} ${formatRatio(hits, hits + misses)} hits, ${formatDuration(reusedMs)} reused`,
-	);
 function formatSpeculativeFooter(
 	settings: EffectiveSpeculativeActionSettings,
 	metrics: SpeculativeActionMetrics,
 	routes: ExecutionRoutesSnapshot,
 ): string {
-	const { worlds, actorProcessReplay } = routes;
-	const providers = worlds.length + (actorProcessReplay ? 1 : 0);
-	const ready =
-		worlds.filter((w) => w.state === "ready" || w.observation?.state === "ready").length +
-		(actorProcessReplay && processRouteCapability(actorProcessReplay.state) === "ready" ? 1 : 0);
-	const storageWorlds = worlds.filter((w) => w.storage);
-	const storedEntries = storageWorlds.reduce((t, w) => t + (w.storage?.entries ?? 0), 0);
-	const storedBytes = storageWorlds.reduce((t, w) => t + (w.storage?.bytes ?? 0), 0);
+	const ready = routes.worlds.filter((w) => w.state === "ready" || w.observation?.state === "ready").length;
 	return [
-		`spec: ${settings.enabled ? "on" : "off"}, reuse: ${settings.reuseEnabled ? "on" : "off"}`,
-		metrics.tasks > 0 ? `${formatSpeedup(metrics)}; ${formatHiddenCompute(metrics)}` : "Tool SpeedUp n/a",
-		`tools reused ${formatRatio(metrics.speculativeHits, metrics.actorActions)}`,
-		...formatSubcomputations(metrics),
-		...(hasProcessReuse(metrics.actorProcessReuse) ? [`Bash Actor ${formatActorProcessFooter(metrics.actorProcessReuse)}`] : []),
-		`live results ${metrics.cache.resultEntries}/${metrics.cache.cacheCapacity} (${formatBytes(metrics.cache.resultBytes)})`,
-		...(storageWorlds.length ? [`reuse history ${storedEntries} entries (${formatBytes(storedBytes)})`] : []),
-		providers > 0 ? `providers ${ready}/${providers} ready` : "providers probing",
-		"unsafe→Actor",
+		`spec:${settings.enabled ? "on" : "off"}`,
+		metrics.tasks > 0 ? formatTaskTiming(metrics) : "n/a",
+		`reused ${formatRatio(metrics.speculativeHits, metrics.actorActions)}`,
+		`worlds ${ready}/${routes.worlds.length}`,
 	].join(" · ");
 }
 function executionWorldSummary(tools: ReadonlyMap<string, ToolCapabilityRow>, routes: ExecutionRoutesSnapshot): string {
-	const { worlds, actorProcessReplay } = routes;
-	if (!worlds.length && !actorProcessReplay) return "Execution capabilities: unavailable";
 	return [
-		"Execution capabilities:",
-		capabilityTable(tools),
-		...(routes.searchDetail ? [`Search executor: ${routes.searchDetail}`] : []),
-		"Providers:",
-		...(actorProcessReplay ? [`- Native child reuse: ${processRouteLabel(actorProcessReplay.state)} — ${actorProcessReplay.detail}`] : []),
-		...worlds.map(
-			(w) =>
-				`- ${executionKinds[w.isolation]} (${w.id}): Fork ${capabilityLabels[w.state]} — ${w.detail}; Observe ${w.observation ? `${capabilityLabels[w.observation.state]} — ${w.observation.detail}` : "Unavailable"}${
-					w.storage
-						? `; storage ${w.storage.entries}/${w.storage.maxEntries}, ${formatBytes(w.storage.bytes)}/${formatBytes(w.storage.maxBytes)}, ${w.storage.orphanArtifacts ?? 0} orphan artifacts${w.storage.overBudget ? "; over budget" : ""}`
-						: ""
-				}`,
-		),
-	].join("\n");
+		...[...tools].map(([tool, c]) => `${tool}: replay=${c.replay} observe=${c.observe} fork=${c.fork}`),
+		...routes.worlds.map((w) => `${w.id}: ${w.state} (${w.detail})`),
+	].join("\n") || "Execution capabilities: unavailable";
 }
-function capabilityTable(tools: ReadonlyMap<string, ToolCapabilityRow>): string {
-	const table = [
-		["Tool", "Replay", "Observe", "Fork"],
-		...[...tools].map(([tool, c]) => [tool, capabilityLabels[c.replay], capabilityLabels[c.observe], capabilityLabels[c.fork]]),
-	];
-	const widths = table[0]!.map((_, col) => Math.max(...table.map((row) => row[col]!.length)));
-	return table.map((row) => row.map((cell, col) => cell.padEnd(widths[col]!)).join("  ").trimEnd()).join("\n");
-}
-const tallySummary = (counts: Readonly<Record<string, readonly number[]>>, fmt: (c: readonly number[]) => string) =>
-	Object.entries(counts).map(([k, v]) => `${k} ${fmt(v)}`).join("; ") || "none";
-const modeSummary = (sources: SpeculativeTraceSummary["modesBySource"]) =>
-	Object.entries(sources)
-		.flatMap(([source, modes]) =>
-			Object.entries(modes).map(([mode, r]) =>
-				`${source === "pattern_aware" ? mode : `${source}/${mode}`}: ${r.matched}/${r.observed} matched, ${r.adopted} adopted; ${formatDuration(r.hiddenComputeMs)} hidden, ${formatDuration(r.productionMs)} production wall (${r.started} started)`,
-			),
-		)
-		.join("; ") || "none";
-const countSummary = (counts: Readonly<Record<string, number>>) =>
-	Object.entries(counts)
-		.sort(([lk, l], [rk, r]) => (r === l ? lk.localeCompare(rk) : r - l))
-		.map(([k, n]) => `${k}=${n}`)
-		.join(", ") || "none";
 type TimingSummary = Pick<SpeculativeTraceSummary, "toolComputeMs" | "hiddenComputeMs"> & {
 	readonly hiddenComputeIncomplete?: true;
 	readonly adoptionWaitMs?: number;
 };
-const formatHiddenCompute = (t: TimingSummary) =>
-	`${formatDuration(t.hiddenComputeMs)} tool computation hidden${t.hiddenComputeIncomplete ? " (known lower bound)" : ""}`;
-const formatTaskTiming = (t: TimingSummary) =>
-	`${formatSpeedup(t)}; ${formatHiddenCompute(t)}; ${formatDuration(t.toolComputeMs ?? NaN)} total tool computation${t.adoptionWaitMs === undefined ? "" : `; ${formatDuration(t.adoptionWaitMs)} adoption/control wait`}`;
-const formatSpeedup = (t: TimingSummary) => {
+const formatTaskTiming = (t: TimingSummary) => {
 	const ratio = toolSpeedup(t);
-	return `Tool SpeedUp ${ratio === null ? (!t.hiddenComputeIncomplete && Number.isFinite(t.toolComputeMs) && t.toolComputeMs === t.hiddenComputeMs && t.hiddenComputeMs > 0 ? "fully hidden" : "n/a") : `${ratio.toFixed(2)}x`}`;
+	const sp = ratio === null ? "n/a" : `${ratio.toFixed(2)}x`;
+	return `SpeedUp ${sp}; ${formatDuration(t.hiddenComputeMs)}/${formatDuration(t.toolComputeMs ?? NaN)} hidden${t.adoptionWaitMs === undefined ? "" : `; wait ${formatDuration(t.adoptionWaitMs)}`}`;
 };
 function formatDuration(ms: number): string {
 	if (!Number.isFinite(ms)) return "n/a";
 	const v = Math.max(0, ms);
-	if (v > 0 && v < 1) return "<1ms";
-	if (v < 1000) return `${Math.round(v)}ms`;
-	if (v < 60000) return `${(v / 1000).toFixed(v < 10000 ? 1 : 0).replace(/\.0$/, "")}s`;
-	const s = Math.round(v / 1000);
-	return `${Math.floor(s / 60)}m ${s % 60}s`;
+	return v > 0 && v < 1 ? "<1ms" : v < 1000 ? `${Math.round(v)}ms` : `${(v / 1000).toFixed(1)}s`;
 }
 function formatBytes(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -1376,32 +981,4 @@ function formatBytes(bytes: number): string {
 	while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
 	return u === 0 ? `${Math.round(v)} B` : `${v.toFixed(1).replace(/\.0$/, "")} ${units[u]}`;
 }
-const formatPercent = (v: number) => `${Math.round(v * 100)}%`;
-const formatNumber = (v: number) => (Number.isInteger(v) ? String(v) : String(Number(v.toFixed(3))));
-const formatRatio = (num: number, den: number) => `${num}/${den} (${den > 0 ? formatPercent(num / den) : "n/a"})`;
-const hasProcessReuse = (r: WorldReuseMetrics) =>
-	r.requests + r.wholeCommandRequests + r.fileInputHits + r.fileInputsPublished > 0;
-function formatProcessWorkReuse(r: WorldReuseMetrics): string {
-	const hits = r.hits + r.wholeCommandHits;
-	const workMs = r.reusedProcessMs + r.wholeCommandReusedProcessMs;
-	return [
-		r.wholeCommandRequests ? `whole ${formatRatio(r.wholeCommandHits, r.wholeCommandRequests)}` : "",
-		r.requests ? `child ${formatRatio(r.hits, r.requests)}` : "",
-		r.fileInputHits || r.fileInputsPublished ? `${r.fileInputHits} file inputs reused, ${r.fileInputsPublished} published` : "",
-		hits > 0 ? (workMs > 0 ? `${formatDuration(workMs)} recorded process work reused` : "work timing unavailable") : "",
-	].filter(Boolean).join("; ");
-}
-function formatActorProcessReuse(r: WorldReuseMetrics): string {
-	return [
-		formatProcessWorkReuse(r),
-		r.sameTurnHits ? `${r.sameTurnHits} same-turn` : "",
-		r.crossTurnHits ? `${r.crossTurnHits} earlier-turn` : "",
-		r.unattributedHits ? `${r.unattributedHits} stored` : "",
-		r.joinedHits ? `${r.joinedHits} joined` : "",
-	].filter(Boolean).join("; ");
-}
-function formatActorProcessFooter(r: WorldReuseMetrics): string {
-	const workMs = r.reusedProcessMs + r.wholeCommandReusedProcessMs;
-	return [`${formatRatio(r.hits + r.wholeCommandHits, r.requests + r.wholeCommandRequests)} reused`, workMs > 0 ? `${formatDuration(workMs)} work` : ""]
-		.filter(Boolean).join(" · ");
-}
+const formatRatio = (num: number, den: number) => `${num}/${den} (${den > 0 ? `${Math.round((num / den) * 100)}%` : "n/a"})`;

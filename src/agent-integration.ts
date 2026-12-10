@@ -1047,6 +1047,7 @@ function assembleAgentExecutionHost(
 	const turnHandles = new WeakMap<GeneratorTurn, Set<string>>();
 	const terminalTurns = new WeakSet<GeneratorTurn>();
 	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
+	const finalizedHasExclusive = new WeakSet<GeneratorTurn>();
 	const continuationControllers = new Map<number, AbortController>();
 	const turnSequences = new WeakMap<GeneratorTurn, number>();
 	const ownForTurn = (turn: GeneratorTurn, id: string) => {
@@ -1100,7 +1101,11 @@ function assembleAgentExecutionHost(
 			if (p.state.kind !== "running") {
 				if (ownerTurn) ownForTurn(ownerTurn, id);
 				else void releaseRun(id);
-			} else if (local && !p.after && !(ownerTurn && terminalTurns.has(ownerTurn))) {
+			} else if (
+				local &&
+				!p.after &&
+				!(ownerTurn && (terminalTurns.has(ownerTurn) || finalizedHasExclusive.has(ownerTurn)))
+			) {
 				unreleased.delete(id);
 				local.detach(id);
 			} else {
@@ -1757,14 +1762,18 @@ function assembleAgentExecutionHost(
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
 			finalizedOutputs.set(turn, finalizedActions);
-			for (const p of predictions.values()) {
+			const hasExclusive = finalizedActions.some((action) => actionSemantics.effect(action) !== "observation");
+			if (hasExclusive) finalizedHasExclusive.add(turn);
+			for (const [id, p] of [...predictions]) {
 				if (
 					p.turnID === turnID &&
 					!p.after &&
 					(p.prediction.horizon ?? 0) === 0 &&
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
-				)
+				) {
 					p.prediction.onRefuted?.();
+					if (hasExclusive && p.state.kind === "running") void releaseRun(id);
+				}
 			}
 		},
 		drafterBudgetSnapshot: drafterPlans.snapshot,

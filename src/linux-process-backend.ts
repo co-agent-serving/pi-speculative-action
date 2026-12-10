@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { on, once } from "node:events";
 import type { BigIntStats } from "node:fs";
-import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -60,6 +60,7 @@ import {
 	FilesystemReadView,
 	hashExecutableFile,
 	mapFilesystem,
+	rememberCapture,
 	withFilesystemReadView,
 	withRetainedFilesystemReadView,
 	sameFilesystemIdentity,
@@ -81,13 +82,6 @@ import {
 	resolveLinuxExecHelper,
 	writeProcessChannel,
 } from "./linux-held-exec.ts";
-import {
-	checkLinuxEnvironment,
-	inspectLinuxEnvironment,
-	installLinuxDependencies,
-	parseLinuxOsRelease,
-	type LinuxEnvironmentReport,
-} from "./linux-environment.ts";
 import {
 	captureContentAddressedDependency,
 	captureHostObjectDependency,
@@ -191,7 +185,15 @@ import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
 import type { ExecutionObservation, TracedWrite, TraceTail } from "./execution-observer.ts";
-import { executionRecords, installedImageStart, observeExecution, traceTail, UTSNAME_BYTES, writesWithin } from "./execution-observer.ts";
+import {
+	executionRecords,
+	findEphemeralSubtreeWrites,
+	installedImageStart,
+	observeExecution,
+	traceTail,
+	UTSNAME_BYTES,
+	writesWithin,
+} from "./execution-observer.ts";
 import type { TimelineDependency } from "./task-timing.ts";
 import { TimelineInterval } from "./task-timing.ts";
 import type {
@@ -219,13 +221,8 @@ import {
 } from "./workspace-sandbox.ts";
 
 export {
-	checkLinuxEnvironment,
 	imageInterpreter,
-	inspectLinuxEnvironment,
-	installLinuxDependencies,
-	parseLinuxOsRelease,
 	privateReplay,
-	type LinuxEnvironmentReport,
 };
 // Certificates are meaningful only under the implementation that collected and authorized their proof.
 const OBSERVER_FINGERPRINT = digestObject(
@@ -1200,14 +1197,32 @@ export class LinuxProcessReuseBackend {
 				ended = performance.now();
 			}
 			const platformFingerprint = prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
-			const snapshotTrace = recordedChildren.length && !request.signal?.aborted ? await trace.read() : undefined;
+			const snapshotTrace = (recordedChildren.length || canAdopt) && !request.signal?.aborted ? await trace.read() : undefined;
 			if (snapshotTrace) finalTraceSource = { ...trace, read: () => Promise.resolve(snapshotTrace) };
 			const readsWorkspace = (obs: ExecutionObservation) =>
 				Boolean(files) && obs.paths.some((input) => input.role !== "metadata" && !input.lookupFailure && pathContains(options.sourceRoot, input.path));
+			const verifyEphemeralPaths = async (
+				candidates: Set<string> | undefined,
+				readView?: FilesystemReadView,
+			): Promise<Set<string> | undefined> => {
+				if (!candidates) return undefined;
+				if (!candidates.size) return candidates;
+				if (!readView) return undefined;
+				for (const target of candidates) {
+					if (candidates.has(path.posix.dirname(target))) continue;
+					try {
+						await readView.stat(target, false);
+						return undefined;
+					} catch (error) {
+						if (!missing(error)) return undefined;
+					}
+				}
+				return candidates;
+			};
 			const commitView = async (view?: FilesystemReadView, cache?: ActorDependencyCaptureCache) => {
 				const writesByPid = new Map<number, number>();
+				const stableDevices = speculativeConfig().processReuse.stableDevices;
 				if (snapshotTrace) {
-					const stableDevices = speculativeConfig().processReuse.stableDevices;
 					for (const write of snapshotTrace.writes) {
 						if (write.pid === undefined) continue;
 						const realWrite =
@@ -1220,12 +1235,18 @@ export class LinuxProcessReuseBackend {
 						if (realWrite) writesByPid.set(write.pid, Math.max(writesByPid.get(write.pid) ?? -Infinity, write.at));
 					}
 				}
-				const captureWholeOutput = canAdopt && output!.captureComplete !== false && writesByPid.size === 0;
+				const wholeEphemeral =
+					canAdopt && output!.captureComplete !== false && writesByPid.size > 0 && snapshotTrace
+						? await verifyEphemeralPaths(findEphemeralSubtreeWrites(snapshotTrace, stableDevices), view)
+						: undefined;
+				const captureWholeOutput =
+					canAdopt && output!.captureComplete !== false && (writesByPid.size === 0 || Boolean(wholeEphemeral));
 				const wholeObservationPromise = (async () => {
 					let obs = await observeExecution(finalTraceSource, invocation.shell, request.cwd, {
 						platformFingerprint,
 						scheduling,
 						...(captureWholeOutput ? { captureOutput: true as const } : {}),
+						...(wholeEphemeral?.size ? { ephemeralPaths: wholeEphemeral } : {}),
 						outputEndpoints,
 						controlledSocket: channel?.socket,
 						guardFilesystemSemanticsWithin: [options.sourceRoot],
@@ -1288,7 +1309,14 @@ export class LinuxProcessReuseBackend {
 								)
 									return undefined;
 								const skipReason = subtreeUnpublishable(entry.pid, start, events);
-								if (skipReason) {
+								let childEphemeral: Set<string> | undefined;
+								if (skipReason === "writes") {
+									childEphemeral = await verifyEphemeralPaths(
+										findEphemeralSubtreeWrites(snapshotTrace, stableDevices, { pid: entry.pid, start }),
+										view,
+									);
+								}
+								if (skipReason && !childEphemeral) {
 									if (skipReason === "writes" && speculativeConfig().processReuse.persistCompletedCertificates)
 										this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
 									return undefined;
@@ -1296,6 +1324,7 @@ export class LinuxProcessReuseBackend {
 								let observed = await observeExecution(finalTraceSource, entry.image.executable, entry.image.cwd, {
 									execution: { pid: entry.pid, start },
 									captureOutput: true,
+									...(childEphemeral?.size ? { ephemeralPaths: childEphemeral } : {}),
 									outputEndpoints: endpoints,
 									outputFlags: entry.image.outputFlags ?? [0, 0],
 									platformFingerprint,
@@ -1322,7 +1351,7 @@ export class LinuxProcessReuseBackend {
 								return await this.prepareActorProcess(
 									child, observed, { kind: "code", code: terminal.result >> 8 },
 									new TimelineInterval(entry.clock.startedAt, entry.clock.completedAt),
-									proof!, request.signal, childFiles, false, view, cache,
+									proof!, request.signal, childFiles, false, view, cache, childEphemeral,
 								);
 							} catch (error) {
 								this.setError(undefined, `actor_child:${errorMessage(error)}`);
@@ -1350,7 +1379,7 @@ export class LinuxProcessReuseBackend {
 				if (willAttemptPublish) {
 					const preparedWhole = await this.prepareActorProcess(
 						prototype!, observation, exitOutcome(output!), new TimelineInterval(began, ended),
-						proof!, request.signal, workspaceFiles, true, view, cache,
+						proof!, request.signal, workspaceFiles, true, view, cache, wholeEphemeral,
 					);
 					if (preparedWhole) preparedCertificates.push(preparedWhole);
 				}
@@ -1414,6 +1443,7 @@ export class LinuxProcessReuseBackend {
 		whole = false,
 		readView?: FilesystemReadView,
 		depCache?: ActorDependencyCaptureCache,
+		ephemeralPaths?: ReadonlySet<string>,
 	): Promise<PreparedActorProcess | undefined> {
 		if (!speculativeConfig().processReuse.persistCompletedCertificates) return undefined;
 		const reasons = actorUnpublishedReasons(observation);
@@ -1439,7 +1469,7 @@ export class LinuxProcessReuseBackend {
 			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${lateTaints.join(",")}`, "tainted");
 			return undefined;
 		}
-		const validate = proof.seal(dependencies, (target) => target);
+		const validate = proof.seal(dependencies, (target) => target, ephemeralPaths);
 		if (!validate()) return undefined;
 		return { prototype, observation, exit, computation, dependencies, taints, validate, whole };
 	}
@@ -2531,12 +2561,42 @@ export class LinuxProcessReuseBackend {
 							return false;
 						};
 						let stopLiveHandoffWatch: (() => void) | undefined;
+						let checkedWriteIndex = 0;
 						const probeLiveUnadoptable = async (): Promise<string | undefined> => {
 							if (session.signal.aborted || work.signal.aborted) return undefined;
 							try {
+								const snap = await tail.read();
 								const accepted = acceptedReplayTaints();
-								const blocking = [...((await tail.read()).blockingTaints ?? [])].filter((t) => !accepted.includes(t));
-								return blocking.length ? `taint:${blocking.join(",")}` : undefined;
+								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
+								if (blocking.length) return `taint:${blocking.join(",")}`;
+								const stableDevices = speculativeConfig().processReuse.stableDevices;
+								const since = session.sealing.privateSince ?? 0;
+								while (checkedWriteIndex < snap.writes.length) {
+									const write = snap.writes[checkedWriteIndex++]!;
+									if (!write.paths?.length) return "taint:unresolved_write";
+									for (const rawTarget of write.paths) {
+										const target = path.posix.resolve(rawTarget);
+										if (
+											stableDevices.includes(target) ||
+											/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target) ||
+											pathContains(session.sourceRoot, target) ||
+											pathContains(session.workspace.sandboxRoot, target) ||
+											pathContains(session.processRoot, target)
+										)
+											continue;
+										try {
+											const hostStat = lstatSync(target, { bigint: true });
+											if (
+												(since > 0 && Number(hostStat.ctimeMs) > since) ||
+												(!hostStat.isFile() && !hostStat.isDirectory())
+											)
+												return `external_write:${target}`;
+										} catch {
+											/* Missing or unreadable external path is verified at seal time. */
+										}
+									}
+								}
+								return undefined;
 							} catch (error) {
 								return `trace:${errorMessage(error)}`;
 							}
@@ -3519,9 +3579,18 @@ export class LinuxProcessReuseBackend {
 							: undefined,
 				});
 			}
-			const digest = (
-				await TimelineInterval.collect(() => hashExecutableFile(`/proc/${process.pid}/exe`, process.signal))
-			).output;
+			const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
+			const digest: `sha256:${string}` = cachedExe
+				? `sha256:${cachedExe.hash}`
+				: (
+						await TimelineInterval.collect(async () => {
+							const takenAt = Date.now();
+							const captured = await captureFileDigest(installed, Infinity, process.signal, false, undefined, installedStat);
+							if (installedStat.nlink && sameFilesystemIdentity(installedStat, captured.stat))
+								rememberCapture(captured, takenAt);
+							return `sha256:${captured.hash}` as const;
+						})
+					).output;
 			const prototype = bufferedProcessPrototype(
 				snapshot,
 				projection,

@@ -1247,13 +1247,11 @@ export interface WorkspaceExecutionSnapshot extends SandboxExecutionDelta {
 	readonly executionMetrics: WorldExecutionMetrics;
 	readonly dispose?: () => Promise<void>;
 }
-export type WorkspaceSandboxDriver = "auto" | "git" | "overlayfs" | "in_memory";
+export type WorkspaceSandboxDriver = "auto" | "overlayfs" | "in_memory";
 export interface WorkspaceSandboxOptions extends LinuxOverlayfsOptions {
 	readonly inputs?: ResourceObjectInputs;
 	/** Whether the captured branch can pass Actor adoption under current policy. */
 	readonly adoptable?: boolean;
-	/** Kept for existing callers; immutable snapshots no longer invoke Git. */
-	readonly gitBinary?: string;
 	/** Auto uses an immutable CAS snapshot unless a trace-guarded runtime explicitly qualifies a COW driver. */
 	readonly driver?: WorkspaceSandboxDriver;
 	/** Root edits and writes run in memory over the workspace itself (default); false always allocates a private workspace. */
@@ -1823,7 +1821,7 @@ export class WorkspaceSandboxService {
 	async withWorkspace<T>(
 		cwd: string,
 		run: (workspace: SandboxWorkspaceContext) => Promise<T>,
-		options: Pick<WorkspaceSandboxOptions, "liveLower" | "gitBinary"> | string = {},
+		options: Pick<WorkspaceSandboxOptions, "liveLower"> | string = {},
 	): Promise<T> {
 		this.assertOpen();
 		return this.withPrivateWorkspace(
