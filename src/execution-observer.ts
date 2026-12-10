@@ -830,7 +830,7 @@ export function traceTail(
 			!!record.unsupported || !!record.incomplete || (ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
-			if (record.unsupported) blockingTaints.add("unsupported_syscall");
+			if (record.unsupported || unmodeled.has(record.name) || fileIoctl(record)) blockingTaints.add("unsupported_syscall");
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
 			if (
 				(record.name === "socket" && record.args[0] !== 1n) ||

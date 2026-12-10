@@ -3384,6 +3384,7 @@ export class LinuxProcessReuseBackend {
 				key: weakKey,
 				aliasKey,
 				scope,
+				join: false,
 				signal: process.signal,
 				lookup: (live, excludedCertificates, artifacts) =>
 					this.planPrototype(prototype, projection, accepted, {

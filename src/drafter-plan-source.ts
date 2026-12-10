@@ -271,7 +271,8 @@ export function createDrafterPlanSource(
 				return { ...member.issued, output: result.output };
 			});
 			void Promise.all(results).then((peers) => {
-				if (!signal.aborted && peers.every((p): p is CompletedCall => !!p)) turn.peers("drafter", peers);
+				const peerSignal = turn.continuationSignal ?? turn.signal;
+				if (!peerSignal.aborted && peers.every((p): p is CompletedCall => !!p)) turn.peers("drafter", peers);
 			});
 			const maxContinuations = batch.budgetPolicy.drafterMaxDepth;
 			const tState = stateFor(turn);
