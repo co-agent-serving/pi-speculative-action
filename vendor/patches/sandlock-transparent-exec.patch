@@ -5,7 +5,7 @@ index 96309ec..f30b2a3 100644
 @@ -98,6 +98,21 @@ struct RunArgs {
      #[arg(long = "fs-mount", value_name = "VIRTUAL:HOST[:ro]")]
      fs_mount: Vec<String>,
-
+ 
 +    /// Substitute an executable only when it is invoked; open/stat still see VIRTUAL.
 +    #[arg(long = "exec-mount", value_name = "VIRTUAL:HOST")]
 +    exec_mount: Vec<String>,
@@ -66,20 +66,20 @@ index 96309ec..f30b2a3 100644
 @@ -742,6 +775,8 @@ async fn run_command(args: RunArgs) -> Result<i32> {
          policy
      };
-
+ 
 +    if !args.preserve_fd.is_empty() { policy.preserve_fds(&args.preserve_fd)?; }
 +
      let result = if args.dry_run {
          if policy.workdir.is_none() {
              return Err(anyhow!("--dry-run requires --workdir"));
 diff --git a/crates/sandlock-core/src/chroot/dispatch.rs b/crates/sandlock-core/src/chroot/dispatch.rs
-index 6e4ab93..531422a 100644
+index 6e4ab93..c4bdda8 100644
 --- a/crates/sandlock-core/src/chroot/dispatch.rs
 +++ b/crates/sandlock-core/src/chroot/dispatch.rs
-@@ -47,9 +47,10 @@
+@@ -47,19 +47,20 @@
  //! fchdir), or reached only after a fault that makes the kernel fail the
  //! same syscall the same way. A new handler must keep to one of those two.
-
+ 
 +use crate::seccomp::notif::read_path;
  use std::ffi::CString;
  use std::io::{Read, Seek, SeekFrom, Write};
@@ -87,16 +87,19 @@ index 6e4ab93..531422a 100644
 +use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
  use std::path::{Path, PathBuf};
  use std::sync::Arc;
-
-@@ -59,7 +60,7 @@ use crate::chroot::resolve::{
-     confine, resolve_existing_in_root, resolve_in_root, resolve_in_root_nofollow,
+ 
+ use tokio::sync::Mutex;
+ 
+ use crate::chroot::resolve::{
+-    confine, resolve_existing_in_root, resolve_in_root, resolve_in_root_nofollow,
++    confine, resolve_existing_in_dirfd_fd, resolve_existing_in_root, resolve_existing_in_root_fd, resolve_in_root, resolve_in_root_nofollow,
  };
  use crate::sys::fs::{openat2_in_root, openat2_in_root_with_resolve};
 -use crate::seccomp::notif::{decode_open_args, read_child_mem, write_child_mem, NotifAction, NotifPolicy};
 +use crate::seccomp::notif::{creation_mode, decode_open_args, read_child_mem, write_child_mem, NotifAction, NotifPolicy};
  use crate::seccomp::state::{ChrootState, CowState, ProcessIndex};
  use crate::sys::structs::{SeccompNotif, SeccompNotifAddfd, SECCOMP_IOCTL_NOTIF_ADDFD};
-
+ 
 @@ -76,9 +77,28 @@ pub(crate) struct ChrootCtx<'a> {
      pub mounts: &'a [(PathBuf, PathBuf)],
      /// Virtual paths of read-only mounts: reads allowed, writes denied.
@@ -124,7 +127,7 @@ index 6e4ab93..531422a 100644
 +    /// Change an object's mode or owner.
 +    Owner,
  }
-
+ 
  impl<'a> ChrootCtx<'a> {
 @@ -94,12 +114,51 @@ impl<'a> ChrootCtx<'a> {
              denied: &policy.chroot_denied,
@@ -139,7 +142,7 @@ index 6e4ab93..531422a 100644
          }
      }
  }
-
+ 
  impl ChrootCtx<'_> {
 +    pub(crate) fn directory_base(&self, notif: &SeccompNotif, dirfd: i64) -> Option<PathBuf> {
 +        if dirfd as i32 == libc::AT_FDCWD {
@@ -181,7 +184,7 @@ index 6e4ab93..531422a 100644
 @@ -143,6 +202,18 @@ impl ChrootCtx<'_> {
          self.writable.iter().any(|p| virtual_path.starts_with(p))
      }
-
+ 
 +    /// Whether a write may proceed: granted by policy, or one the host user could make natively, which the branch then takes.
 +    fn write_allowed(&self, virtual_path: &Path, host_path: &Path, kind: WriteKind) -> bool {
 +        self.can_write(virtual_path) || self.private_writes && !self.is_denied(virtual_path) && !self.is_mounted(virtual_path)
@@ -197,10 +200,10 @@ index 6e4ab93..531422a 100644
      /// Check if a virtual path falls under any mount point.
      fn is_mounted(&self, virtual_path: &Path) -> bool {
          self.mounts.iter().any(|(vp, _)| virtual_path.starts_with(vp))
-@@ -169,68 +240,41 @@ impl ChrootCtx<'_> {
+@@ -169,68 +240,58 @@ impl ChrootCtx<'_> {
          Some((mount_hp, sub_str))
      }
-
+ 
 -    /// Resolve a virtual path against mounts, using `resolver` for the part
 -    /// below the mount point. Returns (host_path, virtual_path); the virtual
 -    /// path is the confined form of what the child asked for, since that is
@@ -215,6 +218,11 @@ index 6e4ab93..531422a 100644
 -        let confined = confine(virtual_path);
 -        let (mount_target, sub_path) = self.mount_target(&confined)?;
 -        resolver(mount_target, &sub_path).map(|(host, _)| (host, confined))
+-    }
+-
+-    /// Resolve against mounts for paths that may not exist yet (O_CREAT).
+-    fn resolve_mount(&self, virtual_path: &str) -> Option<(PathBuf, PathBuf)> {
+-        self.resolve_mount_with(virtual_path, resolve_in_root)
 +        resolver: fn(&Path, &str) -> Result<(PathBuf, PathBuf), i32>,
 +    ) -> Result<(PathBuf, PathBuf), i32> {
 +        let requested = Path::new(virtual_path);
@@ -224,42 +232,53 @@ index 6e4ab93..531422a 100644
 +        let (host, resolved) = resolver(host_root, &format!("/{}", sub.to_string_lossy()))?;
 +        Ok((host, virtual_root.join(resolved.strip_prefix("/").map_err(|_| libc::EACCES)?)))
      }
-
--    /// Resolve against mounts for paths that may not exist yet (O_CREAT).
--    fn resolve_mount(&self, virtual_path: &str) -> Option<(PathBuf, PathBuf)> {
--        self.resolve_mount_with(virtual_path, resolve_in_root)
-+    /// Inverse: given a host path, return the virtual path.
-+    /// Checks mount targets first, then falls back to chroot root.
-+    fn host_to_virtual(&self, host_path: &Path) -> Option<PathBuf> {
-+        let original = self.cow_roots.and_then(|(upper, lower)| host_path.strip_prefix(upper).ok().map(|rel| lower.join(rel)));
-+        crate::chroot::resolve::host_to_virtual(self.root, self.mounts, original.as_deref().unwrap_or(host_path))
-     }
-
+ 
 -    /// Resolve against mounts for paths that must exist.
 -    fn resolve_mount_existing(&self, virtual_path: &str) -> Option<(PathBuf, PathBuf)> {
 -        self.resolve_mount_with(virtual_path, resolve_existing_in_root)
+-    }
+-
+-    /// Resolve against mounts without following a final symlink.
+-    fn resolve_mount_nofollow(&self, virtual_path: &str) -> Option<(PathBuf, PathBuf)> {
+-        self.resolve_mount_with(virtual_path, resolve_in_root_nofollow)
++    fn resolve_mount_existing_fd(
++        &self,
++        virtual_path: &str,
++    ) -> Result<(PathBuf, PathBuf, OwnedFd), i32> {
++        let requested = Path::new(virtual_path);
++        let (virtual_root, host_root) = self.mounts.iter().filter(|(v, _)| requested.starts_with(v))
++            .max_by_key(|(v, _)| v.as_os_str().len()).ok_or(libc::ENOENT)?;
++        let sub = requested.strip_prefix(virtual_root).map_err(|_| libc::EACCES)?;
++        let rel = format!("/{}", sub.to_string_lossy());
++        let (host, resolved, fd) = if let Some(dirfd) = self.metadata_image.cached_dirfd(host_root) {
++            resolve_existing_in_dirfd_fd(host_root, dirfd, &rel)?
++        } else {
++            resolve_existing_in_root_fd(host_root, &rel)?
++        };
++        Ok((host, virtual_root.join(resolved.strip_prefix("/").map_err(|_| libc::EACCES)?), fd))
+     }
+ 
+     /// Inverse: given a host path, return the virtual path.
+     /// Checks mount targets first, then falls back to chroot root.
+     fn host_to_virtual(&self, host_path: &Path) -> Option<PathBuf> {
+-        crate::chroot::resolve::host_to_virtual(self.root, self.mounts, host_path)
++        let original = self.cow_roots.and_then(|(upper, lower)| host_path.strip_prefix(upper).ok().map(|rel| lower.join(rel)));
++        crate::chroot::resolve::host_to_virtual(self.root, self.mounts, original.as_deref().unwrap_or(host_path))
++    }
++
 +    fn exec_target(&self, virtual_path: &Path) -> Option<&Path> {
 +        self.exec_mounts.iter().find_map(|(virtual_exec, host_exec)| {
 +            (virtual_exec == virtual_path).then_some(host_exec.as_path())
 +        })
      }
-
--    /// Resolve against mounts without following a final symlink.
--    fn resolve_mount_nofollow(&self, virtual_path: &str) -> Option<(PathBuf, PathBuf)> {
--        self.resolve_mount_with(virtual_path, resolve_in_root_nofollow)
--    }
-
--    /// Inverse: given a host path, return the virtual path.
--    /// Checks mount targets first, then falls back to chroot root.
--    fn host_to_virtual(&self, host_path: &Path) -> Option<PathBuf> {
--        crate::chroot::resolve::host_to_virtual(self.root, self.mounts, host_path)
--    }
++
++
  }
-
+ 
  // ============================================================
  // Shared helpers
  // ============================================================
-
+ 
 -/// Read a NUL-terminated path from child memory, page-by-page.
 -fn read_path(notif: &SeccompNotif, addr: u64, notif_fd: RawFd) -> Option<String> {
 -    if addr == 0 {
@@ -285,7 +304,7 @@ index 6e4ab93..531422a 100644
  /// Rewrite the magic `/proc/self` and `/proc/thread-self` symlinks to the
  /// caller's real PID.  Under chroot, `/proc` is serviced by an on-behalf
  /// `openat2` in the *supervisor*, so the kernel would otherwise resolve `self`
-@@ -272,6 +316,8 @@ fn virtual_cwd_of(notif: &SeccompNotif, ctx: &ChrootCtx<'_>) -> Option<PathBuf>
+@@ -272,6 +333,8 @@ fn virtual_cwd_of(notif: &SeccompNotif, ctx: &ChrootCtx<'_>) -> Option<PathBuf>
  /// Record the calling task's new virtual cwd.
  fn set_virtual_cwd(notif: &SeccompNotif, ctx: &ChrootCtx<'_>, cwd: PathBuf) {
      if let Ok(pid) = i32::try_from(notif.pid) {
@@ -294,7 +313,7 @@ index 6e4ab93..531422a 100644
          ctx.processes.set_virtual_cwd(pid, cwd);
      }
  }
-@@ -394,73 +440,47 @@ fn build_virtual_path(
+@@ -394,73 +457,74 @@ fn build_virtual_path(
      let vpath = if Path::new(path).is_absolute() {
          path.to_string()
      } else {
@@ -314,7 +333,7 @@ index 6e4ab93..531422a 100644
 +    crate::seccomp::notif::pi_observe_record(notif.id, 1, path.as_ptr(), path.len());
 +    Some(path)
  }
-
+ 
 -/// Resolve a child path to (host_path, virtual_path) within the chroot.
 -///
 -/// Falls back to parent resolution for paths whose final component does not
@@ -322,35 +341,23 @@ index 6e4ab93..531422a 100644
 -/// Checks mounts first — if the virtual path falls under a mount point,
 -/// resolution is confined to the mount target directory.
 -fn resolve_chroot_path(
-+/// Resolve in the mounted view without discarding the kernel's lookup failure.
-+fn resolve_chroot_path_with(
-     notif: &SeccompNotif,
-     dirfd: i64,
-     path: &str,
-     ctx: &ChrootCtx<'_>,
+-    notif: &SeccompNotif,
+-    dirfd: i64,
+-    path: &str,
+-    ctx: &ChrootCtx<'_>,
 -) -> Option<(PathBuf, PathBuf)> {
 -    let full_path = build_virtual_path(notif, dirfd, path, ctx)?;
 -    if let Some(result) = ctx.resolve_mount(&full_path) {
 -        return Some(result);
--    }
--    resolve_in_root(ctx.root, &full_path)
-+    resolver: fn(&Path, &str) -> Result<(PathBuf, PathBuf), i32>,
-+) -> Result<(PathBuf, PathBuf), i32> {
-+    // A relative lookup needs a directory, even if an unlinked fd has no name.
++fn validate_relative_dirfd(notif: &SeccompNotif, dirfd: i64, path: &str) -> Result<(), i32> {
 +    if dirfd as i32 != libc::AT_FDCWD && !path.is_empty() && !Path::new(path).is_absolute() {
 +        let directory = std::fs::metadata(format!("/proc/{}/fd/{}", notif.pid, dirfd as i32)).map_err(|_| libc::EBADF)?;
 +        if !directory.is_dir() { return Err(libc::ENOTDIR); }
-+    }
-+    let full_path = build_virtual_path(notif, dirfd, path, ctx).ok_or(libc::EBADF)?;
-+    if ctx.mount_target(Path::new(&full_path)).is_some() {
-+        return ctx.resolve_mount_with(&full_path, resolver);
-+    }
-+    resolver(ctx.root, &full_path).or_else(|errno| {
-+        // Only a missing host path can instead live in the private branch.
-+        if errno == libc::ENOENT { ctx.unresolved_private(&full_path).ok_or(errno) } else { Err(errno) }
-+    })
+     }
+-    resolve_in_root(ctx.root, &full_path)
++    Ok(())
  }
-
+ 
 -/// Resolve a child path without following a final symlink.
 -///
 -/// For the no-follow family: lstat describes the link, unlink removes it,
@@ -360,17 +367,39 @@ index 6e4ab93..531422a 100644
 -    notif: &SeccompNotif,
 -    dirfd: i64,
 -    path: &str,
--    ctx: &ChrootCtx<'_>,
++fn resolve_full_path_with(
++    full_path: &str,
++    ctx: &ChrootCtx<'_>,
++    resolver: fn(&Path, &str) -> Result<(PathBuf, PathBuf), i32>,
++) -> Result<(PathBuf, PathBuf), i32> {
++    if ctx.mount_target(Path::new(full_path)).is_some() {
++        return ctx.resolve_mount_with(full_path, resolver);
++    }
++    resolver(ctx.root, full_path).or_else(|errno| {
++        // Only a missing host path can instead live in the private branch.
++        if errno == libc::ENOENT { ctx.unresolved_private(full_path).ok_or(errno) } else { Err(errno) }
++    })
++}
++
++fn resolve_full_path_existing_fd(
++    full_path: &str,
+     ctx: &ChrootCtx<'_>,
 -) -> Option<(PathBuf, PathBuf)> {
 -    let full_path = build_virtual_path(notif, dirfd, path, ctx)?;
 -    if let Some(result) = ctx.resolve_mount_nofollow(&full_path) {
 -        return Some(result);
--    }
++) -> Result<(PathBuf, PathBuf, Option<OwnedFd>), i32> {
++    if ctx.mount_target(Path::new(full_path)).is_some() {
++        return ctx.resolve_mount_existing_fd(full_path).map(|(h, v, fd)| (h, v, Some(fd)));
++    }
++    match resolve_existing_in_root_fd(ctx.root, full_path) {
++        Ok((h, v, fd)) => Ok((h, v, Some(fd))),
++        Err(libc::ENOENT) => ctx.unresolved_private(full_path).map(|(h, v)| (h, v, None)).ok_or(libc::ENOENT),
++        Err(errno) => Err(errno),
+     }
 -    resolve_in_root_nofollow(ctx.root, &full_path)
-+fn resolve_chroot_path(notif: &SeccompNotif, dirfd: i64, path: &str, ctx: &ChrootCtx<'_>) -> Result<(PathBuf, PathBuf), i32> {
-+    resolve_chroot_path_with(notif, dirfd, path, ctx, resolve_in_root)
  }
-
+ 
 -/// Resolve a child path that must already exist within the chroot.
 -///
 -/// Unlike [`resolve_chroot_path`], this does NOT fall back to parent
@@ -378,16 +407,30 @@ index 6e4ab93..531422a 100644
 -/// kernel — no unresolved symlinks that could escape the chroot.
 -/// Checks mounts first.
 -fn resolve_chroot_path_existing(
--    notif: &SeccompNotif,
--    dirfd: i64,
--    path: &str,
--    ctx: &ChrootCtx<'_>,
++/// Resolve in the mounted view without discarding the kernel's lookup failure.
++fn resolve_chroot_path_with(
+     notif: &SeccompNotif,
+     dirfd: i64,
+     path: &str,
+     ctx: &ChrootCtx<'_>,
 -) -> Option<(PathBuf, PathBuf)> {
 -    let full_path = build_virtual_path(notif, dirfd, path, ctx)?;
 -    if let Some(result) = ctx.resolve_mount_existing(&full_path) {
 -        return Some(result);
 -    }
 -    resolve_existing_in_root(ctx.root, &full_path)
++    resolver: fn(&Path, &str) -> Result<(PathBuf, PathBuf), i32>,
++) -> Result<(PathBuf, PathBuf), i32> {
++    // A relative lookup needs a directory, even if an unlinked fd has no name.
++    validate_relative_dirfd(notif, dirfd, path)?;
++    let full_path = build_virtual_path(notif, dirfd, path, ctx).ok_or(libc::EBADF)?;
++    resolve_full_path_with(&full_path, ctx, resolver)
++}
++
++fn resolve_chroot_path(notif: &SeccompNotif, dirfd: i64, path: &str, ctx: &ChrootCtx<'_>) -> Result<(PathBuf, PathBuf), i32> {
++    resolve_chroot_path_with(notif, dirfd, path, ctx, resolve_in_root)
++}
++
 +fn resolve_chroot_path_nofollow(notif: &SeccompNotif, dirfd: i64, path: &str, ctx: &ChrootCtx<'_>) -> Result<(PathBuf, PathBuf), i32> {
 +    resolve_chroot_path_with(notif, dirfd, path, ctx, resolve_in_root_nofollow)
 +}
@@ -395,12 +438,12 @@ index 6e4ab93..531422a 100644
 +fn resolve_chroot_path_existing(notif: &SeccompNotif, dirfd: i64, path: &str, ctx: &ChrootCtx<'_>) -> Result<(PathBuf, PathBuf), i32> {
 +    resolve_chroot_path_with(notif, dirfd, path, ctx, resolve_existing_in_root)
  }
-
+ 
  /// Convert a Path to CString, returning Errno on failure.
-@@ -475,6 +495,23 @@ fn last_errno(fallback: i32) -> i32 {
+@@ -475,6 +539,23 @@ fn last_errno(fallback: i32) -> i32 {
          .unwrap_or(fallback)
  }
-
+ 
 +/// Where a write to `host_path` lands: a copy the branch makes first when the path is its own, else the path itself.
 +async fn write_target(cow_state: &Arc<Mutex<CowState>>, host_path: &Path) -> Result<PathBuf, NotifAction> {
 +    let mut cs = cow_state.lock().await;
@@ -421,10 +464,10 @@ index 6e4ab93..531422a 100644
  /// Resolve host_path through COW (handle_stat), returning the real path.
  /// Falls back to host_path if COW is inactive or doesn't match.
  async fn cow_resolve(
-@@ -493,60 +530,6 @@ async fn cow_resolve(
+@@ -493,60 +574,6 @@ async fn cow_resolve(
      Ok(host_path.to_path_buf())
  }
-
+ 
 -/// Read path arg at `arg_idx`, resolve chroot path using dirfd at `dirfd_idx`.
 -/// Falls back to parent resolution for O_CREAT targets.
 -/// Returns (path_string, host_path, virtual_path).
@@ -482,10 +525,10 @@ index 6e4ab93..531422a 100644
  fn exec_on_host(f: impl FnOnce(*const libc::c_char) -> libc::c_int, host: &Path) -> NotifAction {
      let c = match path_cstr(host, libc::EINVAL) {
          Ok(c) => c,
-@@ -563,6 +546,102 @@ fn exec_on_host(f: impl FnOnce(*const libc::c_char) -> libc::c_int, host: &Path)
+@@ -563,6 +590,102 @@ fn exec_on_host(f: impl FnOnce(*const libc::c_char) -> libc::c_int, host: &Path)
  // openat handler
  // ============================================================
-
+ 
 +fn chroot_open_allowed(ctx: &ChrootCtx<'_>, path: &Path, host_path: &Path, flags: u64) -> bool {
 +    let writes = (flags as i32 & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC)) != 0;
 +    if writes { ctx.write_allowed(path, host_path, WriteKind::Content) } else { ctx.can_read(path) }
@@ -585,7 +628,7 @@ index 6e4ab93..531422a 100644
  pub(crate) async fn handle_chroot_open(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
-@@ -573,8 +652,8 @@ pub(crate) async fn handle_chroot_open(
+@@ -573,8 +696,8 @@ pub(crate) async fn handle_chroot_open(
      // Every open spelling lands here, and they do not share an argument
      // layout: openat2 keeps flags, mode and resolve in a struct open_how in
      // child memory, where args[2] is the pointer to it rather than the flags.
@@ -595,11 +638,11 @@ index 6e4ab93..531422a 100644
 +        Some(a) => (a.dirfd, a.path_ptr, a.flags, a.mode, a.resolve),
          None => return NotifAction::Continue,
      };
-
-@@ -583,24 +662,43 @@ pub(crate) async fn handle_chroot_open(
+ 
+@@ -583,59 +706,107 @@ pub(crate) async fn handle_chroot_open(
          None => return NotifAction::Continue,
      };
-
+ 
 +    // The child reopening a descriptor it holds names no path: serve it before
 +    // path resolution and access checks, with no access beyond that descriptor's.
 +    if let Some(child_fd) = magic_self_fd(&rel_path, notif.pid) {
@@ -616,71 +659,106 @@ index 6e4ab93..531422a 100644
      if let Some(refusal) = enforce_resolve_flags(notif, dirfd, &rel_path, ctx, honored) {
          return refusal;
      }
-
+ 
 -    // Resolve to get the virtual path for access control.
 -    let (host_path, virtual_path) = match resolve_chroot_path(notif, dirfd, &rel_path, ctx) {
 -        Some(r) => r,
--        None => return NotifAction::Errno(libc::EACCES),
-+    // Keep the final link itself when the open operation forbids following it.
-+    let resolve = if flags & libc::O_NOFOLLOW as u64 != 0 || flags & (libc::O_CREAT | libc::O_EXCL) as u64 == (libc::O_CREAT | libc::O_EXCL) as u64 {
-+        resolve_chroot_path_nofollow
-+    } else { resolve_chroot_path };
-+    let (host_path, virtual_path) = match resolve(notif, dirfd, &rel_path, ctx) {
-+        Ok(r) => r,
-+        Err(_) => {
-+            let Some(unresolved) = build_virtual_path(notif, dirfd, &rel_path, ctx) else {
-+                return NotifAction::Errno(libc::EACCES);
-+            };
-+            let virtual_path = PathBuf::from(unresolved);
-+            if !chroot_open_allowed(ctx, &virtual_path, &virtual_path, flags) {
-+                return NotifAction::Errno(libc::EACCES);
-+            }
-+            return inject_chroot_open(ctx, notif, &virtual_path, flags, mode, honored);
-+        }
++    // Build the virtual path once for both resolution and input-image indexing.
++    let dirfd_ok = validate_relative_dirfd(notif, dirfd, &rel_path);
++    let full_path = match build_virtual_path(notif, dirfd, &rel_path, ctx) {
++        Some(p) => p,
+         None => return NotifAction::Errno(libc::EACCES),
      };
-
-     // Access check: writes need can_write, reads need can_read
+ 
+-    // Access check: writes need can_write, reads need can_read
 -    let is_write = (flags as i32 & (libc::O_WRONLY | libc::O_RDWR)) != 0;
 -    if is_write {
 -        if !ctx.can_write(&virtual_path) {
 -            return NotifAction::Errno(libc::EACCES);
--        }
++    // Keep the final link itself when the open operation forbids following it.
++    let nofollow_resolve = flags & libc::O_NOFOLLOW as u64 != 0
++        || flags & (libc::O_CREAT | libc::O_EXCL) as u64 == (libc::O_CREAT | libc::O_EXCL) as u64;
++    let resolved = if dirfd_ok.is_err() {
++        Err(dirfd_ok.unwrap_err())
++    } else if nofollow_resolve {
++        resolve_full_path_with(&full_path, ctx, resolve_in_root_nofollow).map(|(h, v)| (h, v, None))
++    } else {
++        match resolve_full_path_existing_fd(&full_path, ctx) {
++            Ok(r) => Ok(r),
++            Err(libc::ENOENT) => resolve_full_path_with(&full_path, ctx, resolve_in_root_nofollow).map(|(h, v)| (h, v, None)),
++            Err(errno) => Err(errno),
++        }
++    };
++    let (host_path, virtual_path, opath_fd) = match resolved {
++        Ok(r) => r,
++        Err(_) => {
++            let virtual_path = PathBuf::from(full_path);
++            if !chroot_open_allowed(ctx, &virtual_path, &virtual_path, flags) {
++                return NotifAction::Errno(libc::EACCES);
++            }
++            return inject_chroot_open(ctx, notif, &virtual_path, flags, mode, honored);
+         }
 -    } else if !ctx.can_read(&virtual_path) {
++    };
++
++    // Access check: writes need can_write, reads need can_read
 +    if !chroot_open_allowed(ctx, &virtual_path, &host_path, flags) {
          return NotifAction::Errno(libc::EACCES);
      }
-
-@@ -610,6 +708,12 @@ pub(crate) async fn handle_chroot_open(
+ 
++    let flags_i = flags as i32;
++    let creates = flags_i & libc::O_CREAT != 0 || flags_i & libc::O_TMPFILE == libc::O_TMPFILE;
++    let is_write_open = (flags_i & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)) != 0;
++    let newfd_flags = if flags & libc::O_CLOEXEC as u64 != 0 {
++        libc::O_CLOEXEC as u32
++    } else {
++        0
++    };
++
+     // COW path — COW operates on host paths, must use libc::open.
+     {
+         let mut cs = cow_state.lock().await;
          if let Some(cow) = cs.branch.as_mut() {
              let host_str = host_path.to_string_lossy();
              if cow.matches(&host_str) {
+-                match cow.handle_open(&host_str, flags) {
 +                if ctx.private_writes && !ctx.is_mounted(&virtual_path) {
 +                    // The object is fixed before the child receives a descriptor. Uncapturable resources still
 +                    // execute normally, but have no input-image proof and cannot gain replay authority from it.
-+                    let requested = build_virtual_path(notif, dirfd, &rel_path, ctx).unwrap_or_else(|| host_str.to_string());
-+                    let _ = capture_input_image(cow, &host_path, &requested, ctx.metadata_image);
++                    let _ = capture_input_image(cow, &host_path, &full_path, opath_fd.as_ref(), ctx.metadata_image);
 +                }
-                 match cow.handle_open(&host_str, flags) {
++                let cow_target = if !is_write_open && opath_fd.is_some() {
++                    match cow.resolve_stat_override(&host_str) {
++                        Err(()) => Err(crate::error::BranchError::Deleted),
++                        Ok(Some(upper)) => Ok(Some(upper)),
++                        Ok(None) => Ok(None),
++                    }
++                } else {
++                    cow.handle_open(&host_str, flags)
++                };
++                match cow_target {
                      Ok(Some(real_path)) => {
                          drop(cs);
-@@ -617,25 +721,22 @@ pub(crate) async fn handle_chroot_open(
+                         let c_path = match path_cstr(&real_path, libc::EINVAL) {
                              Ok(c) => c,
                              Err(a) => return a,
                          };
 -                        let fd = unsafe { libc::open(c_path.as_ptr(), flags as i32, 0o666) };
 -                        if fd < 0 {
 -                            return NotifAction::Errno(last_errno(libc::EIO));
--                        }
-+                        let (flags_i, mode) = (flags as i32, creation_mode(notif.pid, mode));
++                        let mode = if creates { creation_mode(notif.pid, mode) } else { 0 };
 +                        let open = move || open_creating(|flags, mode| match unsafe { libc::open(c_path.as_ptr(), flags, mode) } {
 +                            fd if fd < 0 => Err(last_errno(libc::EIO)),
 +                            fd => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
 +                        }, flags_i, mode);
-                         let newfd_flags = if flags & libc::O_CLOEXEC as u64 != 0 {
-                             libc::O_CLOEXEC as u32
-                         } else {
-                             0
-                         };
++                        if blocking_fifo(Path::new(&real_path), flags_i) {
++                            return defer_open(open, newfd_flags);
+                         }
+-                        let newfd_flags = if flags & libc::O_CLOEXEC as u64 != 0 {
+-                            libc::O_CLOEXEC as u32
+-                        } else {
+-                            0
+-                        };
 -                        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 -                        return NotifAction::InjectFdSend { srcfd: owned, newfd_flags };
 -                    }
@@ -690,19 +768,17 @@ index 6e4ab93..531422a 100644
 -                        // cases confined to the chroot instead of executing the
 -                        // original host syscall. (Whiteouts are handled by the
 -                        // BranchError::Deleted arm below, not here.)
-+                        if blocking_fifo(Path::new(&real_path), flags_i) {
-+                            return defer_open(open, newfd_flags);
-+                        }
 +                        return match open() { Ok(srcfd) => NotifAction::InjectFdSend { srcfd, newfd_flags }, Err(errno) => NotifAction::Errno(errno) };
                      }
 +                    Ok(None) => {} // The common open plan leaves unchanged objects in their confined namespace.
                      Err(crate::error::BranchError::QuotaExceeded) => {
                          return NotifAction::Errno(libc::ENOSPC);
                      }
-@@ -657,25 +758,8 @@ pub(crate) async fn handle_chroot_open(
+@@ -656,26 +827,38 @@ pub(crate) async fn handle_chroot_open(
+         }
      }
-
-     // Resolve the path to an fd to hand the child: either a freshly opened tree
+ 
+-    // Resolve the path to an fd to hand the child: either a freshly opened tree
 -    // file or a dup of one of the child's own fds (a magic link). See
 -    // `open_in_namespace`.
 -    //
@@ -721,21 +797,50 @@ index 6e4ab93..531422a 100644
 -    match open_in_namespace(ctx, notif.pid, &virtual_path, flags as i32, mode, honored) {
 -        Ok(srcfd) => NotifAction::InjectFdSend { srcfd, newfd_flags },
 -        Err(errno) => NotifAction::Errno(errno),
--    }
++    // Fast path: reuse the confined O_PATH descriptor we already resolved for existing unchanged objects.
++    if let Some(pin) = opath_fd {
++        if !creates
++            && honored == 0
++            && (flags_i & libc::O_NOFOLLOW) == 0
++            && !virtual_path.starts_with("/proc")
++            && !virtual_path.starts_with("/dev")
++        {
++            if flags_i & libc::O_PATH != 0 {
++                return NotifAction::InjectFdSend { srcfd: pin, newfd_flags };
++            }
++            let mut st: libc::stat = unsafe { std::mem::zeroed() };
++            if unsafe { libc::fstat(pin.as_raw_fd(), &mut st) } == 0 {
++                let kind = st.st_mode & libc::S_IFMT;
++                if matches!(kind, libc::S_IFREG | libc::S_IFDIR) {
++                    let reopen_flags = (flags_i & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_PATH)) | libc::O_CLOEXEC;
++                    if let Ok(proc_fd) = CString::new(format!("/proc/self/fd/{}", pin.as_raw_fd())) {
++                        let fd = unsafe { libc::open(proc_fd.as_ptr(), reopen_flags, 0) };
++                        return if fd < 0 {
++                            NotifAction::Errno(last_errno(libc::EIO))
++                        } else {
++                            NotifAction::InjectFdSend { srcfd: unsafe { OwnedFd::from_raw_fd(fd) }, newfd_flags }
++                        };
++                    }
++                }
++            }
++        }
+     }
++
++    // Resolve the path to an fd to hand the child: either a freshly opened tree
 +    // file or a dup of one of the child's own fds (a magic link).
 +    inject_chroot_open(ctx, notif, &virtual_path, flags, mode, honored)
  }
-
+ 
  /// Open `virtual_path` within the child's virtual namespace, returning an fd to
-@@ -714,22 +798,20 @@ fn open_in_namespace(
-
+@@ -714,22 +897,20 @@ fn open_in_namespace(
+ 
      // Category 2, named directly: skip the open and dup straight away.
      if let Some(child_fd) = magic_self_fd(&vp_str, child_pid) {
 -        return crate::seccomp::notif::dup_fd_from_pid(child_pid, child_fd)
 -            .map_err(|_| libc::EBADF);
 +        return open_owned_fd(child_pid, child_fd, flags);
      }
-
+ 
      let (root, sub) = match ctx.mount_target(virtual_path) {
          Some((mt, sub)) => (mt.to_path_buf(), sub),
          None => (ctx.root.to_path_buf(), vp_str.to_string()),
@@ -754,10 +859,10 @@ index 6e4ab93..531422a 100644
                  None => Err(errno),
              }
          }
-@@ -737,11 +819,50 @@ fn open_in_namespace(
+@@ -737,11 +918,50 @@ fn open_in_namespace(
      }
  }
-
+ 
 +fn open_owned_fd(pid: u32, fd: i32, flags: i32) -> Result<OwnedFd, i32> {
 +    let pin = crate::seccomp::notif::dup_fd_from_pid(pid, fd).map_err(|_| libc::EBADF)?;
 +    let mut state: libc::stat = unsafe { std::mem::zeroed() };
@@ -806,10 +911,10 @@ index 6e4ab93..531422a 100644
      let is_self =
          who == "self" || who == "thread-self" || who.parse::<u32>().ok() == Some(child_pid);
      if !is_self || fd_part.contains('/') {
-@@ -867,6 +988,39 @@ fn read_pt_interp(fd: RawFd) -> Option<(String, u64, usize)> {
+@@ -867,6 +1087,39 @@ fn read_pt_interp(fd: RawFd) -> Option<(String, u64, usize)> {
      None
  }
-
+ 
 +fn is_elf(fd: RawFd) -> bool {
 +    let mut magic = [0u8; 4];
 +    (unsafe { libc::pread(fd, magic.as_mut_ptr().cast(), magic.len(), 0) }) == magic.len() as isize
@@ -846,10 +951,10 @@ index 6e4ab93..531422a 100644
  /// Create a memfd copy of `src_fd` with PT_INTERP patched to `new_interp`.
  /// Uses sendfile for efficient kernel-to-kernel copy, then patches the
  /// interpreter path in place.
-@@ -934,12 +1088,40 @@ fn memfd_with_patched_interp(
+@@ -934,12 +1187,40 @@ fn memfd_with_patched_interp(
  // execve/execveat handler
  // ============================================================
-
+ 
 +#[derive(Clone, Default)]
 +pub struct ExecRecord {
 +    image: PathBuf, invoked: String, comm: String, broker: bool,
@@ -888,7 +993,7 @@ index 6e4ab93..531422a 100644
  ) -> NotifAction {
      let nr = notif.data.nr as i64;
      let (dirfd, path_ptr, argv_ptr, envp_ptr) = if nr == libc::SYS_execveat {
-@@ -952,7 +1134,22 @@ pub(crate) async fn handle_chroot_exec(
+@@ -952,7 +1233,22 @@ pub(crate) async fn handle_chroot_exec(
          Some(p) => p,
          None => return NotifAction::Continue,
      };
@@ -912,10 +1017,10 @@ index 6e4ab93..531422a 100644
      // Build the full virtual path from dirfd + relative path.
      let full_path = if Path::new(&rel_path).is_absolute() {
          rel_path
-@@ -974,29 +1171,142 @@ pub(crate) async fn handle_chroot_exec(
+@@ -974,29 +1270,142 @@ pub(crate) async fn handle_chroot_exec(
          return NotifAction::Errno(libc::EACCES);
      }
-
+ 
 -    // Open the binary directly via openat2(RESOLVE_IN_ROOT). Single atomic
 -    // open confined to the chroot root (or mount target) — no resolve-then-reopen TOCTOU gap.
 -    let (exec_root, exec_path) = if let Some((mt, sub)) = ctx.mount_target(&virtual_path) {
@@ -1056,7 +1161,7 @@ index 6e4ab93..531422a 100644
 +        }
 +    }
 +    let executable_is_elf = is_elf(src_fd);
-
+ 
      // Read PT_INTERP from the binary. If it has one, open the image's
      // interpreter and create a memfd copy with PT_INTERP patched to
      // point at the injected interpreter fd. This ensures the kernel loads
@@ -1069,7 +1174,7 @@ index 6e4ab93..531422a 100644
          // Open the image's interpreter from the chroot root (intentionally
          // NOT mount-aware ��� the dynamic linker should come from the base
          // image, not from workspace mounts).
-@@ -1019,7 +1329,7 @@ pub(crate) async fn handle_chroot_exec(
+@@ -1019,7 +1428,7 @@ pub(crate) async fn handle_chroot_exec(
              flags: 0,
              srcfd: interp_src as u32,
              newfd: 0,
@@ -1078,16 +1183,16 @@ index 6e4ab93..531422a 100644
          };
          let child_interp_fd = unsafe {
              libc::ioctl(
-@@ -1058,7 +1368,7 @@ pub(crate) async fn handle_chroot_exec(
+@@ -1058,7 +1467,7 @@ pub(crate) async fn handle_chroot_exec(
      // correct path (memfd-backed binaries would otherwise show the memfd path).
      {
          let mut cs = chroot_state.lock().await;
 -        cs.chroot_exe = Some(virtual_path.clone());
 +        cs.chroot_exe = Some(substitute.map(Path::to_path_buf).unwrap_or(image_path));
      }
-
+ 
      // Inject the (possibly patched) binary fd into the child and rewrite
-@@ -1068,7 +1378,7 @@ pub(crate) async fn handle_chroot_exec(
+@@ -1068,7 +1477,7 @@ pub(crate) async fn handle_chroot_exec(
          flags: 0,
          srcfd: exec_fd.as_raw_fd() as u32,
          newfd: 0,
@@ -1096,9 +1201,9 @@ index 6e4ab93..531422a 100644
      };
      let child_fd = unsafe {
          libc::ioctl(
-@@ -1084,13 +1394,13 @@ pub(crate) async fn handle_chroot_exec(
+@@ -1084,13 +1493,13 @@ pub(crate) async fn handle_chroot_exec(
      }
-
+ 
      // Rewrite the path to /proc/self/fd/N, relocating argv[0] when it aliases
 -    // the path buffer (see rewrite_exec_path_to_fd). Force-writes past
 +    // the path buffer (see rewrite_exec_path). Force-writes past
@@ -1115,7 +1220,7 @@ index 6e4ab93..531422a 100644
      )
      .is_err()
      {
-@@ -1111,348 +1421,391 @@ pub(crate) async fn handle_chroot_write(
+@@ -1111,348 +1520,551 @@ pub(crate) async fn handle_chroot_write(
      notif_fd: RawFd,
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
@@ -1123,7 +1228,7 @@ index 6e4ab93..531422a 100644
 +    chroot_write(notif, cow_state, notif_fd, ctx).await
 +        .map_or_else(|action| action, NotifAction::ReturnValue)
 +}
-
+ 
 -    if nr == libc::SYS_unlinkat {
 -        // unlink(2) removes the link, never what it points at.
 -        let (_, host_path, vp) = match read_and_resolve_nofollow(notif, notif_fd, ctx, 0, 1) {
@@ -1279,23 +1384,7 @@ index 6e4ab93..531422a 100644
          }
 -        return exec_on_host(|p| unsafe { libc::mkdir(p, mode) }, &host_path);
 -    }
-+        libc::SYS_mknodat => libc::mknod(source.as_ptr(), args[2] as u32, args[3]),
-+        libc::SYS_symlinkat => libc::symlink(target.as_ref().unwrap().as_ptr(), source.as_ptr()),
-+        libc::SYS_fchmodat => libc::chmod(source.as_ptr(), mode),
-+        libc::SYS_fchownat => if nofollow { libc::lchown(source.as_ptr(), args[2] as u32, args[3] as u32) }
-+            else { libc::chown(source.as_ptr(), args[2] as u32, args[3] as u32) },
-+        libc::SYS_truncate => libc::truncate(source.as_ptr(), args[1] as i64),
-+        libc::SYS_linkat => {
-+            // Resolution consumed the source flags. Preserve unknown bits for
-+            // native EINVAL, without letting the host follow the target again.
-+            let flags = args[4] as i32 & !(libc::AT_EMPTY_PATH | libc::AT_SYMLINK_FOLLOW);
-+            libc::linkat(libc::AT_FDCWD, source.as_ptr(), libc::AT_FDCWD, destination.as_ref().unwrap().as_ptr(), flags)
-+        }
-+        _ => libc::renameat2(libc::AT_FDCWD, source.as_ptr(), libc::AT_FDCWD, destination.as_ref().unwrap().as_ptr(), rename_flags),
-+    } };
-+    if result < 0 { Err(NotifAction::Errno(last_errno(libc::EIO))) } else { Ok(0) }
-+}
-
+-
 -    // renameat carries the same (olddirfd, oldpath, newdirfd, newpath) slots
 -    // as renameat2 and differs only by the flags argument, which this handler
 -    // does not read.
@@ -1317,164 +1406,26 @@ index 6e4ab93..531422a 100644
 -        let (new_host, new_vp) = match resolve_chroot_path_nofollow(notif, notif.data.args[2] as i64, &new_path, ctx) {
 -            Some(r) => r,
 -            None => return NotifAction::Errno(libc::EACCES),
-+// ============================================================
-+// stat/access handler
-+// ============================================================
-+
-+
-+/// A read image owns the original bytes independently of the working COW object. The latter keeps an internal
-+/// hard link, so its metadata identity survives unlink/replacement until the enclosing private workspace is gone.
-+#[derive(serde::Serialize, serde::Deserialize)]
-+struct InputImage {
-+    path: String,
-+    physical: [String; 14],
-+    original: [String; 14],
-+    atime_policy: u8,
-+}
-+
-+fn input_key(path: &str) -> String {
-+    let hash = path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3));
-+    format!("{hash:016x}") // Every indexed row verifies its full pathname: collisions grant no proof.
-+}
-+
-+fn stat_fields(s: &libc::stat, birth: i128) -> [i128; 14] {
-+    [s.st_dev as i128, s.st_ino as i128, s.st_mode as i128, s.st_nlink as i128, s.st_uid as i128, s.st_gid as i128,
-+        s.st_rdev as i128, s.st_size as i128, s.st_blksize as i128, s.st_blocks as i128,
-+        s.st_atime as i128 * 1_000_000_000 + s.st_atime_nsec as i128,
-+        s.st_mtime as i128 * 1_000_000_000 + s.st_mtime_nsec as i128,
-+        s.st_ctime as i128 * 1_000_000_000 + s.st_ctime_nsec as i128, birth]
-+}
-+
-+fn descriptor_fields(fd: RawFd) -> std::io::Result<[i128; 14]> {
-+    let mut s: libc::stat = unsafe { std::mem::zeroed() };
-+    if unsafe { libc::fstat(fd, &mut s) } != 0 { return Err(std::io::Error::last_os_error()); }
-+    let mut x: libc::statx = unsafe { std::mem::zeroed() };
-+    let birth = if unsafe { libc::statx(fd, c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_BTIME, &mut x) } == 0 {
-+        x.stx_btime.tv_sec as i128 * 1_000_000_000 + x.stx_btime.tv_nsec as i128
-+    } else { 0 };
-+    Ok(stat_fields(&s, birth))
-+}
-+
-+fn input_links(name: &str, original: &str) -> std::io::Result<Vec<(String, String)>> {
-+    use std::collections::VecDeque;
-+    let invalid = || std::io::Error::from_raw_os_error(libc::EAGAIN);
-+    let mut pending: VecDeque<String> = name.split('/').filter(|part| !part.is_empty()).map(str::to_string).collect();
-+    let mut current = PathBuf::from("/");
-+    let mut links = Vec::new();
-+    while let Some(part) = pending.pop_front() {
-+        if part == "." { continue; }
-+        if part == ".." { current.pop(); continue; }
-+        let next = current.join(part);
-+        if std::fs::symlink_metadata(&next)?.file_type().is_symlink() {
-+            let target = std::fs::read_link(&next)?;
-+            let target = target.to_str().ok_or_else(invalid)?;
-+            links.push((next.to_str().ok_or_else(invalid)?.to_string(), target.to_string()));
-+            if links.len() > 40 { return Err(invalid()); }
-+            for part in target.split('/').filter(|part| !part.is_empty()).rev() { pending.push_front(part.to_string()); }
-+            if target.starts_with('/') { current = PathBuf::from("/"); }
-+        } else { current = next; }
-+    }
-+    if current != Path::new(original) { return Err(invalid()); }
-+    Ok(links)
-+}
-+
-+fn index_input_image(metadata: &MetadataImage, original: &str, requested: &str, key: Option<&str>, sealed: bool) -> std::io::Result<()> {
-+    let mut paths = metadata.inputs.write().unwrap();
-+    for name in [original, requested] {
-+        let row = if let Some(key) = key {
-+            serde_json::json!({ "path": name, "image": key, "sealed": sealed, "links": input_links(name, original)? })
-+        } else { serde_json::json!({ "path": name, "ambiguous": true }) };
-+        if paths.get(name) == Some(&row) { continue; }
-+        let known = paths.contains_key(name);
-+        if key.is_some() && !known && paths.len() >= 8192 { return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)); }
-+        let bytes = serde_json::to_vec(&row)?;
-+        crate::seccomp::notif::pi_observe_record(0, 10, bytes.as_ptr(), bytes.len());
-+        // The domain merges every broker's records. A failure invalidates an
-+        // earlier proof there even when this broker never held that pathname.
-+        if key.is_some() || known { paths.insert(name.to_string(), row); }
-+    }
-+    Ok(())
-+}
-+
-+fn capture_input_image(cow: &mut crate::cow::seccomp::SeccompCowBranch, path: &Path, requested: &str,
-+    metadata: &MetadataImage) -> std::io::Result<()> {
-+    use std::fs::{self, OpenOptions};
-+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-+    let invalid = || std::io::Error::from_raw_os_error(libc::EAGAIN);
-+    let original_path = path.to_str().ok_or_else(invalid)?;
-+    let key = input_key(original_path);
-+    let images = cow.upper_dir().parent().unwrap().join("inputs");
-+    fs::create_dir_all(&images)?;
-+    let lock = OpenOptions::new().read(true).write(true).create(true).mode(0o600).open(images.join("lock"))?;
-+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(std::io::Error::last_os_error()); }
-+    let result = (|| {
-+        let directory = images.join(&key);
-+        let proof = directory.join("proof.json");
-+        let image: InputImage = if proof.exists() { serde_json::from_slice(&fs::read(&proof)?)? } else {
-+            // A prior branch write is not an input snapshot. Nor are device streams, pseudo-files, multiply linked
-+            // objects (whose writable aliases need a shared object image), or an input beyond the owner's byte budget.
-+            if cow.resolve_read(original_path.trim_start_matches('/')) != path { return Err(invalid()); }
-+            let source = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
-+            let original = descriptor_fields(source.as_raw_fd())?;
-+            let mut mount: libc::statvfs = unsafe { std::mem::zeroed() };
-+            if unsafe { libc::fstatvfs(source.as_raw_fd(), &mut mount) } != 0 { return Err(invalid()); }
-+            let atime_policy = if mount.f_flag & (libc::ST_NOATIME | libc::ST_RDONLY) != 0 { 1 }
-+                else if mount.f_flag & libc::ST_RELATIME != 0 { 2 } else { 0 };
-+            if original[2] as u32 & libc::S_IFMT != libc::S_IFREG || original[3] != 1 || original[7] < 0 || original[7] > 32 * 1024 * 1024 { return Err(invalid()); }
-+            let mut kind: libc::statfs = unsafe { std::mem::zeroed() };
-+            if unsafe { libc::fstatfs(source.as_raw_fd(), &mut kind) } != 0 ||
-+                [libc::PROC_SUPER_MAGIC, libc::SYSFS_MAGIC, libc::DEBUGFS_MAGIC, libc::TRACEFS_MAGIC, libc::CGROUP_SUPER_MAGIC, libc::CGROUP2_SUPER_MAGIC].contains(&kind.f_type) { return Err(invalid()); }
-+            let usage_path = images.join("usage");
-+            let usage = fs::read_to_string(&usage_path).unwrap_or_default();
-+            let usage: Vec<u64> = usage.split_whitespace().filter_map(|value| value.parse().ok()).collect();
-+            let (bytes, count) = (usage.first().copied().unwrap_or(0), usage.get(1).copied().unwrap_or(0));
-+            if count >= 4096 || bytes + original[7] as u64 * 2 > 256 * 1024 * 1024 { return Err(invalid()); }
-+            fs::create_dir(&directory)?;
-+            fs::write(&usage_path, format!("{} {}", bytes, count + 1))?;
-+            let baseline = directory.join("baseline");
-+            let working = directory.join("working");
-+            let writable = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&working)?;
-+            // Preserve kernel permission queries as well as reported metadata. If the owner cannot construct this
-+            // ownership, the original object remains the read source and no input image grants it new authority.
-+            if unsafe { libc::fchown(writable.as_raw_fd(), original[4] as _, original[5] as _) } != 0 { return Err(invalid()); }
-+            fs::write(&usage_path, format!("{} {}", bytes + original[7] as u64 * 2, count + 1))?;
-+            let mut source = OpenOptions::new().read(true).custom_flags(libc::O_NOATIME).open(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
-+            let mut captured = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&baseline)?;
-+            let bytes = std::io::copy(&mut std::io::Read::by_ref(&mut source).take(original[7] as u64 + 1), &mut captured)?;
-+            let after = descriptor_fields(source.as_raw_fd())?;
-+            if bytes != original[7] as u64 || original != after { return Err(invalid()); }
-+            captured.set_permissions(fs::Permissions::from_mode(0o400))?;
-+            fs::copy(&baseline, &working)?;
-+            writable.set_permissions(fs::Permissions::from_mode(original[2] as u32 & 0o7777))?;
-+            let stamps = [original[10], original[11]].map(|value| libc::timespec {
-+                tv_sec: value.div_euclid(1_000_000_000) as _, tv_nsec: value.rem_euclid(1_000_000_000) as _ });
-+            if unsafe { libc::futimens(writable.as_raw_fd(), stamps.as_ptr()) } != 0 { return Err(invalid()); }
-+            // Publish the absence of a proof before a private copy can become visible. Any interrupted seal stays unusable.
-+            index_input_image(metadata, original_path, requested, Some(&key), false)?;
-+            if !cow.install_input(original_path, &working)? { return Err(invalid()); }
-+            let image = InputImage { path: original_path.to_string(), physical: descriptor_fields(writable.as_raw_fd())?.map(|value| value.to_string()),
-+                original: original.map(|value| value.to_string()), atime_policy };
-+            fs::write(&proof, serde_json::to_vec(&image)?)?;
-+            image
-         };
+-        };
 -        if !ctx.can_write(&old_vp) || !ctx.can_write(&new_vp) {
 -            return NotifAction::Errno(libc::EACCES);
--        }
-+        if image.path != original_path { return Err(invalid()); }
-+        let parse = |row: &[String; 14]| row.iter().map(|value| value.parse::<i128>()).collect::<Result<Vec<_>, _>>()
-+            .map_err(|_| invalid()).map(|values| <[i128; 14]>::try_from(values).unwrap());
-+        let (physical, original) = (parse(&image.physical)?, parse(&image.original)?);
-+        let current = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-+            .open(cow.resolve_read(original_path.trim_start_matches('/')))?;
-+        if descriptor_fields(current.as_raw_fd())?[..2] != physical[..2] { return Err(invalid()); }
-+        metadata.objects.write().unwrap().insert((physical[0] as u64, physical[1] as u64), (physical, original, image.atime_policy));
-+        index_input_image(metadata, original_path, requested, Some(&key), true)?;
-+        Ok(())
-+    })();
-+    if result.is_err() { index_input_image(metadata, original_path, requested, None, false)?; }
-+    result
++        libc::SYS_mknodat => libc::mknod(source.as_ptr(), args[2] as u32, args[3]),
++        libc::SYS_symlinkat => libc::symlink(target.as_ref().unwrap().as_ptr(), source.as_ptr()),
++        libc::SYS_fchmodat => libc::chmod(source.as_ptr(), mode),
++        libc::SYS_fchownat => if nofollow { libc::lchown(source.as_ptr(), args[2] as u32, args[3] as u32) }
++            else { libc::chown(source.as_ptr(), args[2] as u32, args[3] as u32) },
++        libc::SYS_truncate => libc::truncate(source.as_ptr(), args[1] as i64),
++        libc::SYS_linkat => {
++            // Resolution consumed the source flags. Preserve unknown bits for
++            // native EINVAL, without letting the host follow the target again.
++            let flags = args[4] as i32 & !(libc::AT_EMPTY_PATH | libc::AT_SYMLINK_FOLLOW);
++            libc::linkat(libc::AT_FDCWD, source.as_ptr(), libc::AT_FDCWD, destination.as_ref().unwrap().as_ptr(), flags)
+         }
++        _ => libc::renameat2(libc::AT_FDCWD, source.as_ptr(), libc::AT_FDCWD, destination.as_ref().unwrap().as_ptr(), rename_flags),
++    } };
++    if result < 0 { Err(NotifAction::Errno(last_errno(libc::EIO))) } else { Ok(0) }
 +}
-
+ 
 -        {
 -            let mut cs = cow_state.lock().await;
 -            if let Some(cow) = cs.branch.as_mut() {
@@ -1488,30 +1439,19 @@ index 6e4ab93..531422a 100644
 -                }
 -            }
 -        }
-+/// The owner pins each private object while this mapping exists. Inodes cannot be
-+/// recycled under a retained identity, including after rename, unlink, or replacement.
-+#[derive(Debug, Default)]
-+pub struct MetadataImage {
-+    inputs: std::sync::RwLock<std::collections::HashMap<String, serde_json::Value>>,
-+    objects: std::sync::RwLock<std::collections::HashMap<(u64, u64), ([i128; 14], [i128; 14], u8)>>,
-+}
-
++// ============================================================
++// stat/access handler
++// ============================================================
+ 
 -        let c_old = match path_cstr(&old_host, libc::EINVAL) { Ok(c) => c, Err(a) => return a };
 -        let c_new = match path_cstr(&new_host, libc::EINVAL) { Ok(c) => c, Err(a) => return a };
 -        return if unsafe { libc::rename(c_old.as_ptr(), c_new.as_ptr()) } < 0 {
 -            NotifAction::Errno(last_errno(libc::EIO))
 -        } else {
 -            NotifAction::ReturnValue(0)
-+impl MetadataImage {
-+    pub fn decode(bytes: &[u8]) -> std::io::Result<Self> {
-+        let rows: Vec<([String; 14], [String; 14], u8)> = serde_json::from_slice(bytes)?;
-+        let parse = |row: [String; 14]| -> std::io::Result<[i128; 14]> {
-+            Ok(row.into_iter().map(|value| value.parse()).collect::<Result<Vec<i128>, _>>()
-+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?.try_into().unwrap())
-         };
-+        Self::from_rows(rows.into_iter().map(|(a, b, policy)| Ok((parse(a)?, parse(b)?, policy))).collect::<std::io::Result<Vec<_>>>()?)
-     }
-
+-        };
+-    }
+ 
 -    if nr == libc::SYS_symlinkat {
 -        // symlinkat(target, newdirfd, linkpath)
 -        let target = match read_path(notif, notif.data.args[0], notif_fd) {
@@ -1527,7 +1467,16 @@ index 6e4ab93..531422a 100644
 -            None => return NotifAction::Errno(libc::EACCES),
 -        };
 -        if !ctx.can_write(&link_vp) { return NotifAction::Errno(libc::EACCES); }
--
++/// A read image owns the original bytes independently of the working COW object. The latter keeps an internal
++/// hard link, so its metadata identity survives unlink/replacement until the enclosing private workspace is gone.
++#[derive(serde::Serialize, serde::Deserialize)]
++struct InputImage {
++    path: String,
++    physical: [String; 14],
++    original: [String; 14],
++    atime_policy: u8,
++}
+ 
 -        {
 -            let mut cs = cow_state.lock().await;
 -            if let Some(cow) = cs.branch.as_mut() {
@@ -1539,22 +1488,13 @@ index 6e4ab93..531422a 100644
 -                        _ => {}
 -                    }
 -                }
-+    fn from_rows(rows: Vec<([i128; 14], [i128; 14], u8)>) -> std::io::Result<Self> {
-+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
-+        if rows.len() > 100_002 { return Err(invalid("metadata object bound exceeded")); }
-+        let mut image = Self::default();
-+        for (physical, original, policy) in rows {
-+            if policy > 2 { return Err(invalid("invalid access-time policy")); }
-+            if !physical[..10].iter().chain(&original[..10]).all(|value| *value >= 0 && *value <= u64::MAX as i128) {
-+                return Err(invalid("invalid metadata value"));
-+            }
-+            if image.objects.get_mut().unwrap().insert((physical[0] as u64, physical[1] as u64), (physical, original, policy)).is_some() {
-+                return Err(invalid("duplicate snapshot object"));
-             }
-         }
-+        Ok(image)
-+    }
-
+-            }
+-        }
++fn input_key(path: &str) -> String {
++    let hash = path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3));
++    format!("{hash:016x}") // Every indexed row verifies its full pathname: collisions grant no proof.
++}
+ 
 -        let c_target = match CString::new(target.as_str()) { Ok(c) => c, Err(_) => return NotifAction::Errno(libc::EINVAL) };
 -        let c_link = match path_cstr(&host_link, libc::EINVAL) { Ok(c) => c, Err(a) => return a };
 -        return if unsafe { libc::symlink(c_target.as_ptr(), c_link.as_ptr()) } < 0 {
@@ -1562,10 +1502,15 @@ index 6e4ab93..531422a 100644
 -        } else {
 -            NotifAction::ReturnValue(0)
 -        };
-+    pub fn serialize<S: serde::Serializer>(image: &Arc<Self>, serializer: S) -> Result<S::Ok, S::Error> {
-+        serde::Serialize::serialize(&image.objects.read().unwrap().values().collect::<Vec<_>>(), serializer)
-     }
-
+-    }
++fn stat_fields(s: &libc::stat, birth: i128) -> [i128; 14] {
++    [s.st_dev as i128, s.st_ino as i128, s.st_mode as i128, s.st_nlink as i128, s.st_uid as i128, s.st_gid as i128,
++        s.st_rdev as i128, s.st_size as i128, s.st_blksize as i128, s.st_blocks as i128,
++        s.st_atime as i128 * 1_000_000_000 + s.st_atime_nsec as i128,
++        s.st_mtime as i128 * 1_000_000_000 + s.st_mtime_nsec as i128,
++        s.st_ctime as i128 * 1_000_000_000 + s.st_ctime_nsec as i128, birth]
++}
+ 
 -    if nr == libc::SYS_linkat {
 -        // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
 -        let old_path = match read_path(notif, notif.data.args[1], notif_fd) {
@@ -1624,11 +1569,82 @@ index 6e4ab93..531422a 100644
 -        // Landlock enforces this already: linking needs REFER on both sides.
 -        if !ctx.can_write(&old_vp) || !ctx.can_write(&new_vp) {
 -            return NotifAction::Errno(libc::EACCES);
--        }
-+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<Self>, D::Error> {
-+        Self::from_rows(serde::Deserialize::deserialize(deserializer)?).map(Arc::new).map_err(serde::de::Error::custom)
++fn descriptor_fields(fd: RawFd) -> std::io::Result<[i128; 14]> {
++    let mut s: libc::stat = unsafe { std::mem::zeroed() };
++    if unsafe { libc::fstat(fd, &mut s) } != 0 { return Err(std::io::Error::last_os_error()); }
++    let mut x: libc::statx = unsafe { std::mem::zeroed() };
++    let birth = if unsafe { libc::statx(fd, c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_BTIME, &mut x) } == 0 {
++        x.stx_btime.tv_sec as i128 * 1_000_000_000 + x.stx_btime.tv_nsec as i128
++    } else { 0 };
++    Ok(stat_fields(&s, birth))
++}
++
++fn input_links(name: &str, original: &str) -> std::io::Result<Vec<(String, String)>> {
++    use std::collections::VecDeque;
++    let invalid = || std::io::Error::from_raw_os_error(libc::EAGAIN);
++    let mut pending: VecDeque<String> = name.split('/').filter(|part| !part.is_empty()).map(str::to_string).collect();
++    let mut current = PathBuf::from("/");
++    let mut links = Vec::new();
++    while let Some(part) = pending.pop_front() {
++        if part == "." { continue; }
++        if part == ".." { current.pop(); continue; }
++        let next = current.join(part);
++        if std::fs::symlink_metadata(&next)?.file_type().is_symlink() {
++            let target = std::fs::read_link(&next)?;
++            let target = target.to_str().ok_or_else(invalid)?;
++            links.push((next.to_str().ok_or_else(invalid)?.to_string(), target.to_string()));
++            if links.len() > 40 { return Err(invalid()); }
++            for part in target.split('/').filter(|part| !part.is_empty()).rev() { pending.push_front(part.to_string()); }
++            if target.starts_with('/') { current = PathBuf::from("/"); }
++        } else { current = next; }
 +    }
-
++    if current != Path::new(original) { return Err(invalid()); }
++    Ok(links)
++}
++
++fn index_input_image(metadata: &MetadataImage, original: &str, requested: &str, key: Option<&str>, sealed: bool) -> std::io::Result<()> {
++    index_input_image_with_links(metadata, original, requested, key, sealed, None)
++}
++
++fn index_input_image_with_links(
++    metadata: &MetadataImage,
++    original: &str,
++    requested: &str,
++    key: Option<&str>,
++    sealed: bool,
++    precomputed: Option<&[Vec<(String, String)>]>,
++) -> std::io::Result<()> {
++    let mut paths = metadata.inputs.write().unwrap();
++    let mut failed = metadata.failed_names.write().unwrap();
++    for (idx, name) in [original, requested].into_iter().enumerate() {
++        if idx == 1 && requested == original { continue; }
++        if key.is_none() {
++            let known = paths.contains_key(name);
++            if !known && failed.contains(name) { continue; }
++            let row = serde_json::json!({ "path": name, "ambiguous": true });
++            if paths.get(name) == Some(&row) { continue; }
++            let bytes = serde_json::to_vec(&row)?;
++            crate::seccomp::notif::pi_observe_record(0, 10, bytes.as_ptr(), bytes.len());
++            if known { paths.insert(name.to_string(), row); } else { failed.insert(name.to_string()); }
++            continue;
+         }
++        let key = key.unwrap();
++        let links = match precomputed.and_then(|v| v.get(idx)) {
++            Some(existing) => existing.clone(),
++            None => input_links(name, original)?,
++        };
++        let row = serde_json::json!({ "path": name, "image": key, "sealed": sealed, "links": links });
++        if paths.get(name) == Some(&row) { continue; }
++        let known = paths.contains_key(name);
++        if !known && paths.len() >= 8192 { return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)); }
++        let bytes = serde_json::to_vec(&row)?;
++        crate::seccomp::notif::pi_observe_record(0, 10, bytes.as_ptr(), bytes.len());
++        failed.remove(name);
++        paths.insert(name.to_string(), row);
++    }
++    Ok(())
++}
+ 
 -        {
 -            let mut cs = cow_state.lock().await;
 -            if let Some(cow) = cs.branch.as_mut() {
@@ -1647,10 +1663,34 @@ index 6e4ab93..531422a 100644
 -                if cow.matches(&new_s) {
 -                    return crate::cow::result::link_result(cow.handle_link(&old_s, &new_s));
 -                }
--            }
--        }
-+    pub fn is_empty(&self) -> bool { self.objects.read().unwrap().is_empty() }
-
++fn capture_input_image(cow: &mut crate::cow::seccomp::SeccompCowBranch, path: &Path, requested: &str,
++    existing_fd: Option<&OwnedFd>, metadata: &MetadataImage) -> std::io::Result<()> {
++    use std::fs::{self, OpenOptions};
++    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
++    let invalid = || std::io::Error::from_raw_os_error(libc::EAGAIN);
++    let original_path = path.to_str().ok_or_else(invalid)?;
++    let rel = original_path.trim_start_matches('/');
++    let upper_path = cow.upper_dir().join(rel);
++    let upper_meta = fs::symlink_metadata(&upper_path).ok();
++
++    // Fast path 1: already sealed in this broker and the pinned physical inode in upper is still intact.
++    if let Some(meta) = &upper_meta {
++        let sealed_hit = metadata.sealed.read().unwrap().get(original_path)
++            .filter(|(_, dev, ino)| meta.dev() == *dev && meta.ino() == *ino)
++            .map(|(k, _, _)| k.clone());
++        if let Some(key) = sealed_hit {
++            let already_indexed = {
++                let paths = metadata.inputs.read().unwrap();
++                let check = |name: &str| paths.get(name).is_some_and(|v| v.get("sealed") == Some(&serde_json::Value::Bool(true)) && v.get("image").and_then(|s| s.as_str()) == Some(key.as_str()));
++                check(original_path) && (requested == original_path || check(requested))
++            };
++            if !already_indexed {
++                index_input_image(metadata, original_path, requested, Some(&key), true)?;
+             }
++            return Ok(());
+         }
++    }
+ 
 -        let c_old = match path_cstr(&old_host, libc::EINVAL) { Ok(c) => c, Err(a) => return a };
 -        let c_new = match path_cstr(&new_host, libc::EINVAL) { Ok(c) => c, Err(a) => return a };
 -        // Both defined flags describe a source this code has already resolved,
@@ -1668,10 +1708,12 @@ index 6e4ab93..531422a 100644
 -        } else {
 -            NotifAction::ReturnValue(0)
 -        };
-+    fn inode(&self, device: u64, inode: u64) -> u64 {
-+        self.objects.read().unwrap().get(&(device, inode)).map_or(inode, |(_, source, _)| source[1] as u64)
++    // Fast path 2: known uncapturable lower file (e.g. root-owned /usr/*) with no upper shadow.
++    if upper_meta.is_none() && metadata.uncapturable.read().unwrap().contains(original_path) {
++        let _ = index_input_image(metadata, original_path, requested, None, false);
++        return Err(invalid());
      }
-
+ 
 -    if nr == libc::SYS_fchmodat {
 -        let (_, host_path, vp) = match read_and_resolve(notif, notif_fd, ctx, 0, 1) {
 -            Ok(r) => r,
@@ -1679,7 +1721,11 @@ index 6e4ab93..531422a 100644
 -        };
 -        if !ctx.can_write(&vp) { return NotifAction::Errno(libc::EACCES); }
 -        let mode = (notif.data.args[2] & 0o7777) as u32;
--
++    let key = input_key(original_path);
++    let images = cow.upper_dir().parent().unwrap().join("inputs");
++    let directory = images.join(&key);
++    let proof = directory.join("proof.json");
+ 
 -        {
 -            let mut cs = cow_state.lock().await;
 -            if let Some(cow) = cs.branch.as_mut() {
@@ -1691,37 +1737,208 @@ index 6e4ab93..531422a 100644
 -                        _ => {}
 -                    }
 -                }
--            }
-+    fn project(&self, values: &mut [i128; 14]) {
-+        let objects = self.objects.read().unwrap();
-+        let Some((before, source, policy)) = objects.get(&(values[0] as u64, values[1] as u64)) else { return; };
-+        let unchanged = [7, 11, 12].iter().all(|index| values[*index] == before[*index]);
-+        // A copy's new ctime can trigger relatime even when the source would keep its atime.
-+        // Explicit timestamps and writes change ctime and must retain their actual result.
-+        let copied_access = unchanged && values[10] > before[10] && (*policy == 1 || *policy == 2
-+            && source[10] > source[11] && source[10] > source[12]
-+            && values[10].div_euclid(1_000_000_000) - source[10].div_euclid(1_000_000_000) < 86400);
-+        for index in [2, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
-+            if values[index] == before[index] && (index != 9 || unchanged) || index == 10 && copied_access { values[index] = source[index]; }
++    // Pre-check uncapturable host objects BEFORE taking flock or creating input directories.
++    let mut prechecked: Option<(OwnedFd, [i128; 14], u8)> = None;
++    if upper_meta.is_none() && !proof.exists() {
++        let probe_res = (|| -> std::io::Result<(OwnedFd, [i128; 14], u8)> {
++            let owned_probe;
++            let fd = if let Some(pin) = existing_fd {
++                pin.as_raw_fd()
++            } else {
++                owned_probe = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?;
++                owned_probe.as_raw_fd()
++            };
++            let original = descriptor_fields(fd)?;
++            let euid = unsafe { libc::geteuid() };
++            if original[2] as u32 & libc::S_IFMT != libc::S_IFREG
++                || original[3] != 1
++                || original[7] < 0
++                || original[7] > 32 * 1024 * 1024
++                || (euid != 0 && original[4] as u32 != euid)
++            {
++                return Err(invalid());
++            }
++            let mut kind: libc::statfs = unsafe { std::mem::zeroed() };
++            if unsafe { libc::fstatfs(fd, &mut kind) } != 0
++                || [libc::PROC_SUPER_MAGIC, libc::SYSFS_MAGIC, libc::DEBUGFS_MAGIC, libc::TRACEFS_MAGIC, libc::CGROUP_SUPER_MAGIC, libc::CGROUP2_SUPER_MAGIC].contains(&kind.f_type)
++            {
++                return Err(invalid());
++            }
++            let mut mount: libc::statvfs = unsafe { std::mem::zeroed() };
++            if unsafe { libc::fstatvfs(fd, &mut mount) } != 0 { return Err(invalid()); }
++            let atime_policy = if mount.f_flag & (libc::ST_NOATIME | libc::ST_RDONLY) != 0 { 1 }
++                else if mount.f_flag & libc::ST_RELATIME != 0 { 2 } else { 0 };
++            let owned = if let Some(pin) = existing_fd {
++                let dup = unsafe { libc::fcntl(pin.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
++                if dup < 0 { return Err(std::io::Error::last_os_error()); }
++                unsafe { OwnedFd::from_raw_fd(dup) }
++            } else {
++                OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?.into()
++            };
++            Ok((owned, original, atime_policy))
++        })();
++        match probe_res {
++            Ok(v) => prechecked = Some(v),
++            Err(_) => {
++                metadata.uncapturable.write().unwrap().insert(original_path.to_string());
++                let _ = index_input_image(metadata, original_path, requested, None, false);
++                return Err(invalid());
+             }
          }
 -        return exec_on_host(|p| unsafe { libc::chmod(p, mode) }, &host_path);
--    }
--
+     }
+ 
 -    if nr == libc::SYS_fchownat {
 -        let nofollow = (notif.data.args[4] & libc::AT_SYMLINK_NOFOLLOW as u64) != 0;
 -        let resolved = if nofollow {
 -            read_and_resolve_nofollow(notif, notif_fd, ctx, 0, 1)
--        } else {
++    if !metadata.images_ready.load(std::sync::atomic::Ordering::Relaxed) {
++        fs::create_dir_all(&images)?;
++        metadata.images_ready.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
++    let lock = OpenOptions::new().read(true).write(true).create(true).mode(0o600).open(images.join("lock"))?;
++    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(std::io::Error::last_os_error()); }
++    let result = (|| {
++        let mut computed_links: Option<Vec<Vec<(String, String)>>> = None;
++        let (physical, original, atime_policy) = if proof.exists() {
++            let image: InputImage = serde_json::from_slice(&fs::read(&proof)?)?;
++            if image.path != original_path { return Err(invalid()); }
++            let parse = |row: &[String; 14]| row.iter().map(|value| value.parse::<i128>()).collect::<Result<Vec<_>, _>>()
++                .map_err(|_| invalid()).map(|values| <[i128; 14]>::try_from(values).unwrap());
++            let (physical, original) = (parse(&image.physical)?, parse(&image.original)?);
++            let current = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
++                .open(cow.resolve_read(rel))?;
++            if descriptor_fields(current.as_raw_fd())?[..2] != physical[..2] { return Err(invalid()); }
++            (physical, original, image.atime_policy)
+         } else {
 -            read_and_resolve(notif, notif_fd, ctx, 0, 1)
--        };
++            // A prior branch write is not an input snapshot. Nor are device streams, pseudo-files, multiply linked
++            // objects (whose writable aliases need a shared object image), or an input beyond the owner's byte budget.
++            if cow.resolve_read(rel) != path { return Err(invalid()); }
++            let (source_fd, original, atime_policy) = if let Some(v) = prechecked.take() {
++                v
++            } else {
++                let source: OwnedFd = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?.into();
++                let original = descriptor_fields(source.as_raw_fd())?;
++                let mut mount: libc::statvfs = unsafe { std::mem::zeroed() };
++                if unsafe { libc::fstatvfs(source.as_raw_fd(), &mut mount) } != 0 { return Err(invalid()); }
++                let atime_policy = if mount.f_flag & (libc::ST_NOATIME | libc::ST_RDONLY) != 0 { 1 }
++                    else if mount.f_flag & libc::ST_RELATIME != 0 { 2 } else { 0 };
++                if original[2] as u32 & libc::S_IFMT != libc::S_IFREG || original[3] != 1 || original[7] < 0 || original[7] > 32 * 1024 * 1024 { return Err(invalid()); }
++                let mut kind: libc::statfs = unsafe { std::mem::zeroed() };
++                if unsafe { libc::fstatfs(source.as_raw_fd(), &mut kind) } != 0 ||
++                    [libc::PROC_SUPER_MAGIC, libc::SYSFS_MAGIC, libc::DEBUGFS_MAGIC, libc::TRACEFS_MAGIC, libc::CGROUP_SUPER_MAGIC, libc::CGROUP2_SUPER_MAGIC].contains(&kind.f_type) { return Err(invalid()); }
++                (source, original, atime_policy)
++            };
++            let usage_path = images.join("usage");
++            let usage = fs::read_to_string(&usage_path).unwrap_or_default();
++            let usage: Vec<u64> = usage.split_whitespace().filter_map(|value| value.parse().ok()).collect();
++            let (bytes, count) = (usage.first().copied().unwrap_or(0), usage.get(1).copied().unwrap_or(0));
++            if count >= 4096 || bytes + original[7] as u64 * 2 > 256 * 1024 * 1024 { return Err(invalid()); }
++            fs::create_dir(&directory)?;
++            let baseline = directory.join("baseline");
++            let working = directory.join("working");
++            let mut writable = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&working)?;
++            // Preserve kernel permission queries as well as reported metadata. If the owner cannot construct this
++            // ownership, the original object remains the read source and no input image grants it new authority.
++            if unsafe { libc::fchown(writable.as_raw_fd(), original[4] as _, original[5] as _) } != 0 {
++                drop(writable);
++                let _ = fs::remove_file(&working);
++                let _ = fs::remove_dir(&directory);
++                metadata.uncapturable.write().unwrap().insert(original_path.to_string());
++                return Err(invalid());
++            }
++            fs::write(&usage_path, format!("{} {}", bytes + original[7] as u64 * 2, count + 1))?;
++            let mut source = OpenOptions::new().read(true).custom_flags(libc::O_NOATIME).open(format!("/proc/self/fd/{}", source_fd.as_raw_fd()))?;
++            let mut captured = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&baseline)?;
++            // Single-pass copy into both baseline and working avoids reopening and rereading baseline.
++            let limit = original[7] as u64;
++            let mut buf = [0u8; 65536];
++            let mut copied = 0u64;
++            loop {
++                let n = source.read(&mut buf)?;
++                if n == 0 { break; }
++                copied += n as u64;
++                if copied > limit { return Err(invalid()); }
++                captured.write_all(&buf[..n])?;
++                writable.write_all(&buf[..n])?;
++            }
++            let after = descriptor_fields(source.as_raw_fd())?;
++            if copied != limit || original != after { return Err(invalid()); }
++            captured.set_permissions(fs::Permissions::from_mode(0o400))?;
++            writable.set_permissions(fs::Permissions::from_mode(original[2] as u32 & 0o7777))?;
++            let stamps = [original[10], original[11]].map(|value| libc::timespec {
++                tv_sec: value.div_euclid(1_000_000_000) as _, tv_nsec: value.rem_euclid(1_000_000_000) as _ });
++            if unsafe { libc::futimens(writable.as_raw_fd(), stamps.as_ptr()) } != 0 { return Err(invalid()); }
++            let mut link_list = vec![input_links(original_path, original_path)?];
++            if requested != original_path {
++                link_list.push(input_links(requested, original_path)?);
++            }
++            // Publish the absence of a proof before a private copy can become visible. Any interrupted seal stays unusable.
++            index_input_image_with_links(metadata, original_path, requested, Some(&key), false, Some(&link_list))?;
++            if !cow.install_input(original_path, &working)? { return Err(invalid()); }
++            let physical = descriptor_fields(writable.as_raw_fd())?;
++            let image = InputImage { path: original_path.to_string(), physical: physical.map(|value| value.to_string()),
++                original: original.map(|value| value.to_string()), atime_policy };
++            fs::write(&proof, serde_json::to_vec(&image)?)?;
++            computed_links = Some(link_list);
++            (physical, original, atime_policy)
+         };
 -        let (_, host_path, vp) = match resolved {
 -            Ok(r) => r,
 -            Err(a) => return a,
--        };
++        metadata.objects.write().unwrap().insert((physical[0] as u64, physical[1] as u64), (physical, original, atime_policy));
++        metadata.sealed.write().unwrap().insert(original_path.to_string(), (key.clone(), physical[0] as u64, physical[1] as u64));
++        index_input_image_with_links(metadata, original_path, requested, Some(&key), true, computed_links.as_deref())?;
++        Ok(())
++    })();
++    if result.is_err() {
++        metadata.sealed.write().unwrap().remove(original_path);
++        index_input_image(metadata, original_path, requested, None, false)?;
++    }
++    result
++}
++
++/// The owner pins each private object while this mapping exists. Inodes cannot be
++/// recycled under a retained identity, including after rename, unlink, or replacement.
++#[derive(Debug, Default)]
++pub struct MetadataImage {
++    inputs: std::sync::RwLock<std::collections::HashMap<String, serde_json::Value>>,
++    objects: std::sync::RwLock<std::collections::HashMap<(u64, u64), ([i128; 14], [i128; 14], u8)>>,
++    sealed: std::sync::RwLock<std::collections::HashMap<String, (String, u64, u64)>>,
++    uncapturable: std::sync::RwLock<std::collections::HashSet<String>>,
++    failed_names: std::sync::RwLock<std::collections::HashSet<String>>,
++    root_fds: std::sync::RwLock<std::collections::HashMap<PathBuf, OwnedFd>>,
++    images_ready: std::sync::atomic::AtomicBool,
++}
++
++impl MetadataImage {
++    /// Return a sandbox-scoped `O_PATH | O_DIRECTORY` descriptor for a mount root, avoiding open/close per syscall.
++    pub(crate) fn cached_dirfd(&self, root: &Path) -> Option<RawFd> {
++        if let Some(fd) = self.root_fds.read().unwrap().get(root) {
++            return Some(fd.as_raw_fd());
++        }
++        let c_root = CString::new(root.to_str()?).ok()?;
++        let raw = unsafe { libc::open(c_root.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
++        if raw < 0 { return None; }
++        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
++        let mut map = self.root_fds.write().unwrap();
++        let entry = map.entry(root.to_path_buf()).or_insert(owned);
++        Some(entry.as_raw_fd())
++    }
++
++    pub fn decode(bytes: &[u8]) -> std::io::Result<Self> {
++        let rows: Vec<([String; 14], [String; 14], u8)> = serde_json::from_slice(bytes)?;
++        let parse = |row: [String; 14]| -> std::io::Result<[i128; 14]> {
++            Ok(row.into_iter().map(|value| value.parse()).collect::<Result<Vec<i128>, _>>()
++                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?.try_into().unwrap())
+         };
 -        if !ctx.can_write(&vp) { return NotifAction::Errno(libc::EACCES); }
 -        let uid = notif.data.args[2] as u32;
 -        let gid = notif.data.args[3] as u32;
--
++        Self::from_rows(rows.into_iter().map(|(a, b, policy)| Ok((parse(a)?, parse(b)?, policy))).collect::<std::io::Result<Vec<_>>>()?)
++    }
+ 
 -        {
 -            let mut cs = cow_state.lock().await;
 -            if let Some(cow) = cs.branch.as_mut() {
@@ -1733,16 +1950,28 @@ index 6e4ab93..531422a 100644
 -                        _ => {}
 -                    }
 -                }
--            }
--        }
++    fn from_rows(rows: Vec<([i128; 14], [i128; 14], u8)>) -> std::io::Result<Self> {
++        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
++        if rows.len() > 100_002 { return Err(invalid("metadata object bound exceeded")); }
++        let mut image = Self::default();
++        for (physical, original, policy) in rows {
++            if policy > 2 { return Err(invalid("invalid access-time policy")); }
++            if !physical[..10].iter().chain(&original[..10]).all(|value| *value >= 0 && *value <= u64::MAX as i128) {
++                return Err(invalid("invalid metadata value"));
++            }
++            if image.objects.get_mut().unwrap().insert((physical[0] as u64, physical[1] as u64), (physical, original, policy)).is_some() {
++                return Err(invalid("duplicate snapshot object"));
+             }
+         }
 -        return exec_on_host(
 -            |p| unsafe {
 -                if nofollow { libc::lchown(p, uid, gid) } else { libc::chown(p, uid, gid) }
 -            },
 -            &host_path,
 -        );
--    }
--
++        Ok(image)
+     }
+ 
 -    if nr == libc::SYS_truncate {
 -        let path = match read_path(notif, notif.data.args[0], notif_fd) {
 -            Some(p) => p,
@@ -1754,7 +1983,10 @@ index 6e4ab93..531422a 100644
 -        };
 -        if !ctx.can_write(&vp) { return NotifAction::Errno(libc::EACCES); }
 -        let length = notif.data.args[1] as i64;
--
++    pub fn serialize<S: serde::Serializer>(image: &Arc<Self>, serializer: S) -> Result<S::Ok, S::Error> {
++        serde::Serialize::serialize(&image.objects.read().unwrap().values().collect::<Vec<_>>(), serializer)
++    }
+ 
 -        {
 -            let mut cs = cow_state.lock().await;
 -            if let Some(cow) = cs.branch.as_mut() {
@@ -1767,6 +1999,35 @@ index 6e4ab93..531422a 100644
 -                    }
 -                }
 -            }
+-        }
+-        return exec_on_host(|p| unsafe { libc::truncate(p, length) }, &host_path);
++    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<Self>, D::Error> {
++        Self::from_rows(serde::Deserialize::deserialize(deserializer)?).map(Arc::new).map_err(serde::de::Error::custom)
+     }
+ 
+-    NotifAction::Continue
+-}
++    pub fn is_empty(&self) -> bool { self.objects.read().unwrap().is_empty() }
+ 
+-// ============================================================
+-// stat/access handler
+-// ============================================================
++    fn inode(&self, device: u64, inode: u64) -> u64 {
++        self.objects.read().unwrap().get(&(device, inode)).map_or(inode, |(_, source, _)| source[1] as u64)
++    }
++
++    fn project(&self, values: &mut [i128; 14]) {
++        let objects = self.objects.read().unwrap();
++        let Some((before, source, policy)) = objects.get(&(values[0] as u64, values[1] as u64)) else { return; };
++        let unchanged = [7, 11, 12].iter().all(|index| values[*index] == before[*index]);
++        // A copy's new ctime can trigger relatime even when the source would keep its atime.
++        // Explicit timestamps and writes change ctime and must retain their actual result.
++        let copied_access = unchanged && values[10] > before[10] && (*policy == 1 || *policy == 2
++            && source[10] > source[11] && source[10] > source[12]
++            && values[10].div_euclid(1_000_000_000) - source[10].div_euclid(1_000_000_000) < 86400);
++        for index in [2, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
++            if values[index] == before[index] && (index != 9 || unchanged) || index == 10 && copied_access { values[index] = source[index]; }
++        }
 +        values[0] = source[0]; values[1] = source[1]; values[13] = source[13];
 +        values[3] = (source[3] + values[3] - before[3]).max(0);
 +    }
@@ -1799,31 +2060,53 @@ index 6e4ab93..531422a 100644
 +        state.stx_size = fields[7] as _; state.stx_blksize = fields[8] as _; state.stx_blocks = fields[9] as _;
 +        for (stamp, value) in [&mut state.stx_atime, &mut state.stx_mtime, &mut state.stx_ctime, &mut state.stx_btime].into_iter().zip(&fields[10..]) {
 +            stamp.tv_sec = value.div_euclid(1_000_000_000) as _; stamp.tv_nsec = value.rem_euclid(1_000_000_000) as _;
-         }
--        return exec_on_host(|p| unsafe { libc::truncate(p, length) }, &host_path);
-     }
--
--    NotifAction::Continue
- }
-
--// ============================================================
--// stat/access handler
--// ============================================================
--
++        }
++    }
++}
+ 
  /// Pack struct stat and write to child buffer.
 -fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAction {
 -    let statbuf_addr = notif.data.args[2];
 -    let flags = notif.data.args[3];
 -    let follow = (flags & libc::AT_SYMLINK_NOFOLLOW as u64) == 0;
-+fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path, statbuf_addr: u64, flags: i32, device: Option<u64>, metadata: &MetadataImage) -> NotifAction {
++fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path, existing_fd: Option<RawFd>, statbuf_addr: u64, flags: i32, device: Option<u64>, metadata: &MetadataImage) -> NotifAction {
 +    let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
-
+ 
      // Let libc lay the struct out. Hand-packing it in field order is an
      // x86_64 assumption: aarch64 and riscv64 put st_mode and st_nlink before
-@@ -1476,6 +1829,11 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
+@@ -1460,22 +2072,31 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
+     // child read st_nlink's low half as its mode. st_size happens to land at
+     // the same offset on all three, which is why only a test that looks at
+     // the mode ever noticed.
+-    let c_path = match path_cstr(path, libc::ENOENT) {
+-        Ok(c) => c,
+-        Err(a) => return a,
+-    };
+     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+-    let rc = unsafe {
+-        if follow {
+-            libc::stat(c_path.as_ptr(), &mut st)
+-        } else {
+-            libc::lstat(c_path.as_ptr(), &mut st)
++    let rc = if let Some(fd) = existing_fd {
++        unsafe { libc::fstatat(fd, c"".as_ptr(), &mut st, libc::AT_EMPTY_PATH) }
++    } else {
++        let c_path = match path_cstr(path, libc::ENOENT) {
++            Ok(c) => c,
++            Err(a) => return a,
++        };
++        unsafe {
++            if follow {
++                libc::stat(c_path.as_ptr(), &mut st)
++            } else {
++                libc::lstat(c_path.as_ptr(), &mut st)
++            }
+         }
+     };
+     if rc < 0 {
          return NotifAction::Errno(last_errno(libc::ENOENT));
      }
-
+ 
 +    metadata.stat(&mut st);
 +    if let Some(device) = device {
 +        st.st_dev = device;
@@ -1832,16 +2115,16 @@ index 6e4ab93..531422a 100644
      let bytes = unsafe {
          std::slice::from_raw_parts(
              &st as *const libc::stat as *const u8,
-@@ -1488,6 +1846,8 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
+@@ -1488,6 +2109,8 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
      NotifAction::ReturnValue(0)
  }
-
+ 
 +/// All stat entry points resolve and project the same object. A held descriptor
 +/// stays pinned until its result is written; pathname reads retain their access gate.
  pub(crate) async fn handle_chroot_stat(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
-@@ -1496,98 +1856,105 @@ pub(crate) async fn handle_chroot_stat(
+@@ -1496,98 +2119,158 @@ pub(crate) async fn handle_chroot_stat(
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
      let nr = notif.data.nr as i64;
@@ -1868,14 +2151,23 @@ index 6e4ab93..531422a 100644
 +    if access && (notif.data.args[2] as i32 & !(libc::R_OK | libc::W_OK | libc::X_OK) != 0
 +        || flags & !(libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH) != 0
 +        || path.as_deref() == Some("")) { return NotifAction::Continue; }
-+    let held_fd = if descriptor || (!access && flags & libc::AT_EMPTY_PATH != 0
-+        && (notif.data.args[1] == 0 || path.as_deref() == Some(""))) {
++    let is_empty_held = descriptor || (!access && flags & libc::AT_EMPTY_PATH != 0
++        && (notif.data.args[1] == 0 || path.as_deref() == Some("")));
++    let mut prebuilt_full: Option<String> = None;
++    let held_fd = if is_empty_held {
 +        Some(dirfd as i32)
 +    } else if !access && flags & libc::AT_SYMLINK_NOFOLLOW == 0 {
-+        path.as_deref().and_then(|path| build_virtual_path(notif, dirfd, path, ctx))
-+            .and_then(|path| magic_self_fd(&path, notif.pid))
++        if let Some(p) = path.as_deref() {
++            if !extended || !p.is_empty() {
++                if validate_relative_dirfd(notif, dirfd, p).is_ok() {
++                    prebuilt_full = build_virtual_path(notif, dirfd, p, ctx);
++                }
++            }
++        }
++        prebuilt_full.as_deref().and_then(|p| magic_self_fd(p, notif.pid))
 +    } else { None };
 +    let pin;
++    let mut opath_pin: Option<OwnedFd> = None;
 +    let (real_path, device) = if let Some(fd) = held_fd {
 +        if !extended && flags & !(libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT) != 0 {
 +            return NotifAction::Continue;
@@ -1897,13 +2189,7 @@ index 6e4ab93..531422a 100644
 -    let (_, host_path, vp) = match resolved {
 -        Ok(r) => r,
 -        Err(a) => return a,
-+        let path = match path { Some(path) if !extended || !path.is_empty() => path, _ => return NotifAction::Continue };
-+        let resolve = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 { resolve_chroot_path_nofollow } else { resolve_chroot_path_existing };
-+        let (host_path, vp) = match resolve(notif, dirfd, &path, ctx) { Ok(paths) => paths, Err(errno) => return NotifAction::Errno(errno) };
-+        if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
-+        let real_path = match cow_resolve(cow_state, &host_path).await { Ok(path) => path, Err(action) => return action };
-+        (real_path, mounted_device(ctx, &host_path, &vp, flags & libc::AT_SYMLINK_NOFOLLOW == 0))
-     };
+-    };
 -    if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
 -
 -    let real_path = match cow_resolve(cow_state, &host_path).await {
@@ -1914,16 +2200,64 @@ index 6e4ab93..531422a 100644
 -    if nr == libc::SYS_faccessat || nr == crate::arch::SYS_FACCESSAT2 {
 -        return if real_path.exists() || real_path.is_symlink() {
 -            NotifAction::ReturnValue(0)
--        } else {
++        let path = match path { Some(path) if !extended || !path.is_empty() => path, _ => return NotifAction::Continue };
++        let (host_path, vp, resolved_fd) = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 {
++            match resolve_chroot_path_nofollow(notif, dirfd, &path, ctx) {
++                Ok((h, v)) => (h, v, None),
++                Err(errno) => return NotifAction::Errno(errno),
++            }
+         } else {
 -            NotifAction::Errno(libc::ENOENT)
--        };
++            let full_path = match prebuilt_full {
++                Some(p) => p,
++                None => {
++                    if let Err(errno) = validate_relative_dirfd(notif, dirfd, &path) {
++                        return NotifAction::Errno(errno);
++                    }
++                    match build_virtual_path(notif, dirfd, &path, ctx) {
++                        Some(p) => p,
++                        None => return NotifAction::Errno(libc::EBADF),
++                    }
++                }
++            };
++            match resolve_full_path_existing_fd(&full_path, ctx) {
++                Ok(r) => r,
++                Err(errno) => return NotifAction::Errno(errno),
++            }
++        };
++        if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
++        let (real_path, cow_overridden) = {
++            let cs = cow_state.lock().await;
++            if let Some(ref cow) = cs.branch {
++                let host_str = host_path.to_string_lossy();
++                if cow.matches(&host_str) {
++                    match cow.resolve_stat_override(&host_str) {
++                        Err(()) => return NotifAction::Errno(libc::ENOENT),
++                        Ok(Some(upper)) => (upper, true),
++                        Ok(None) => (host_path.clone(), false),
++                    }
++                } else { (host_path.clone(), false) }
++            } else { (host_path.clone(), false) }
+         };
++        if !cow_overridden {
++            opath_pin = resolved_fd;
++        }
++        (real_path, mounted_device(ctx, &host_path, &vp, flags & libc::AT_SYMLINK_NOFOLLOW == 0))
++    };
 +    if access {
 +        return exec_on_host(|path| unsafe { libc::faccessat(libc::AT_FDCWD, path, notif.data.args[2] as i32, flags) }, &real_path);
++    }
++    let existing_fd = opath_pin.as_ref().map(|fd| fd.as_raw_fd());
++    if extended {
++        statx_and_write(notif, notif_fd, &real_path, existing_fd, flags, notif.data.args[3] as u32, device, ctx.metadata_image)
++    } else {
++        let target = notif.data.args[if descriptor { 1 } else { 2 }];
++        stat_and_write(notif, notif_fd, &real_path, existing_fd, target, flags, device, ctx.metadata_image)
      }
 -
 -    stat_and_write(notif, notif_fd, &real_path)
--}
--
+ }
+ 
 -// ============================================================
 -// statx handler
 -// ============================================================
@@ -1944,40 +2278,21 @@ index 6e4ab93..531422a 100644
 -    // AT_EMPTY_PATH: stat the fd directly, no chroot path resolution needed.
 -    if (flags & libc::AT_EMPTY_PATH) != 0 {
 -        return NotifAction::Continue;
-+    if extended {
-+        statx_and_write(notif, notif_fd, &real_path, flags, notif.data.args[3] as u32, device, ctx.metadata_image)
-+    } else {
-+        let target = notif.data.args[if descriptor { 1 } else { 2 }];
-+        stat_and_write(notif, notif_fd, &real_path, target, flags, device, ctx.metadata_image)
-     }
-+}
-
--    let path = match read_path(notif, path_ptr, notif_fd) {
--        Some(p) if !p.is_empty() => p,
--        _ => return NotifAction::Continue,
--    };
--
--    let resolved = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
--        resolve_chroot_path_nofollow(notif, dirfd, &path, ctx)
--    } else {
--        resolve_chroot_path_existing(notif, dirfd, &path, ctx)
--    };
--    let (host_path, vp) = match resolved {
--        Some(r) => r,
--        None => return NotifAction::Errno(libc::ENOENT),
--    };
--    if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
 +/// The mounted tree represents its source filesystem; FUSE's transport device is not a program input.
 +fn mounted_device(ctx: &ChrootCtx<'_>, host: &Path, virtual_path: &Path, follow: bool) -> Option<u64> {
 +    use std::os::unix::fs::MetadataExt;
 +    if !ctx.is_mounted(virtual_path) { return None; }
++    let direct = if follow { std::fs::metadata(virtual_path) } else { std::fs::symlink_metadata(virtual_path) };
++    if let Ok(state) = direct {
++        return Some(state.dev());
+     }
 +    let path = viewed_filesystem(ctx, host, virtual_path);
 +    (if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }).ok().map(|state| state.dev())
 +}
-
--    let real_path = match cow_resolve(cow_state, &host_path).await {
--        Ok(p) => p,
--        Err(a) => return a,
+ 
+-    let path = match read_path(notif, path_ptr, notif_fd) {
+-        Some(p) if !p.is_empty() => p,
+-        _ => return NotifAction::Continue,
 -    };
 +/// FUSE overlay directories count their merged child directories, but its inode
 +/// cache can forget children between lookups. Count the actual view, including
@@ -1991,23 +2306,45 @@ index 6e4ab93..531422a 100644
 +        entry?.file_type().map(|kind| count + u64::from(kind.is_dir()))
 +    }).ok()
 +}
-
--    let c_path = match path_cstr(&real_path, libc::ENOENT) {
-+fn statx_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path, flags: i32, mask: u32, device: Option<u64>, metadata: &MetadataImage) -> NotifAction {
-+    let c_path = match path_cstr(path, libc::ENOENT) {
-         Ok(c) => c,
-         Err(a) => return a,
-     };
--    let mut stx_buf = vec![0u8; 256];
+ 
+-    let resolved = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+-        resolve_chroot_path_nofollow(notif, dirfd, &path, ctx)
++fn statx_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path, existing_fd: Option<RawFd>, flags: i32, mask: u32, device: Option<u64>, metadata: &MetadataImage) -> NotifAction {
 +    let mut state: libc::statx = unsafe { std::mem::zeroed() };
-     let ret = unsafe {
++    let ret = if let Some(fd) = existing_fd {
++        let fd_flags = (flags & !libc::AT_SYMLINK_NOFOLLOW) | libc::AT_EMPTY_PATH;
++        unsafe { libc::syscall(libc::SYS_statx, fd, c"".as_ptr(), fd_flags, mask, &mut state) }
+     } else {
+-        resolve_chroot_path_existing(notif, dirfd, &path, ctx)
+-    };
+-    let (host_path, vp) = match resolved {
+-        Some(r) => r,
+-        None => return NotifAction::Errno(libc::ENOENT),
+-    };
+-    if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
+-
+-    let real_path = match cow_resolve(cow_state, &host_path).await {
+-        Ok(p) => p,
+-        Err(a) => return a,
+-    };
+-
+-    let c_path = match path_cstr(&real_path, libc::ENOENT) {
+-        Ok(c) => c,
+-        Err(a) => return a,
+-    };
+-    let mut stx_buf = vec![0u8; 256];
+-    let ret = unsafe {
 -        libc::syscall(libc::SYS_statx, libc::AT_FDCWD, c_path.as_ptr(), flags, mask, stx_buf.as_mut_ptr())
-+        libc::syscall(libc::SYS_statx, libc::AT_FDCWD, c_path.as_ptr(), flags, mask, &mut state)
++        let c_path = match path_cstr(path, libc::ENOENT) {
++            Ok(c) => c,
++            Err(a) => return a,
++        };
++        unsafe { libc::syscall(libc::SYS_statx, libc::AT_FDCWD, c_path.as_ptr(), flags, mask, &mut state) }
      };
      if ret < 0 {
          return NotifAction::Errno(last_errno(libc::ENOENT));
      }
-
+ 
 -    if write_child_mem(notif_fd, notif.id, notif.pid, statxbuf_addr, &stx_buf).is_err() {
 +    metadata.statx(&mut state);
 +    if let Some(device) = device {
@@ -2023,7 +2360,7 @@ index 6e4ab93..531422a 100644
          return NotifAction::Continue;
      }
      NotifAction::ReturnValue(0)
-@@ -1687,7 +2054,7 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1687,7 +2370,7 @@ pub(crate) async fn handle_chroot_readlink(
      // (needed because memfd-backed binaries would show "/memfd:sandlock-exec" otherwise).
      if path == format!("{}/exe", own_proc) {
          let cs = chroot_state.lock().await;
@@ -2032,7 +2369,7 @@ index 6e4ab93..531422a 100644
              let s = exe.to_string_lossy();
              return write_target(s.as_bytes());
          }
-@@ -1704,8 +2071,8 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1704,8 +2387,8 @@ pub(crate) async fn handle_chroot_readlink(
      // readlink must read the link itself, never what it points at, which is
      // exactly what the no-follow resolver gives.
      let (host_path, _) = match resolve_chroot_path_nofollow(notif, dirfd, &path, ctx) {
@@ -2041,35 +2378,42 @@ index 6e4ab93..531422a 100644
 +            Ok(r) => r,
 +            Err(errno) => return NotifAction::Errno(errno),
      };
-
+ 
      // COW
-@@ -1716,7 +2083,12 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1714,19 +2397,23 @@ pub(crate) async fn handle_chroot_readlink(
+         if let Some(cow) = cs.branch.as_ref() {
+             let host_str = host_path.to_string_lossy();
              if cow.matches(&host_str) {
-                 let target = match cow.handle_readlink(&host_str) {
-                     Some(t) => t,
+-                let target = match cow.handle_readlink(&host_str) {
+-                    Some(t) => t,
 -                    None => return NotifAction::Errno(libc::ENOENT),
-+                    // Not a link in the merged view: the kernel's answer for what is there (EINVAL), or ENOENT when nothing is.
-+                    None => return match cow.handle_stat(&host_str).map(std::fs::read_link) {
-+                        Some(Ok(target)) => { drop(cs); write_target(target.as_os_str().as_encoded_bytes()) }
-+                        Some(Err(error)) => NotifAction::Errno(error.raw_os_error().unwrap_or(libc::EIO)),
-+                        None => NotifAction::Errno(libc::ENOENT),
-+                    },
++                return match cow.resolve_stat_override(&host_str) {
++                    Err(()) => NotifAction::Errno(libc::ENOENT),
++                    Ok(real) => {
++                        let target_path = real.as_deref().unwrap_or(&host_path);
++                        match std::fs::read_link(target_path) {
++                            Ok(target) => { drop(cs); write_target(target.as_os_str().as_encoded_bytes()) }
++                            Err(error) => NotifAction::Errno(error.raw_os_error().unwrap_or(libc::EIO)),
++                        }
++                    }
                  };
-                 drop(cs);
-                 return write_target(target.as_bytes());
-@@ -1726,7 +2098,7 @@ pub(crate) async fn handle_chroot_readlink(
-
+-                drop(cs);
+-                return write_target(target.as_bytes());
+             }
+         }
+     }
+ 
      let target = match std::fs::read_link(&host_path) {
          Ok(t) => t,
 -        Err(_) => return NotifAction::Errno(libc::ENOENT),
 +        Err(error) => return NotifAction::Errno(error.raw_os_error().unwrap_or(libc::EIO)),
      };
-
+ 
      // Strip chroot/mount prefix from absolute targets
-@@ -1742,96 +2114,8 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1742,96 +2429,8 @@ pub(crate) async fn handle_chroot_readlink(
  // xattr handler
  // ============================================================
-
+ 
 -/// The four path-based xattr operations. Each maps onto a pair of libc
 -/// syscalls (follow / no-follow) that differ only in their `l` prefix.
 -#[derive(Clone, Copy)]
@@ -2165,7 +2509,7 @@ index 6e4ab93..531422a 100644
  pub(crate) async fn handle_chroot_xattr(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
-@@ -1839,100 +2123,60 @@ pub(crate) async fn handle_chroot_xattr(
+@@ -1839,100 +2438,60 @@ pub(crate) async fn handle_chroot_xattr(
      notif_fd: RawFd,
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
@@ -2310,11 +2654,11 @@ index 6e4ab93..531422a 100644
 +    }.await;
 +    result.map_or_else(|action| action, NotifAction::ReturnValue)
  }
-
+ 
  // ============================================================
-@@ -1940,18 +2184,15 @@ pub(crate) async fn handle_chroot_xattr(
+@@ -1940,18 +2499,15 @@ pub(crate) async fn handle_chroot_xattr(
  // ============================================================
-
+ 
  pub(crate) async fn handle_chroot_getdents(
 -    _notif: &SeccompNotif,
 +    notif: &SeccompNotif,
@@ -2336,9 +2680,9 @@ index 6e4ab93..531422a 100644
 +    crate::cow::dispatch::read_directory(notif, cow_state, notif_fd, ctx.directory_images,
 +        (!ctx.metadata_image.is_empty()).then_some(&inode)).await
  }
-
+ 
  // ============================================================
-@@ -1961,57 +2202,24 @@ pub(crate) async fn handle_chroot_getdents(
+@@ -1961,57 +2517,24 @@ pub(crate) async fn handle_chroot_getdents(
  pub(crate) async fn handle_chroot_chdir(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
@@ -2350,18 +2694,12 @@ index 6e4ab93..531422a 100644
 -    let path = match read_path(notif, notif.data.args[0], notif_fd) {
 -        Some(p) => p,
 -        None => return NotifAction::Errno(libc::EFAULT),
-+    let Some(path) = read_path(notif, notif.data.args[0], notif_fd) else { return NotifAction::Errno(libc::EFAULT); };
-+    let (host, virtual_path) = match resolve_chroot_path_existing(notif, libc::AT_FDCWD as i64, &path, ctx) {
-+        Ok(paths) => paths, Err(errno) => return NotifAction::Errno(errno),
-     };
+-    };
 -
 -    let full_path = match build_virtual_path(notif, libc::AT_FDCWD as i64, &path, ctx) {
 -        Some(p) => p,
 -        None => return NotifAction::Errno(libc::EACCES),
-+    let host = match cow_resolve(cow_state, &host).await { Ok(path) => path, Err(action) => return action };
-+    let fd = match openat2_in_root(Path::new("/"), &host.to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
-+        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) }, Err(errno) => return NotifAction::Errno(errno),
-     };
+-    };
 -
 -    // Resolve on-behalf: this is what decides whether the directory exists,
 -    // is reachable inside the root, and is a directory at all, and it gives
@@ -2371,7 +2709,10 @@ index 6e4ab93..531422a 100644
 -        (mt.to_path_buf(), sub)
 -    } else {
 -        (ctx.root.to_path_buf(), full_path.clone())
--    };
++    let Some(path) = read_path(notif, notif.data.args[0], notif_fd) else { return NotifAction::Errno(libc::EFAULT); };
++    let (host, virtual_path) = match resolve_chroot_path_existing(notif, libc::AT_FDCWD as i64, &path, ctx) {
++        Ok(paths) => paths, Err(errno) => return NotifAction::Errno(errno),
+     };
 -    let src_fd = match openat2_in_root(
 -        &chdir_root,
 -        &chdir_path,
@@ -2380,7 +2721,10 @@ index 6e4ab93..531422a 100644
 -    ) {
 -        Ok(fd) => fd,
 -        Err(errno) => return NotifAction::Errno(errno),
--    };
++    let host = match cow_resolve(cow_state, &host).await { Ok(path) => path, Err(action) => return action };
++    let fd = match openat2_in_root(Path::new("/"), &host.to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
++        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) }, Err(errno) => return NotifAction::Errno(errno),
+     };
 -    // Record where the kernel actually landed, not what the child asked for:
 -    // symlinks and .. are already collapsed in the resolved fd.
 -    let resolved = std::fs::read_link(format!("/proc/self/fd/{}", src_fd)).ok();
@@ -2408,11 +2752,11 @@ index 6e4ab93..531422a 100644
 +    set_virtual_cwd(notif, ctx, cwd);
      NotifAction::ReturnValue(0)
  }
-
-@@ -2043,6 +2251,20 @@ pub(crate) async fn handle_chroot_fchdir(
+ 
+@@ -2043,6 +2566,20 @@ pub(crate) async fn handle_chroot_fchdir(
      NotifAction::Continue
  }
-
+ 
 +/// A task about to exit settles its children's cwd while they are still its own (see `settle_children`).
 +pub(crate) async fn handle_chroot_exit_group(
 +    notif: &SeccompNotif,
@@ -2430,10 +2774,10 @@ index 6e4ab93..531422a 100644
  // ============================================================
  // getcwd handler
  // ============================================================
-@@ -2092,12 +2314,38 @@ pub(crate) async fn handle_chroot_statfs(
+@@ -2092,12 +2629,38 @@ pub(crate) async fn handle_chroot_statfs(
          None => return NotifAction::Continue,
      };
-
+ 
 -    let (host_path, _) = match resolve_chroot_path_existing(notif, libc::AT_FDCWD as i64, &path, ctx) {
 -        Some(r) => r,
 -        None => return NotifAction::Errno(libc::ENOENT),
@@ -2443,7 +2787,8 @@ index 6e4ab93..531422a 100644
      };
 +    write_statfs(notif, notif_fd, statfsbuf_addr, &viewed_filesystem(ctx, &host_path, &virtual_path))
 +}
-+
+ 
+-    let c_path = match path_cstr(&host_path, libc::ENOENT) {
 +/// The path whose filesystem a native run would see: a mount's own filesystem stands in for the tree its virtual path names.
 +fn viewed_filesystem(ctx: &ChrootCtx<'_>, host_path: &Path, virtual_path: &Path) -> PathBuf {
 +    if !ctx.is_mounted(virtual_path) {
@@ -2466,17 +2811,16 @@ index 6e4ab93..531422a 100644
 +        None => NotifAction::Continue,
 +    }
 +}
-
--    let c_path = match path_cstr(&host_path, libc::ENOENT) {
++
 +fn write_statfs(notif: &SeccompNotif, notif_fd: RawFd, statfsbuf_addr: u64, target: &Path) -> NotifAction {
 +    let c_path = match path_cstr(target, libc::ENOENT) {
          Ok(c) => c,
          Err(a) => return a,
      };
-@@ -2118,327 +2366,6 @@ pub(crate) async fn handle_chroot_statfs(
+@@ -2118,327 +2681,6 @@ pub(crate) async fn handle_chroot_statfs(
      NotifAction::ReturnValue(0)
  }
-
+ 
 -// ============================================================
 -// utimensat handler
 -// ============================================================
@@ -2801,7 +3145,7 @@ index 6e4ab93..531422a 100644
  #[cfg(test)]
  mod self_rewrite_tests {
      use super::canon_proc_self;
-@@ -2475,13 +2402,19 @@ mod mount_ro_tests {
+@@ -2475,13 +2717,19 @@ mod mount_ro_tests {
          writable: &'a [PathBuf],
          processes: &'a Arc<ProcessIndex>,
      ) -> ChrootCtx<'a> {
@@ -2822,17 +3166,20 @@ index 6e4ab93..531422a 100644
          }
      }
 diff --git a/crates/sandlock-core/src/chroot/resolve.rs b/crates/sandlock-core/src/chroot/resolve.rs
-index f796767..46c711a 100644
+index f796767..157bbc5 100644
 --- a/crates/sandlock-core/src/chroot/resolve.rs
 +++ b/crates/sandlock-core/src/chroot/resolve.rs
-@@ -1,4 +1,6 @@
+@@ -1,6 +1,8 @@
  use std::path::{Path, PathBuf};
-+use std::os::fd::AsRawFd;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 +use std::os::unix::fs::OpenOptionsExt;
-
- use crate::sys::fs::openat2_in_root;
-
-@@ -75,83 +77,38 @@ pub fn host_to_virtual(
+ 
+-use crate::sys::fs::openat2_in_root;
++use crate::sys::fs::{openat2_in_dirfd, openat2_in_root};
+ 
+ /// Collapse `..` components clamping at `/` (pivot_root semantics).
+ /// Always returns an absolute path under `/`.
+@@ -75,83 +77,54 @@ pub fn host_to_virtual(
  ///
  /// Self-referential symlinks (e.g. `rootfs/bin → /bin`) return `ELOOP` and
  /// are treated as resolution failures — such rootfs layouts are unsupported.
@@ -2850,7 +3197,7 @@ index f796767..46c711a 100644
 -    // component will be created.
 -    resolve_in_root_nofollow(chroot_root, child_path)
  }
-
+ 
 -/// Resolve a virtual path *without* following a final symlink.
 -///
 -/// The parent is resolved by the kernel (following intermediate symlinks,
@@ -2904,7 +3251,7 @@ index f796767..46c711a 100644
 +    let parent_virtual = to_virtual_path(chroot_root, &parent_host).ok_or(libc::EACCES)?;
 +    Ok((parent_host.join(file_name), parent_virtual.join(file_name)))
  }
-
+ 
 -/// Resolve a virtual path that must already exist within the chroot.
 -///
 -/// Unlike [`resolve_in_root`], this does NOT fall back to parent resolution
@@ -2930,18 +3277,34 @@ index f796767..46c711a 100644
 -        }
 -        Err(_) => None,
 -    }
++/// Resolve an existing object using a pre-opened confined root dirfd and keep its `O_PATH` fd open.
++pub fn resolve_existing_in_dirfd_fd(chroot_root: &Path, root_fd: std::os::fd::RawFd, child_path: &str) -> Result<(PathBuf, PathBuf, OwnedFd), i32> {
++    let fd = openat2_in_dirfd(root_fd, child_path, libc::O_PATH | libc::O_CLOEXEC, 0, 0)?;
++    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
++    let host_path = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
++        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
++    let virtual_path = to_virtual_path(chroot_root, &host_path).ok_or(libc::EACCES)?;
++    Ok((host_path, virtual_path, fd))
++}
++
++/// Resolve an existing object and keep its confined `O_PATH` descriptor open.
++pub fn resolve_existing_in_root_fd(chroot_root: &Path, child_path: &str) -> Result<(PathBuf, PathBuf, OwnedFd), i32> {
++    let fd = openat2_in_root(chroot_root, child_path, libc::O_PATH | libc::O_CLOEXEC, 0)?;
++    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
++    let host_path = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
++        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
++    let virtual_path = to_virtual_path(chroot_root, &host_path).ok_or(libc::EACCES)?;
++    Ok((host_path, virtual_path, fd))
++}
++
 +/// Resolve an existing object with the kernel's original lookup error intact.
 +pub fn resolve_existing_in_root(chroot_root: &Path, child_path: &str) -> Result<(PathBuf, PathBuf), i32> {
-+    let fd = openat2_in_root(chroot_root, child_path, libc::O_PATH | libc::O_CLOEXEC, 0)?;
-+    let host_path = std::fs::read_link(format!("/proc/self/fd/{}", fd));
-+    unsafe { libc::close(fd) };
-+    let host_path = host_path.map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
-+    let virtual_path = to_virtual_path(chroot_root, &host_path).ok_or(libc::EACCES)?;
++    let (host_path, virtual_path, _fd) = resolve_existing_in_root_fd(chroot_root, child_path)?;
 +    Ok((host_path, virtual_path))
  }
-
+ 
  /// Resolve the configured chroot root to a canonical, on-disk path.
-@@ -186,10 +143,15 @@ pub fn resolve_chroot_mounts(mounts: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, Pat
+@@ -186,10 +159,15 @@ pub fn resolve_chroot_mounts(mounts: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, Pat
      mounts
          .iter()
          .map(|(virtual_path, host_path)| {
@@ -2961,26 +3324,26 @@ index f796767..46c711a 100644
          })
          .collect()
  }
-@@ -387,7 +349,7 @@ mod tests {
+@@ -387,7 +365,7 @@ mod tests {
          std::fs::write(root.join("usr/bin/hello"), "").unwrap();
-
+ 
          let result = resolve_in_root(root, "/usr/bin/hello");
 -        assert!(result.is_some());
 +        assert!(result.is_ok());
          let (host, virt) = result.unwrap();
          assert_eq!(virt, PathBuf::from("/usr/bin/hello"));
          assert!(host.starts_with(root));
-@@ -402,7 +364,7 @@ mod tests {
+@@ -402,7 +380,7 @@ mod tests {
          symlink("/usr/lib64", root.join("lib")).unwrap();
-
+ 
          let result = resolve_in_root(root, "/lib/foo");
 -        assert!(result.is_some());
 +        assert!(result.is_ok());
          let (host, virt) = result.unwrap();
          assert_eq!(virt, PathBuf::from("/usr/lib64/foo"));
          assert!(host.starts_with(root));
-@@ -416,7 +378,7 @@ mod tests {
-
+@@ -416,7 +394,7 @@ mod tests {
+ 
          // File doesn't exist but parent does — should resolve via parent.
          let result = resolve_in_root(root, "/tmp/newfile");
 -        assert!(result.is_some());
@@ -2988,17 +3351,17 @@ index f796767..46c711a 100644
          let (host, virt) = result.unwrap();
          assert_eq!(virt, PathBuf::from("/tmp/newfile"));
          assert!(host.ends_with("tmp/newfile"));
-@@ -432,7 +394,7 @@ mod tests {
+@@ -432,7 +410,7 @@ mod tests {
          symlink("/etc/shadow", root.join("evil")).unwrap();
-
+ 
          let result = resolve_in_root(root, "/evil");
 -        assert!(result.is_some());
 +        assert!(result.is_ok());
          let (host, virt) = result.unwrap();
          assert_eq!(virt, PathBuf::from("/etc/shadow"));
          assert!(host.starts_with(root));
-@@ -446,7 +408,7 @@ mod tests {
-
+@@ -446,7 +424,7 @@ mod tests {
+ 
          let result = resolve_in_root(root, "/a/../../etc/group");
          // Either resolves within root or returns None — never escapes.
 -        if let Some((host, _)) = result {
@@ -3006,16 +3369,16 @@ index f796767..46c711a 100644
              assert!(host.starts_with(root));
          }
      }
-@@ -457,7 +419,7 @@ mod tests {
+@@ -457,7 +435,7 @@ mod tests {
          let root = tmp.path();
-
+ 
          let result = resolve_in_root(root, "/");
 -        assert!(result.is_some());
 +        assert!(result.is_ok());
          let (host, virt) = result.unwrap();
          assert_eq!(virt, PathBuf::from("/"));
          assert_eq!(host, root);
-@@ -475,13 +437,13 @@ mod tests {
+@@ -475,13 +453,13 @@ mod tests {
          // the resolved target path, not the symlink itself.
          let result = resolve_existing_in_root(root, "/usr/local/bin/python3");
          match result {
@@ -3031,8 +3394,8 @@ index f796767..46c711a 100644
                  // openat2 not available on this kernel — skip
              }
          }
-@@ -499,13 +461,13 @@ mod tests {
-
+@@ -499,13 +477,13 @@ mod tests {
+ 
          let result = resolve_existing_in_root(root, "/usr/local/bin/python3");
          match result {
 -            Some((host, virt)) => {
@@ -3047,8 +3410,8 @@ index f796767..46c711a 100644
                  // openat2 not available — skip
              }
          }
-@@ -519,8 +481,8 @@ mod tests {
-
+@@ -519,8 +497,8 @@ mod tests {
+ 
          let result = resolve_existing_in_root(root, "/usr/bin/nonexistent");
          // openat2 may not be available, but if it is, missing file → None
 -        if resolve_existing_in_root(root, "/usr/bin").is_some() {
@@ -3065,7 +3428,7 @@ index 1ee2513..a92d7b3 100644
 @@ -411,11 +411,39 @@ pub(crate) fn confine_child(args: ChildSpawnArgs<'_>) -> ! {
          }
      }
-
+ 
 +    // Mount the workspace in the guest only. The supervisor retains the
 +    // caller's namespace and returns the original metadata through seccomp.
 +    let mounts = crate::chroot::resolve::resolve_chroot_mounts(&sandbox.fs_mount);
@@ -3107,7 +3470,7 @@ index 1ee2513..a92d7b3 100644
 @@ -444,6 +472,7 @@ pub(crate) fn confine_child(args: ChildSpawnArgs<'_>) -> ! {
          fail!("prctl(PR_SET_NO_NEW_PRIVS)");
      }
-
+ 
 +
      // 8. Apply Landlock confinement (IRREVERSIBLE)
      if let Err(e) = crate::landlock::confine(sandbox) {
@@ -3138,7 +3501,7 @@ index f96622d..6e8c060 100644
 +    }
 +    false
  }
-
+ 
  fn escape(raw: &str) -> String {
 @@ -79,7 +96,14 @@ impl DeletionSet {
              sync_parent_dir(p);
@@ -3154,7 +3517,7 @@ index f96622d..6e8c060 100644
 +        set.shared = Some(std::sync::Mutex::new((log_path.to_path_buf(), 0, BTreeSet::new())));
 +        set
      }
-
+ 
      /// Rebuild a set from an existing log and reopen the log for append.
 @@ -107,7 +131,7 @@ impl DeletionSet {
              .open(log_path)
@@ -3163,7 +3526,7 @@ index f96622d..6e8c060 100644
 -        Self { entries, log }
 +        Self { entries, log, shared: None }
      }
-
+ 
      /// Record `rel` as deleted. Idempotent; the log line and its fdatasync
 @@ -125,17 +149,32 @@ impl DeletionSet {
      /// True when `rel` or any ancestor directory of it has been deleted.
@@ -3205,10 +3568,10 @@ index f96622d..6e8c060 100644
 -        false
 +        test(entries)
      }
-
+ 
      pub fn iter(&self) -> impl Iterator<Item = &str> {
 diff --git a/crates/sandlock-core/src/cow/seccomp.rs b/crates/sandlock-core/src/cow/seccomp.rs
-index 9bab5df..10b09c7 100644
+index 9bab5df..3f239b0 100644
 --- a/crates/sandlock-core/src/cow/seccomp.rs
 +++ b/crates/sandlock-core/src/cow/seccomp.rs
 @@ -598,6 +598,8 @@ pub struct SeccompCowBranch {
@@ -3223,7 +3586,7 @@ index 9bab5df..10b09c7 100644
 @@ -629,6 +631,19 @@ pub struct SeccompCowBranch {
      disk_used: u64,
  }
-
+ 
 +fn create_upper(workdir: &Path, branch: &Path) -> Result<PathBuf, BranchError> {
 +    let upper = branch.join("upper");
 +    (|| -> std::io::Result<()> {
@@ -3245,17 +3608,17 @@ index 9bab5df..10b09c7 100644
          let branch_id = uuid::Uuid::new_v4().to_string();
          let branch_dir = storage_base.join(&branch_id);
 -        let upper = branch_dir.join("upper");
-
+ 
          // Canonicalize the workdir BEFORE creating the branch dir, so a failure
          // here (e.g. the workdir was removed between validation and now) can't
 @@ -663,8 +677,7 @@ impl SeccompCowBranch {
          let workdir = workdir.canonicalize()
              .map_err(|e| BranchError::Operation(format!("canonicalize workdir: {}", e)))?;
-
+ 
 -        fs::create_dir_all(&upper)
 -            .map_err(|e| BranchError::Operation(format!("create upper: {}", e)))?;
 +        let upper = create_upper(&workdir, &branch_dir)?;
-
+ 
          // Strictly after `create_dir_all`: the log lives IN `branch_dir`, and
          // `DeletionSet::create` swallows the open error by design (it degrades to
 @@ -678,6 +691,7 @@ impl SeccompCowBranch {
@@ -3269,7 +3632,7 @@ index 9bab5df..10b09c7 100644
 @@ -688,11 +702,51 @@ impl SeccompCowBranch {
          })
      }
-
+ 
 +    /// Attach to the branch `name` under `storage`, creating it on first use. Every sandbox attached shares its upper
 +    /// directory and sees the deletions the others log.
 +    pub fn create_shared(workdir: &Path, storage: &Path, name: &str, max_disk_bytes: u64) -> Result<Self, BranchError> {
@@ -3302,7 +3665,7 @@ index 9bab5df..10b09c7 100644
      pub fn upper_dir(&self) -> &Path {
          &self.upper
      }
-
+ 
 +    /// Install a private working image without replacing another writer's object. Its extra link pins the inode.
 +    pub fn install_input(&mut self, path: &str, image: &Path) -> std::io::Result<bool> {
 +        let Some(rel) = self.safe_rel(path) else { return Ok(false); };
@@ -3321,7 +3684,7 @@ index 9bab5df..10b09c7 100644
 @@ -708,10 +762,16 @@ impl SeccompCowBranch {
          self.has_changes
      }
-
+ 
 -    /// Check if a path is under the workdir (but not inside the COW storage).
 +    /// Check if a path is under the workdir (but not inside the COW storage
 +    /// or a path whose writes are real).
@@ -3335,18 +3698,32 @@ index 9bab5df..10b09c7 100644
 +    pub fn exclude(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
 +        self.excluded.extend(paths.into_iter().map(|p| p.canonicalize().unwrap_or(p)));
      }
-
+ 
      /// Check if a path has been modified or deleted in the COW layer.
-@@ -806,7 +866,7 @@ impl SeccompCowBranch {
+@@ -728,6 +788,13 @@ impl SeccompCowBranch {
+ 
+     /// Compute relative path from workdir. Returns None if path escapes.
+     pub fn safe_rel(&self, path: &str) -> Option<String> {
++        if self.workdir == Path::new("/") {
++            if let Some(stripped) = path.strip_prefix('/') {
++                if !stripped.contains("//") && !stripped.split('/').any(|c| c == "." || c == "..") {
++                    return Some(stripped.to_string());
++                }
++            }
++        }
+         let rel = pathdiff::diff_paths(path, &self.workdir)?;
+         let rel_str = rel.to_string_lossy().into_owned();
+         if rel_str == ".." || rel_str.starts_with("../") {
+@@ -806,7 +873,7 @@ impl SeccompCowBranch {
          }
-
+ 
          if let Some(p) = parent_rel(rel_path) {
 -            let _ = crate::sys::fs::mkdirp_in_root(&self.upper, p, 0o755);
 +            let _ = self.mkdirp_upper(p);
          }
-
+ 
          // A whiteout covers this path: the lower entry is logically gone, so
-@@ -953,6 +1013,11 @@ impl SeccompCowBranch {
+@@ -953,6 +1020,11 @@ impl SeccompCowBranch {
          std::io::copy(&mut src, &mut dst)?;
          if let Ok(meta) = src.metadata() {
              let _ = dst.set_permissions(meta.permissions());
@@ -3358,23 +3735,34 @@ index 9bab5df..10b09c7 100644
          }
          Ok(())
      }
-@@ -1043,11 +1108,37 @@ impl SeccompCowBranch {
+@@ -1041,13 +1113,45 @@ impl SeccompCowBranch {
+     }
+ 
      /// Resolve a read path: upper if modified, else lower.
-     pub fn resolve_read(&self, rel_path: &str) -> PathBuf {
+-    pub fn resolve_read(&self, rel_path: &str) -> PathBuf {
++    /// Return the upper path when this branch shadows `rel_path`, else `None` (lower applies).
++    pub fn resolve_read_if_upper(&self, rel_path: &str) -> Option<PathBuf> {
          let upper_file = self.upper.join(rel_path);
 -        if upper_file.exists() || upper_file.is_symlink() {
-+        let lower_file = self.workdir.join(rel_path);
+-            upper_file
+-        } else {
+-            self.workdir.join(rel_path)
++        let upper_meta = fs::symlink_metadata(&upper_file).ok()?;
 +        // A directory the branch holds only for its entries is the one below, as its fd and inode are natively,
 +        // until the run changes its permissions.
-+        let directory = |path: &Path| fs::symlink_metadata(path).ok().filter(|m| m.is_dir()).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777);
-+        if (upper_file.exists() || upper_file.is_symlink())
-+            && (directory(&upper_file).is_none() || directory(&upper_file) != directory(&lower_file) || self.deleted.covers(rel_path))
-+        {
-             upper_file
-         } else {
--            self.workdir.join(rel_path)
-+            lower_file
++        if !upper_meta.is_dir() || self.deleted.covers(rel_path) {
++            return Some(upper_file);
 +        }
++        let upper_mode = std::os::unix::fs::PermissionsExt::mode(&upper_meta.permissions()) & 0o7777;
++        let lower_file = self.workdir.join(rel_path);
++        let lower_mode = fs::symlink_metadata(&lower_file).ok()
++            .filter(|m| m.is_dir())
++            .map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777);
++        (lower_mode != Some(upper_mode)).then_some(upper_file)
++    }
++
++    pub fn resolve_read(&self, rel_path: &str) -> PathBuf {
++        self.resolve_read_if_upper(rel_path).unwrap_or_else(|| self.workdir.join(rel_path))
 +    }
 +
 +    /// Create `rel` and its missing ancestors in the upper, each with the permissions of the host directory it
@@ -3396,9 +3784,9 @@ index 9bab5df..10b09c7 100644
          }
 +        Ok(())
      }
-
+ 
      // ---- Syscall handlers (called by cow::dispatch) ----
-@@ -1062,64 +1153,15 @@ impl SeccompCowBranch {
+@@ -1062,64 +1166,15 @@ impl SeccompCowBranch {
      /// seccomp supervisor) and prevents new opens once the quota is
      /// exhausted.
      pub fn handle_open(&mut self, path: &str, flags: u64) -> Result<Option<PathBuf>, BranchError> {
@@ -3472,7 +3860,7 @@ index 9bab5df..10b09c7 100644
              }
          }
      }
-@@ -1142,12 +1184,10 @@ impl SeccompCowBranch {
+@@ -1142,12 +1197,10 @@ impl SeccompCowBranch {
              if self.is_deleted(&rel) {
                  return Ok(CowOpenPlan::Deleted);
              }
@@ -3489,7 +3877,23 @@ index 9bab5df..10b09c7 100644
          }
          let rel = match self.safe_rel(path) {
              Some(r) => r,
-@@ -1297,16 +1337,23 @@ impl SeccompCowBranch {
+@@ -1188,10 +1241,12 @@ impl SeccompCowBranch {
+ 
+         if is_write {
+             self.prepare_cow_copy(&rel)
++        } else if let Some(upper) = self.resolve_read_if_upper(&rel) {
++            Ok(CowOpenPlan::Resolved(upper))
+         } else {
+-            let resolved = self.resolve_read(&rel);
+-            if resolved.exists() || resolved.is_symlink() {
+-                Ok(CowOpenPlan::Resolved(resolved))
++            let lower = self.workdir.join(&rel);
++            if fs::symlink_metadata(&lower).is_ok() {
++                Ok(CowOpenPlan::Resolved(lower))
+             } else {
+                 Ok(CowOpenPlan::Skip)
+             }
+@@ -1297,16 +1352,23 @@ impl SeccompCowBranch {
      /// Handle mkdirat.
      ///
      /// Returns `Err(QuotaExceeded)` when the directory would exceed `max_disk`.
@@ -3515,7 +3919,7 @@ index 9bab5df..10b09c7 100644
          }
          Ok(ok)
      }
-@@ -1336,7 +1383,7 @@ impl SeccompCowBranch {
+@@ -1336,7 +1398,7 @@ impl SeccompCowBranch {
          // Ensure the parent directory exists in the upper layer before creating
          // the node (mirrors handle_symlink; parent may only exist in lower).
          if let Some(p) = parent_rel(&rel) {
@@ -3524,7 +3928,7 @@ index 9bab5df..10b09c7 100644
          }
          let ok = crate::sys::fs::mknod_in_root(&self.upper, &rel, mode, dev).is_ok();
          if ok {
-@@ -1399,7 +1446,7 @@ impl SeccompCowBranch {
+@@ -1399,7 +1461,7 @@ impl SeccompCowBranch {
          }
          self.copy_up_tree(&old_rel)?;
          if let Some(p) = parent_rel(&new_rel) {
@@ -3533,7 +3937,41 @@ index 9bab5df..10b09c7 100644
          }
          if crate::sys::fs::renameat_in_root(&self.upper, &old_rel, &new_rel).is_err() {
              return Ok(false);
-@@ -1439,13 +1486,14 @@ impl SeccompCowBranch {
+@@ -1418,17 +1480,28 @@ impl SeccompCowBranch {
+     }
+ 
+     /// Handle stat: resolve path to upper or lower.
++    /// Resolve a stat target through COW without re-stating an unchanged lower path.
++    /// Returns `Err(ENOENT)` on whiteout, `Ok(Some(upper))` when shadowed, `Ok(None)` when lower applies.
++    pub fn resolve_stat_override(&self, path: &str) -> Result<Option<PathBuf>, ()> {
++        let Some(rel) = self.safe_rel(path) else {
++            return Ok(None);
++        };
++        if self.is_deleted(&rel) {
++            return Err(());
++        }
++        Ok(self.resolve_read_if_upper(&rel))
++    }
++
+     pub fn handle_stat(&self, path: &str) -> Option<PathBuf> {
+         let rel = self.safe_rel(path)?;
+         if self.is_deleted(&rel) {
+             return None;
+         }
+-        let resolved = self.resolve_read(&rel);
+-        if resolved.exists() || resolved.is_symlink() {
+-            Some(resolved)
+-        } else {
+-            None
++        if let Some(upper) = self.resolve_read_if_upper(&rel) {
++            return Some(upper);
+         }
++        let lower = self.workdir.join(&rel);
++        fs::symlink_metadata(&lower).is_ok().then_some(lower)
+     }
+ 
+     /// Handle symlinkat.
+@@ -1439,13 +1512,14 @@ impl SeccompCowBranch {
              Some(r) => r,
              None => return Ok(false),
          };
@@ -3550,7 +3988,7 @@ index 9bab5df..10b09c7 100644
          }
          let ok = crate::sys::fs::symlinkat_in_root(&self.upper, &rel, target).is_ok();
          if ok {
-@@ -1480,7 +1528,7 @@ impl SeccompCowBranch {
+@@ -1480,7 +1554,7 @@ impl SeccompCowBranch {
          }
          let _ = self.ensure_cow_copy(&old_rel)?;
          if let Some(p) = parent_rel(&new_rel) {
@@ -3559,10 +3997,10 @@ index 9bab5df..10b09c7 100644
          }
          Ok(crate::sys::fs::linkat_in_root(&self.upper, &old_rel, &new_rel).is_ok())
      }
-@@ -1628,6 +1676,23 @@ impl SeccompCowBranch {
+@@ -1628,6 +1702,23 @@ impl SeccompCowBranch {
          Ok(result)
      }
-
+ 
 +    /// What a listing of `rel` presents when the branch holds anything directly in it: each name with the inode
 +    /// and type of what `resolve_read` presents for it.
 +    pub fn merged_entries(&self, rel: &str) -> Option<Vec<(String, u64, u64, u8)>> {
@@ -3583,7 +4021,7 @@ index 9bab5df..10b09c7 100644
      /// List merged directory entries (upper + lower - deleted).
      pub fn list_merged_dir(&self, rel_path: &str) -> Vec<String> {
          let lower_dir = self.workdir.join(rel_path);
-@@ -2135,9 +2200,9 @@ impl SeccompCowBranch {
+@@ -2135,9 +2226,9 @@ impl SeccompCowBranch {
                  // the mode the child asked for. The create mode below only
                  // applies to a destination that does not exist yet, and never to
                  // one being truncated, so the mode has to be set explicitly.
@@ -3596,7 +4034,7 @@ index 9bab5df..10b09c7 100644
                      .map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777);
                  let dst_fd = crate::sys::fs::openat2_in_root(
                      &self.workdir,
-@@ -2155,6 +2220,10 @@ impl SeccompCowBranch {
+@@ -2155,6 +2246,10 @@ impl SeccompCowBranch {
                      dst.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))
                          .map_err(|e| BranchError::Operation(format!("chmod: {}", e)))?;
                  }
@@ -3607,7 +4045,7 @@ index 9bab5df..10b09c7 100644
                  // The merged bytes, before the directory entry that names them.
                  // The tail below fsyncs each destination directory but the file
                  // itself was never synced, and the successful tail then removes
-@@ -3790,7 +3859,7 @@ mod tests {
+@@ -3790,7 +3885,7 @@ mod tests {
          // mkdir adds 4096 bytes of metadata accounting.
          let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 100).unwrap();
          let path = abs(&branch, "newdir");
@@ -3615,35 +4053,35 @@ index 9bab5df..10b09c7 100644
 +        let err = branch.handle_mkdir(&path, 0o755).unwrap_err();
          assert!(matches!(err, BranchError::QuotaExceeded));
      }
-
-@@ -3799,7 +3868,7 @@ mod tests {
+ 
+@@ -3799,7 +3894,7 @@ mod tests {
          let (workdir, storage) = setup_workdir();
          let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 5000).unwrap();
          let path = abs(&branch, "newdir");
 -        assert!(matches!(branch.handle_mkdir(&path), Ok(true)));
 +        assert!(matches!(branch.handle_mkdir(&path, 0o755), Ok(true)));
      }
-
+ 
      #[test]
-@@ -4199,7 +4268,7 @@ mod tests {
-
+@@ -4199,7 +4294,7 @@ mod tests {
+ 
          // Create a directory in the upper layer via handle_mkdir.
          let dir_path = abs(&branch, "mydir");
 -        assert!(branch.handle_mkdir(&dir_path).unwrap());
 +        assert!(branch.handle_mkdir(&dir_path, 0o755).unwrap());
-
+ 
          // unlink (is_dir=false) on a directory must fail with EISDIR.
          let err = branch.handle_unlink(&dir_path, false).unwrap_err();
-@@ -4213,7 +4282,7 @@ mod tests {
-
+@@ -4213,7 +4308,7 @@ mod tests {
+ 
          // Create a directory in the upper layer.
          let dir_path = abs(&branch, "mydir");
 -        assert!(branch.handle_mkdir(&dir_path).unwrap());
 +        assert!(branch.handle_mkdir(&dir_path, 0o755).unwrap());
-
+ 
          // rmdir (is_dir=true) on a real directory should succeed.
          assert!(branch.handle_unlink(&dir_path, true).unwrap());
-@@ -4342,7 +4411,7 @@ mod tests {
+@@ -4342,7 +4437,7 @@ mod tests {
          let escape_path = format!("{}/evil/sandlock_escape_dir", wd.display());
          // Confined: the write is clamped to the upper root and must be refused.
          assert!(
@@ -3652,7 +4090,7 @@ index 9bab5df..10b09c7 100644
              "handle_mkdir reported success writing through an escaping symlink"
          );
          assert!(
-@@ -4426,8 +4495,8 @@ mod tests {
+@@ -4426,8 +4521,8 @@ mod tests {
          ));
          // Re-created in the upper: the shadow makes it visible again and the
          // open goes back to the normal resolution.
@@ -3663,16 +4101,16 @@ index 9bab5df..10b09c7 100644
          assert!(!matches!(
              branch.prepare_open(&path, dirflag),
              Ok(CowOpenPlan::Deleted)
-@@ -4480,7 +4549,7 @@ mod tests {
+@@ -4480,7 +4575,7 @@ mod tests {
          let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
          branch.mark_deleted("d");
          let wd = branch.workdir_str().to_string();
 -        assert!(branch.handle_mkdir(&format!("{}/d", wd)).unwrap());
 +        assert!(branch.handle_mkdir(&format!("{}/d", wd), 0o755).unwrap());
-
+ 
          assert!(!branch.is_deleted("d"));
          assert!(branch.is_deleted("d/old.txt"));
-@@ -4550,7 +4619,7 @@ mod tests {
+@@ -4550,7 +4645,7 @@ mod tests {
          let (workdir, storage) = setup_workdir();
          let mut branch = SeccompCowBranch::create(workdir.path(), Some(storage.path()), 0).unwrap();
          let wd = branch.workdir_str().to_string();
@@ -3681,7 +4119,7 @@ index 9bab5df..10b09c7 100644
          fs::write(branch.upper_dir().join("newdir/f.txt"), "x").unwrap();
          assert_eq!(
              branch.handle_unlink(&format!("{}/newdir", wd), true),
-@@ -5316,7 +5385,7 @@ mod tests {
+@@ -5316,7 +5411,7 @@ mod tests {
          // it is what makes `upper_has("link/d")` true while the deletion is
          // still outstanding.
          let recreated = format!("{}/link/d", branch.workdir.display());
@@ -3689,7 +4127,7 @@ index 9bab5df..10b09c7 100644
 +        assert!(branch.handle_mkdir(&recreated, 0o755).unwrap(), "the upper mkdir must succeed");
          fs::write(branch.upper.join("link/d/new.txt"), "fresh").unwrap();
          assert!(branch.upper_has("link/d"), "the upper must hold the re-created path");
-
+ 
 diff --git a/crates/sandlock-core/src/netlink/handlers.rs b/crates/sandlock-core/src/netlink/handlers.rs
 index 303904a..96b28a5 100644
 --- a/crates/sandlock-core/src/netlink/handlers.rs
@@ -3708,21 +4146,21 @@ index 303904a..96b28a5 100644
 -//! cannot change the fd number stored in another thread's syscall
 -//! registers.
 +//! Cookies are kernel socket identities, owned by the corresponding responder.
-
+ 
 -use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 +use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
  use std::sync::Arc;
-
+ 
  use crate::netlink::{proxy, state::NetlinkState};
 -use crate::seccomp::notif::{read_child_mem, write_child_mem, NotifAction, OnInjectSuccess};
 +use crate::seccomp::notif::{read_child_mem, write_child_mem, NotifAction};
  use crate::sys::structs::SeccompNotif;
-
+ 
  const AF_UNIX: u64 = 1;
 @@ -124,28 +116,15 @@ pub async fn handle_socket(
      let responder_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
      let child_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-
+ 
 -    // tgid, not tid: fds are process-scoped, so the cookie set must be
 -    // keyed per-process to be visible across threads of the same app.
 -    // The responder also uses tgid as `nlmsg_pid` in its replies so the
@@ -3755,7 +4193,7 @@ index 303904a..96b28a5 100644
 +        newfd_flags: if (notif.data.args[1] as i32 & libc::SOCK_CLOEXEC) != 0 { libc::O_CLOEXEC as u32 } else { 0 },
      }
  }
-
+ 
 @@ -165,10 +144,11 @@ pub async fn handle_netlink_recvmsg(
      notif_fd: RawFd,
  ) -> NotifAction {
@@ -3769,7 +4207,7 @@ index 303904a..96b28a5 100644
 +        Ok(None) => return NotifAction::Continue,
 +        Err(error) => return NotifAction::Errno(error.raw_os_error().unwrap_or(libc::EIO)),
 +    };
-
+ 
      let nr = notif.data.nr as i64;
      let sockaddr_nl_len: usize = 12;
 @@ -206,25 +186,11 @@ pub async fn handle_bind(
@@ -3800,7 +4238,7 @@ index 303904a..96b28a5 100644
 -    }
 -    NotifAction::Continue
  }
-
+ 
  pub async fn handle_getsockname(
 @@ -233,10 +199,11 @@ pub async fn handle_getsockname(
      notif_fd: RawFd,
@@ -3815,7 +4253,7 @@ index 303904a..96b28a5 100644
 +        Ok(None) => return NotifAction::Continue,
 +        Err(error) => return NotifAction::Errno(error.raw_os_error().unwrap_or(libc::EIO)),
 +    };
-
+ 
      // struct sockaddr_nl { u16 nl_family; u16 _pad; u32 nl_pid; u32 nl_groups; }
      //
 diff --git a/crates/sandlock-core/src/netlink/proxy.rs b/crates/sandlock-core/src/netlink/proxy.rs
@@ -3843,7 +4281,7 @@ index 687ead5..15f8466 100644
 +use std::collections::HashMap;
 +use std::os::fd::{AsRawFd, RawFd};
 +use std::sync::{Arc, Mutex};
-
+ 
 -/// Per-sandbox registry of virtualized netlink cookie fds.
 -///
 -/// Keyed by `(pid, fd)` — the exact fd number allocated in the child
@@ -3859,7 +4297,7 @@ index 687ead5..15f8466 100644
 -    cookies: Mutex<HashSet<(i32, i32)>>,
 +    cookies: Mutex<HashMap<u64, u32>>,
  }
-
+ 
 -impl NetlinkState {
 -    pub fn new() -> Self {
 -        Self { cookies: Mutex::new(HashSet::new()) }
@@ -3868,7 +4306,7 @@ index 687ead5..15f8466 100644
 +    state: Arc<NetlinkState>,
 +    identity: u64,
 +}
-
+ 
 -    /// Register a new cookie fd injected into the child.
 -    pub fn register(&self, pid: i32, fd: i32) {
 -        self.cookies.lock().unwrap().insert((pid, fd));
@@ -3889,7 +4327,7 @@ index 687ead5..15f8466 100644
 +
 +impl NetlinkState {
 +    pub fn new() -> Self { Self::default() }
-
+ 
 -    /// Remove a cookie entry.  Called from the close handler when the
 -    /// child closes a tracked fd.
 -    pub fn unregister(&self, pid: i32, fd: i32) {
@@ -3899,7 +4337,7 @@ index 687ead5..15f8466 100644
 +        self.cookies.lock().unwrap().insert(identity, reply_pid);
 +        Ok(Cookie { state: Arc::clone(self), identity })
      }
-
+ 
 -    /// Is this (pid, fd) one of our injected netlink cookies?
 -    pub fn is_cookie(&self, pid: i32, fd: i32) -> bool {
 -        self.cookies.lock().unwrap().contains(&(pid, fd))
@@ -3949,7 +4387,7 @@ index d1dcdf9..afeb9f1 100644
 +        action
      }
  }
-
+ 
 diff --git a/crates/sandlock-core/src/resolved.rs b/crates/sandlock-core/src/resolved.rs
 index 634755e..38fd708 100644
 --- a/crates/sandlock-core/src/resolved.rs
@@ -3977,7 +4415,7 @@ index 398d45a..f251464 100644
 @@ -539,20 +539,6 @@ pub(crate) async fn abort_process_creation_tracking(mut trace: ProcessCreationTr
      }
  }
-
+ 
 -/// Handle wait4/waitid notifications — decrement the concurrent process count.
 -///
 -/// Only blocking waits reach the supervisor (WNOHANG/WNOWAIT calls are
@@ -4041,7 +4479,7 @@ index 8d06d60..a899102 100644
 +    pub directory_images: Vec<(PathBuf, Vec<u8>)>,
 +    #[serde(default, serialize_with = "crate::chroot::dispatch::MetadataImage::serialize", deserialize_with = "crate::chroot::dispatch::MetadataImage::deserialize")]
 +    pub metadata_image: std::sync::Arc<crate::chroot::dispatch::MetadataImage>,
-
+ 
      // Environment
      pub chroot: Option<PathBuf>,
 @@ -639,11 +646,15 @@ impl Clone for Sandbox {
@@ -4063,7 +4501,7 @@ index 8d06d60..a899102 100644
 @@ -1200,6 +1211,13 @@ impl Sandbox {
          self.do_create(cmd, false).await
      }
-
+ 
 +    /// Preserve caller-owned descriptors using the existing child FD table.
 +    pub fn preserve_fds(&mut self, fds: &[i32]) -> Result<(), crate::error::SandlockError> {
 +        self.ensure_runtime()?;
@@ -4102,7 +4540,7 @@ index 8d06d60..a899102 100644
                      // a completed `wait()`, and the branch's `Drop` would
 @@ -1846,10 +1873,10 @@ impl Sandbox {
          };
-
+ 
          let handler_syscalls: Vec<i64> = self.rt().handlers.iter().map(|(nr, _)| *nr).collect();
 -        let resolved_sandbox_name = self.rt().name.clone();
 +        // A generated name identifies the runtime only: the child keeps the host's name unless the caller chose one.
@@ -4112,11 +4550,11 @@ index 8d06d60..a899102 100644
 +            self.name.as_deref(),
              &handler_syscalls,
          );
-
+ 
 @@ -1884,6 +1911,9 @@ impl Sandbox {
          let foreground = stdio.all_inherit();
          let tty_foreground_taken = foreground && unsafe { libc::isatty(0) } == 1;
-
+ 
 +        // An orphan left to init is no descendant of this supervisor, and under Yama's ptrace scope it can no longer read
 +        // the orphan's syscall arguments: every path it names would go to the kernel unmediated. Adopt the sandbox's orphans.
 +        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
@@ -4126,7 +4564,7 @@ index 8d06d60..a899102 100644
 @@ -1946,7 +1976,6 @@ impl Sandbox {
                  .map(|h| h.0 as u32)
                  .collect();
-
+ 
 -            let sandbox_name = self.rt().name.clone();
              // In-process entrypoint (OCI PID-1) names the process from cmd[0];
              // otherwise execve the command.
@@ -4143,7 +4581,7 @@ index 8d06d60..a899102 100644
 @@ -2115,7 +2144,10 @@ impl Sandbox {
                  .map(|t| crate::time::calculate_time_offset(t))
                  .unwrap_or(0);
-
+ 
 -            let rt_name = self.rt().name.clone();
 +            let roots = |branch: &crate::cow::seccomp::SeccompCowBranch| (branch.upper_dir().to_path_buf(), branch.workdir().to_path_buf());
 +            let cow_roots = if let Some(shared) = &shared_cow {
@@ -4180,7 +4618,7 @@ index 6eaa211..4286406 100644
 @@ -150,6 +150,10 @@ pub struct SandboxBuilder {
      #[cfg_attr(feature = "cli", arg(long = "fs-storage", value_name = "PATH"))]
      pub fs_storage: Option<PathBuf>,
-
+ 
 +    /// One branch under `fs_storage` that every sandbox naming it shares: attached when it exists.
 +    #[cfg_attr(feature = "cli", arg(long = "fs-branch", value_name = "NAME"))]
 +    pub fs_branch: Option<String>,
@@ -4191,7 +4629,7 @@ index 6eaa211..4286406 100644
 @@ -169,6 +173,14 @@ pub struct SandboxBuilder {
      #[cfg_attr(feature = "cli", clap(skip))]
      pub fs_mount_ro: Vec<PathBuf>,
-
+ 
 +    // Exec-only substitutions: ordinary filesystem operations keep seeing the virtual path.
 +    #[cfg_attr(feature = "cli", clap(skip))]
 +    pub exec_mount: Vec<(PathBuf, PathBuf)>,
@@ -4202,7 +4640,7 @@ index 6eaa211..4286406 100644
 +
      #[cfg_attr(feature = "cli", arg(long = "chroot"))]
      pub chroot: Option<PathBuf>,
-
+ 
 @@ -288,11 +300,15 @@ impl Default for SandboxBuilder {
              workdir: None,
              cwd: None,
@@ -4238,7 +4676,7 @@ index 6eaa211..4286406 100644
 @@ -662,6 +682,11 @@ impl SandboxBuilder {
          self
      }
-
+ 
 +    pub fn fs_branch(mut self, name: impl Into<String>) -> Self {
 +        self.fs_branch = Some(name.into());
 +        self
@@ -4250,7 +4688,7 @@ index 6eaa211..4286406 100644
 @@ -696,6 +721,23 @@ impl SandboxBuilder {
          self
      }
-
+ 
 +    /// Substitute one virtual executable without changing how that path is opened or inspected.
 +    pub fn exec_mount(mut self, virtual_path: impl Into<PathBuf>, host_path: impl Into<PathBuf>) -> Self {
 +        self.exec_mount.push((virtual_path.into(), host_path.into()));
@@ -4294,7 +4732,7 @@ index 3673d84..de0f2b2 100644
 @@ -288,20 +288,6 @@ pub(crate) fn build_dispatch_table(
          });
      }
-
+ 
 -    // ------------------------------------------------------------------
 -    // Wait family (always on)
 -    // ------------------------------------------------------------------
@@ -4315,7 +4753,7 @@ index 3673d84..de0f2b2 100644
 @@ -543,13 +529,6 @@ pub(crate) fn build_dispatch_table(
          register_chroot_handlers(&mut table, policy, ctx);
      }
-
+ 
 -    // ------------------------------------------------------------------
 -    // COW filesystem interception
 -    // ------------------------------------------------------------------
@@ -4343,7 +4781,7 @@ index 3673d84..de0f2b2 100644
 -        });
 +
      }
-
+ 
      // ------------------------------------------------------------------
 @@ -785,30 +754,7 @@ fn register_chroot_handlers(
              let cow_state = Arc::clone(&ctx.cow);
@@ -4385,7 +4823,7 @@ index 3673d84..de0f2b2 100644
 +        table.register(nr, chroot_handler!(policy,
              crate::chroot::dispatch::handle_chroot_open));
      }
-
+ 
      // open (legacy) — fallthrough if Continue
      if let Some(open) = arch::sys_open() {
 -        table.register(open, chroot_handler_fallthrough!(policy,
@@ -4393,12 +4831,12 @@ index 3673d84..de0f2b2 100644
 +        table.register(open, chroot_handler!(policy,
 +            crate::chroot::dispatch::handle_chroot_open));
      }
-
+ 
      // execve, execveat — unconditional return
 @@ -842,120 +788,40 @@ fn register_chroot_handlers(
              crate::chroot::dispatch::handle_chroot_exec));
      }
-
+ 
 -    // Modern write syscalls
 +    // Modern and legacy writes share the canonical argument layout.
      let mut write_nrs = vec![
@@ -4420,7 +4858,7 @@ index 3673d84..de0f2b2 100644
          table.register(nr, chroot_handler!(policy,
              crate::chroot::dispatch::handle_chroot_write));
      }
-
+ 
 -    // Legacy write syscalls
 -    if let Some(nr) = arch::sys_unlink() {
 -        table.register(nr, chroot_handler!(policy,
@@ -4496,7 +4934,7 @@ index 3673d84..de0f2b2 100644
          table.register(nr, chroot_handler!(policy,
              crate::chroot::dispatch::handle_chroot_stat));
      }
-
+ 
 -    // Legacy stat
 -    if let Some(nr) = arch::sys_stat() {
 -        table.register(nr, chroot_handler!(policy,
@@ -4524,7 +4962,7 @@ index 3673d84..de0f2b2 100644
 -            crate::chroot::dispatch::handle_chroot_legacy_readlink));
 +            crate::chroot::dispatch::handle_chroot_readlink));
      }
-
+ 
      // getdents
      let mut getdents_nrs = vec![libc::SYS_getdents64];
 +    if !policy.chroot_directory_images.is_empty() { getdents_nrs.push(libc::SYS_lseek); }
@@ -4534,7 +4972,7 @@ index 3673d84..de0f2b2 100644
 @@ -964,17 +830,19 @@ fn register_chroot_handlers(
              crate::chroot::dispatch::handle_chroot_getdents));
      }
-
+ 
 -    // chdir, fchdir, getcwd, statfs, utimensat
 +    // chdir, fchdir, getcwd, statfs
      table.register(libc::SYS_chdir as i64, chroot_handler!(policy,
@@ -4551,13 +4989,13 @@ index 3673d84..de0f2b2 100644
 -        crate::chroot::dispatch::handle_chroot_utimensat));
 +    table.register(libc::SYS_fstatfs as i64, chroot_handler!(policy,
 +        crate::chroot::dispatch::handle_chroot_fstatfs));
-
+ 
      // xattr family (path-based) — get/set/list/remove and their l* variants
      for &nr in &[
 @@ -988,86 +856,6 @@ fn register_chroot_handlers(
      }
  }
-
+ 
 -// ============================================================
 -// COW handler registration
 -// ============================================================
@@ -4659,7 +5097,7 @@ index 3673d84..de0f2b2 100644
                  virtual_hostname: None,
                  has_http_acl: false,
 diff --git a/crates/sandlock-core/src/seccomp/notif.rs b/crates/sandlock-core/src/seccomp/notif.rs
-index abcd92c..c0c87ab 100644
+index abcd92c..c155a86 100644
 --- a/crates/sandlock-core/src/seccomp/notif.rs
 +++ b/crates/sandlock-core/src/seccomp/notif.rs
 @@ -360,13 +360,13 @@ pub(crate) fn is_path_denied_for_notif(
@@ -4681,7 +5119,7 @@ index abcd92c..c0c87ab 100644
 @@ -514,6 +514,13 @@ pub(crate) struct OpenArgs {
      pub(crate) resolve: u64,
  }
-
+ 
 +/// The mode a creating call gives natively: the call's own, under the child's umask rather than the supervisor's.
 +pub(crate) fn creation_mode(pid: u32, requested: u64) -> u32 {
 +    let umask = std::fs::read_to_string(format!("/proc/{pid}/status")).ok().and_then(|status| status.lines()
@@ -4734,7 +5172,7 @@ index abcd92c..c0c87ab 100644
          Ok(ret as i32)
      }
  }
-
+ 
 +/// ADDFD takes the file with fget, which refuses O_PATH ones: the nearest the kernel lets a supervisor hand over is
 +/// the same object opened for reading (not blocking on a FIFO or device), which fails as reading it would.
 +fn readable_in_place_of_path_fd(fd: RawFd) -> io::Result<Option<OwnedFd>> {
@@ -4760,7 +5198,7 @@ index abcd92c..c0c87ab 100644
  fn inject_fd(fd: RawFd, id: u64, srcfd: RawFd, targetfd: i32) -> io::Result<()> {
 @@ -975,13 +1011,22 @@ fn inject_fd(fd: RawFd, id: u64, srcfd: RawFd, targetfd: i32) -> io::Result<()>
  }
-
+ 
  /// Raw ioctl to send a notification response.
 +#[no_mangle]
 +#[inline(never)]
@@ -4793,7 +5231,70 @@ index abcd92c..c0c87ab 100644
  ///
  /// Public — used by downstream `Handler` implementations that read
  /// path arguments from notifications (`openat`, `unlinkat`, `statx`,
-@@ -1214,11 +1259,14 @@ const EXEC_MAX_PTR_ENTRIES: usize = 1 << 20;
+@@ -1106,19 +1151,52 @@ pub fn read_child_cstr(
+     }
+ 
+     const PAGE_SIZE: u64 = 4096;
+-    let mut result = Vec::with_capacity(max_len.min(256));
++    const INITIAL_CHUNK: usize = 256;
++    let mut stack = [0u8; INITIAL_CHUNK];
++    let mut result: Vec<u8> = Vec::new();
+     let mut cur = addr;
+-    while result.len() < max_len {
+-        let page_remaining = PAGE_SIZE - (cur % PAGE_SIZE);
+-        let remaining = max_len - result.len();
+-        let to_read = page_remaining.min(remaining as u64) as usize;
+-        let bytes = read_child_mem(notif_fd, id, pid, cur, to_read).ok()?;
+-        if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+-            result.extend_from_slice(&bytes[..nul]);
++    let mut read_total = 0usize;
++    while read_total < max_len {
++        let page_remaining = (PAGE_SIZE - (cur % PAGE_SIZE)) as usize;
++        let remaining = max_len - read_total;
++        let chunk_cap = if read_total == 0 { INITIAL_CHUNK } else { PAGE_SIZE as usize };
++        let to_read = page_remaining.min(remaining).min(chunk_cap);
++        let mut heap_buf;
++        let slice: &mut [u8] = if to_read <= INITIAL_CHUNK {
++            &mut stack[..to_read]
++        } else {
++            heap_buf = vec![0u8; to_read];
++            &mut heap_buf[..to_read]
++        };
++        let local_iov = libc::iovec {
++            iov_base: slice.as_mut_ptr() as *mut libc::c_void,
++            iov_len: to_read,
++        };
++        let remote_iov = libc::iovec {
++            iov_base: cur as *mut libc::c_void,
++            iov_len: to_read,
++        };
++        let ret = unsafe { libc::process_vm_readv(pid as i32, &local_iov, 1, &remote_iov, 1, 0) };
++        if ret < 0 {
++            return None;
++        }
++        let got = &slice[..ret as usize];
++        if id_valid(notif_fd, id).is_err() {
++            return None;
++        }
++        if let Some(nul) = got.iter().position(|&b| b == 0) {
++            if read_total == 0 {
++                return std::str::from_utf8(&got[..nul]).ok().map(str::to_owned);
++            }
++            result.extend_from_slice(&got[..nul]);
+             return String::from_utf8(result).ok();
+         }
+-        result.extend_from_slice(&bytes);
+-        cur += to_read as u64;
++        result.extend_from_slice(got);
++        read_total += got.len();
++        cur += got.len() as u64;
++        if got.len() < to_read {
++            break;
++        }
+     }
+ 
+     String::from_utf8(result).ok()
+@@ -1214,11 +1292,14 @@ const EXEC_MAX_PTR_ENTRIES: usize = 1 << 20;
  /// child, plus the relocation buffer being assembled for it.
  struct ExecRewritePlan {
      /// Bytes to write at the path pointer: the fd path, then every
@@ -4807,9 +5308,9 @@ index abcd92c..c0c87ab 100644
 +    /// Strings set below the caller's stack pointer (a script's prefix, relocated strings) and where they start.
 +    scratch: Option<(u64, Vec<u8>)>,
  }
-
+ 
  /// Read a NULL-terminated pointer array (argv or envp) from child memory.
-@@ -1313,6 +1361,10 @@ fn read_exec_cstr(
+@@ -1313,6 +1394,10 @@ fn read_exec_cstr(
  ///   downward so each gap segment is read once, and once a NUL is seen every
  ///   lower string is known to terminate before the window.
  ///
@@ -4820,7 +5321,7 @@ index abcd92c..c0c87ab 100644
  /// Fails if the argv/envp pointer arrays themselves fall inside the final
  /// window: the kernel reads those arrays after we return, and they cannot be
  /// moved because their addresses live in syscall registers.
-@@ -1322,6 +1374,7 @@ fn plan_exec_rewrite(
+@@ -1322,6 +1407,7 @@ fn plan_exec_rewrite(
      fd_path: &[u8],
      argv_ptr: u64,
      envp_ptr: u64,
@@ -4828,7 +5329,7 @@ index abcd92c..c0c87ab 100644
  ) -> Result<ExecRewritePlan, NotifError> {
      let argv = read_exec_ptr_array(read, argv_ptr)?;
      let envp = read_exec_ptr_array(read, envp_ptr)?;
-@@ -1331,48 +1384,54 @@ fn plan_exec_rewrite(
+@@ -1331,48 +1417,54 @@ fn plan_exec_rewrite(
          .map(|(i, &p)| (argv_ptr + 8 * i as u64, p))
          .chain(envp.iter().enumerate().map(|(i, &p)| (envp_ptr + 8 * i as u64, p)))
          .collect();
@@ -4852,7 +5353,7 @@ index abcd92c..c0c87ab 100644
 +        target.push(0);
          Ok(())
      };
-
+ 
 -    // Strings whose tail reaches path_ptr from below. Anything further than
 +    // Strings whose tail reaches a window from below. Anything further than
      // MAX_ARG_STRLEN below cannot reach it within a string the kernel would
@@ -4890,7 +5391,7 @@ index abcd92c..c0c87ab 100644
 -        relocate(&mut buf, &mut relocated, read, p)?;
 -        nul_free_from = p;
      }
-
+ 
 -    // Strings starting inside the (growing) window.
 +    // Strings starting inside a (growing) window.
      loop {
@@ -4905,9 +5406,9 @@ index abcd92c..c0c87ab 100644
                  grew = true;
              }
          }
-@@ -1382,19 +1441,138 @@ fn plan_exec_rewrite(
+@@ -1382,19 +1474,138 @@ fn plan_exec_rewrite(
      }
-
+ 
      let end = path_ptr + buf.len() as u64;
 -    for (base, n) in [(argv_ptr, argv.len()), (envp_ptr, envp.len())] {
 -        if base != 0 && base < end && base + 8 * (n as u64 + 1) > path_ptr {
@@ -4945,7 +5446,7 @@ index abcd92c..c0c87ab 100644
 +            return Err(NotifError::Supervisor("strings set below the stack overlap exec arguments".into()));
          }
      }
-
+ 
 -    let patches = slots
 -        .iter()
 -        .filter_map(|&(slot, p)| relocated.get(&p).map(|&np| (slot, np)))
@@ -5052,9 +5553,9 @@ index abcd92c..c0c87ab 100644
 +        let _ = write_child_mem_proc(pid, *addr, bytes);
 +    }
  }
-
+ 
  /// Rewrite an execve/execveat path argument to `/proc/self/fd/<child_fd>`,
-@@ -1425,23 +1603,26 @@ fn plan_exec_rewrite(
+@@ -1425,23 +1636,26 @@ fn plan_exec_rewrite(
  ///
  /// `argv_ptr`/`envp_ptr` are the syscall's argv/envp arguments (args[1]/[2]
  /// for execve, args[2]/[3] for execveat); 0 (NULL) arrays are skipped.
@@ -5088,9 +5589,9 @@ index abcd92c..c0c87ab 100644
 +    };
 +    apply_exec_rewrite(notif_fd, id, pid, path_ptr, plan)
  }
-
+ 
  // ============================================================
-@@ -1525,7 +1706,7 @@ fn maybe_patch_vdso(pid: i32, procfs: &mut super::state::ProcfsState, policy: &N
+@@ -1525,7 +1739,7 @@ fn maybe_patch_vdso(pid: i32, procfs: &mut super::state::ProcfsState, policy: &N
  /// Map a syscall number to a human-readable name for the policy callback.
  fn syscall_name(nr: i64) -> &'static str {
      match nr {
@@ -5099,10 +5600,10 @@ index abcd92c..c0c87ab 100644
          n if n == libc::SYS_connect => "connect",
          n if n == libc::SYS_sendto => "sendto",
          n if n == libc::SYS_sendmsg => "sendmsg",
-@@ -1593,12 +1774,37 @@ fn syscall_category(nr: i64) -> crate::policy_fn::SyscallCategory {
+@@ -1593,12 +1807,37 @@ fn syscall_category(nr: i64) -> crate::policy_fn::SyscallCategory {
      }
  }
-
+ 
 -/// Read a NUL-terminated path from child memory (up to PATH_MAX bytes).
 -fn read_path_for_event(notif: &SeccompNotif, addr: u64, notif_fd: RawFd) -> Option<String> {
 -    if addr == 0 { return None; }
@@ -5141,12 +5642,12 @@ index abcd92c..c0c87ab 100644
 +pub(crate) fn read_path(notif: &SeccompNotif, addr: u64, notif_fd: RawFd) -> Option<String> {
 +    read_child_cstr(notif_fd, notif.id, notif.pid, addr, libc::PATH_MAX as usize)
  }
-
+ 
  fn normalize_path(path: &std::path::Path) -> String {
-@@ -1628,146 +1834,48 @@ fn normalize_path(path: &std::path::Path) -> String {
+@@ -1628,146 +1867,48 @@ fn normalize_path(path: &std::path::Path) -> String {
      }
  }
-
+ 
 -fn resolve_at_path_for_event(notif: &SeccompNotif, dirfd: i64, path: &str) -> Option<String> {
 -    use std::path::Path;
 -
@@ -5276,7 +5777,7 @@ index abcd92c..c0c87ab 100644
 +    };
 +    Some((dirfd, pathname))
  }
-
+ 
 -/// Resolve the second (destination) path for two-path syscalls.
 -///
 -/// Returns `None` for syscalls that only have a single path argument.
@@ -5326,18 +5827,18 @@ index abcd92c..c0c87ab 100644
 +    };
 +    Some(normalize_path(&base.join(path)))
  }
-
+ 
  /// Extract the `sun_path` from an `AF_UNIX` sockaddr in child memory.
-@@ -1810,7 +1918,7 @@ fn read_argv_for_event(notif: &SeccompNotif, argv_ptr: u64, notif_fd: RawFd) ->
+@@ -1810,7 +1951,7 @@ fn read_argv_for_event(notif: &SeccompNotif, argv_ptr: u64, notif_fd: RawFd) ->
          let str_ptr = u64::from_ne_bytes(ptr_bytes[..8].try_into().ok()?);
          if str_ptr == 0 { break; } // NULL terminator
-
+ 
 -        if let Some(s) = read_path_for_event(notif, str_ptr, notif_fd) {
 +        if let Some(s) = read_path(notif, str_ptr, notif_fd) {
              args.push(s);
          } else {
              break;
-@@ -1882,16 +1990,19 @@ fn decode_sendmmsg_extras(
+@@ -1882,16 +2023,19 @@ fn decode_sendmmsg_extras(
  async fn emit_policy_event(
      notif: &SeccompNotif,
      action: &NotifAction,
@@ -5352,14 +5853,14 @@ index abcd92c..c0c87ab 100644
          None => return None,
      };
      drop(pfs);
-
+ 
 +    let chroot = ctx.policy.chroot_root.as_ref()
 +        .map(|_| crate::chroot::dispatch::ChrootCtx::new(&ctx.policy, &ctx.processes));
 +    let event_path = |second| resolve_path_for_notif(notif, notif_fd, second, chroot.as_ref());
      let nr = notif.data.nr as i64;
      let denied = matches!(action, NotifAction::Errno(_));
      let name = syscall_name(nr);
-@@ -1934,7 +2045,7 @@ async fn emit_policy_event(
+@@ -1934,7 +2078,7 @@ async fn emit_policy_event(
              notif.data.args[1]
          };
          argv = read_argv_for_event(notif, argv_ptr, notif_fd);
@@ -5367,8 +5868,8 @@ index abcd92c..c0c87ab 100644
 +        path = event_path(false)
              .map(std::path::PathBuf::from);
      }
-
-@@ -1998,7 +2109,7 @@ async fn emit_policy_event(
+ 
+@@ -1998,7 +2142,7 @@ async fn emit_policy_event(
      // openat/openat2/open: resolved path + flags.
      if nr == libc::SYS_openat || nr == arch::SYS_OPENAT2 || Some(nr) == arch::sys_open() {
          if let Some(open_args) = decode_open_args(notif, notif_fd) {
@@ -5377,7 +5878,7 @@ index abcd92c..c0c87ab 100644
                  .map(std::path::PathBuf::from);
              flags = Some(open_args.flags);
          }
-@@ -2016,8 +2127,8 @@ async fn emit_policy_event(
+@@ -2016,8 +2160,8 @@ async fn emit_policy_event(
          || Some(nr) == arch::sys_link() || Some(nr) == arch::sys_rename()
          || Some(nr) == arch::sys_renameat();
      if is_fs_mutating {
@@ -5386,20 +5887,20 @@ index abcd92c..c0c87ab 100644
 +        path = event_path(false).map(std::path::PathBuf::from);
 +        path2 = event_path(true).map(std::path::PathBuf::from);
      }
-
+ 
      
-@@ -2155,8 +2266,10 @@ async fn handle_notification(
+@@ -2155,8 +2299,10 @@ async fn handle_notification(
      fd: RawFd,
      defer_sem: &Arc<tokio::sync::Semaphore>,
  ) {
 +    pi_observe_record(notif.id, 0, &notif as *const _ as *const u8, std::mem::size_of::<SeccompNotif>());
      let policy = &ctx.policy;
-
+ 
 +
      // Ensure every pid that produces a notification has per-process
      // supervisor state and an exit watcher. The fork handler runs on
      // the *parent* pid (the child doesn't exist yet at clone-time), so
-@@ -2262,7 +2375,7 @@ async fn handle_notification(
+@@ -2262,7 +2408,7 @@ async fn handle_notification(
      // Emit event to policy_fn callback if active. For execve, argv is
      // only populated after `exec_freeze` has stopped every possible
      // writer, and those tasks stay stopped until after NOTIF_SEND.
@@ -5408,16 +5909,16 @@ index abcd92c..c0c87ab 100644
          use crate::policy_fn::Verdict;
          match verdict {
              Verdict::Deny => { action = NotifAction::Errno(libc::EPERM); }
-@@ -2420,7 +2533,7 @@ pub async fn supervisor(
+@@ -2420,7 +2566,7 @@ pub async fn supervisor(
      // child on an old kernel, or its watcher panicked). At 5 minutes
      // this is cheap enough to leave on; the primary cleanup path is
      // still per-child pidfd readiness in `spawn_pid_watcher`.
 -    let gc = tokio::spawn(process_index_gc(Arc::clone(&ctx.processes)));
 +    let gc = tokio::spawn(process_index_gc(Arc::clone(&ctx)));
-
+ 
      // Bounds the number of in-flight deferred handler futures (see
      // `DEFER_MAX_INFLIGHT`). Shared across all notifications this supervisor
-@@ -2475,14 +2588,13 @@ pub async fn supervisor(
+@@ -2475,14 +2621,13 @@ pub async fn supervisor(
  /// Periodic sweep that drops `ProcessIndex` entries for exited PIDs.
  /// Per-process state hangs off these entries via `Arc`, so dropping
  /// them releases everything in one step.
@@ -5434,8 +5935,8 @@ index abcd92c..c0c87ab 100644
 -        processes.prune_dead();
      }
  }
-
-@@ -2538,14 +2650,25 @@ pub(crate) fn spawn_pid_watcher(
+ 
+@@ -2538,14 +2683,25 @@ pub(crate) fn spawn_pid_watcher(
  /// killing innocent workloads. Only a thread-group leader's entry carries
  /// a charge, so crediting whatever this entry holds is self-limiting.
  pub(crate) async fn cleanup_pid(ctx: &super::ctx::SupervisorCtx, key: super::state::PidKey) {
@@ -5466,16 +5967,16 @@ index abcd92c..c0c87ab 100644
      }
 -    ctx.processes.unregister(key);
  }
-
+ 
  // ============================================================
-@@ -2595,7 +2718,7 @@ mod tests {
+@@ -2595,7 +2751,7 @@ mod tests {
                  .map(|s| s.to_vec())
                  .ok_or_else(|| NotifError::Supervisor("read past fake memory".into()))
          };
 -        plan_exec_rewrite(&mut read, path_ptr, FD, argv_ptr, envp_ptr)
 +        plan_exec_rewrite(&mut read, path_ptr, FD, argv_ptr, envp_ptr, None)
      }
-
+ 
      #[test]
 diff --git a/crates/sandlock-core/src/seccomp/state.rs b/crates/sandlock-core/src/seccomp/state.rs
 index 0b4a2c4..5b5ab7e 100644
@@ -5505,7 +6006,7 @@ index 0b4a2c4..5b5ab7e 100644
 +    /// /proc directory dirent cache, keyed by (child fd, target path) and drained at EOF.
      pub procfs_dir_cache: HashMap<(u32, String), Vec<Vec<u8>>>,
  }
-
+ 
 @@ -184,6 +175,9 @@ pub struct PerProcessState {
  /// deregister a recycled fd from epoll.
  pub struct ProcessIndex {
@@ -5514,7 +6015,7 @@ index 0b4a2c4..5b5ab7e 100644
 +    /// against pid reuse (see `settle_children`).
 +    settled: std::sync::Mutex<HashMap<i32, (u64, Option<PathBuf>)>>,
  }
-
+ 
  /// A task's current directory as the sandbox believes it to be: the
 @@ -213,6 +207,7 @@ impl ProcessIndex {
      pub fn new() -> Self {
@@ -5523,7 +6024,7 @@ index 0b4a2c4..5b5ab7e 100644
 +            settled: std::sync::Mutex::new(HashMap::new()),
          }
      }
-
+ 
 @@ -231,7 +226,7 @@ impl ProcessIndex {
              key,
              tgid,
@@ -5536,7 +6037,7 @@ index 0b4a2c4..5b5ab7e 100644
 @@ -263,6 +258,39 @@ impl ProcessIndex {
          Arc::new(std::sync::Mutex::new(parent_cwd))
      }
-
+ 
 +    /// Fix the cwd `pid`'s unregistered children start with at its current
 +    /// one while they are still its children. A child registers at its first
 +    /// notification and copies its parent's cwd then, but by then the parent
@@ -5592,7 +6093,7 @@ index 0b4a2c4..5b5ab7e 100644
 +        let entry = entries.remove(&key.pid)?;
 +        Some((entry.tgid == key.pid, entry.state))
      }
-
+ 
      /// Defensive sweep: drop entries whose process is gone (or whose
      /// start_time has changed). Called from a low-frequency backstop
      /// task in case a pidfd watcher failed to spawn or the kernel
@@ -5626,7 +6127,7 @@ index 0b4a2c4..5b5ab7e 100644
      }
 +
  }
-
+ 
  impl Default for ProcessIndex {
 diff --git a/crates/sandlock-core/src/seccomp_plan.rs b/crates/sandlock-core/src/seccomp_plan.rs
 index 03fc456..1dce7b1 100644
@@ -5652,7 +6153,7 @@ index 03fc456..1dce7b1 100644
 +    libc::SYS_exit,
 +    libc::SYS_exit_group,
  ];
-
+ 
  const MEMORY_NOTIF_SYSCALLS: &[i64] = &[
 @@ -118,8 +118,6 @@ fn procfs_hosts_notif_syscalls() -> Vec<i64> {
  //   recvfrom, recvmsg         -- zero msg_name so glibc accepts the reply
@@ -5669,7 +6170,7 @@ index 03fc456..1dce7b1 100644
      libc::SYS_recvmsg,
 -    libc::SYS_close,
  ];
-
+ 
 -fn cow_path_syscalls() -> Vec<i64> {
 -    let mut v = vec![
 -        libc::SYS_openat,
@@ -5761,7 +6262,7 @@ index 03fc456..1dce7b1 100644
 @@ -407,14 +362,10 @@ pub(crate) fn notif_syscalls_resolved(resolved: &ResolvedSandbox) -> Vec<u32> {
          nrs.extend(&[libc::SYS_uname, libc::SYS_openat]);
      }
-
+ 
 -    // COW filesystem interception (seccomp-based, unprivileged)
 -    if features.cow {
 -        nrs.extend(&cow_path_syscalls());
@@ -5774,12 +6275,12 @@ index 03fc456..1dce7b1 100644
          nrs.extend(&chroot_path_syscalls());
 +        if features.directory_images { nrs.push(libc::SYS_lseek); }
      }
-
+ 
      // Explicit deny-paths need path-bearing syscalls intercepted.
 @@ -624,35 +575,5 @@ pub(crate) fn arg_filters_resolved(resolved: &ResolvedSandbox) -> Vec<SockFilter
      // sockets; ping uses the SOCK_DGRAM kernel ping socket via an
      // `icmp://...` rule, gated by host `ping_group_range`.)
-
+ 
 -    // --- wait4: skip notification for WNOHANG/WNOWAIT (non-blocking) ---
 -    // wait4(pid, status, options, rusage): options is arg2
 -    // 5 instructions:
@@ -5813,23 +6314,81 @@ index 03fc456..1dce7b1 100644
      insns
  }
 diff --git a/crates/sandlock-core/src/sys/fs.rs b/crates/sandlock-core/src/sys/fs.rs
-index dd61067..f8b5355 100644
+index dd61067..f66a3c3 100644
 --- a/crates/sandlock-core/src/sys/fs.rs
 +++ b/crates/sandlock-core/src/sys/fs.rs
-@@ -6,7 +6,7 @@
+@@ -6,8 +6,9 @@
  //! path opens through it (see issue #112).
-
+ 
  use std::ffi::CString;
 -use std::os::unix::io::RawFd;
 +use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
  use std::path::Path;
-
++use std::sync::OnceLock;
+ 
  /// openat2 syscall number, sourced from the `syscalls` crate via `arch`.
-@@ -68,12 +68,10 @@ pub(crate) fn openat2_in_root_with_resolve(
-         return Err(last_errno(libc::EIO));
-     }
-
-+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+ const SYS_OPENAT2: libc::c_long = crate::arch::SYS_OPENAT2 as libc::c_long;
+@@ -50,6 +51,19 @@ pub(crate) fn openat2_in_root(
+ /// crossing), and performing the open for it must not quietly grant what it
+ /// declined. The union with `RESOLVE_IN_ROOT` can only be stricter, never
+ /// looser, so the sandbox's own confinement still holds whatever is added.
++fn cached_slash_root_fd() -> Result<RawFd, i32> {
++    static SLASH_FD: OnceLock<Result<RawFd, i32>> = OnceLock::new();
++    *SLASH_FD.get_or_init(|| {
++        let fd = unsafe {
++            libc::open(
++                c"/".as_ptr(),
++                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
++            )
++        };
++        if fd < 0 { Err(last_errno(libc::EIO)) } else { Ok(fd) }
++    })
++}
++
+ pub(crate) fn openat2_in_root_with_resolve(
+     root: &Path,
+     path: &str,
+@@ -57,23 +71,37 @@ pub(crate) fn openat2_in_root_with_resolve(
+     mode: u32,
+     extra_resolve: u64,
+ ) -> Result<RawFd, i32> {
+-    let c_root = CString::new(root.to_str().unwrap_or("")).map_err(|_| libc::EINVAL)?;
+-    let root_fd = unsafe {
+-        libc::open(
+-            c_root.as_ptr(),
+-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+-        )
++    let owned_root;
++    let dirfd = if root == Path::new("/") {
++        cached_slash_root_fd()?
++    } else {
++        let c_root = CString::new(root.to_str().unwrap_or("")).map_err(|_| libc::EINVAL)?;
++        let root_fd = unsafe {
++            libc::open(
++                c_root.as_ptr(),
++                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
++            )
++        };
++        if root_fd < 0 {
++            return Err(last_errno(libc::EIO));
++        }
++        owned_root = unsafe { OwnedFd::from_raw_fd(root_fd) };
++        owned_root.as_raw_fd()
+     };
+-    if root_fd < 0 {
+-        return Err(last_errno(libc::EIO));
+-    }
+ 
++    openat2_in_dirfd(dirfd, path, flags, mode, extra_resolve)
++}
++
++pub(crate) fn openat2_in_dirfd(
++    dirfd: RawFd,
++    path: &str,
++    flags: i32,
++    mode: u32,
++    extra_resolve: u64,
++) -> Result<RawFd, i32> {
      let rel_path = path.strip_prefix('/').unwrap_or(path);
      let rel_path = if rel_path.is_empty() { "." } else { rel_path };
 -    let c_path = CString::new(rel_path).map_err(|_| {
@@ -5837,13 +6396,13 @@ index dd61067..f8b5355 100644
 -        libc::EINVAL
 -    })?;
 +    let c_path = CString::new(rel_path).map_err(|_| libc::EINVAL)?;
-
+ 
      let how = OpenHow {
          flags: flags as u64,
-@@ -81,23 +79,16 @@ pub(crate) fn openat2_in_root_with_resolve(
+@@ -81,23 +109,16 @@ pub(crate) fn openat2_in_root_with_resolve(
          resolve: RESOLVE_IN_ROOT | extra_resolve,
      };
-
+ 
 -    let fd = unsafe {
 -        libc::syscall(
 -            SYS_OPENAT2,
@@ -5863,7 +6422,7 @@ index dd61067..f8b5355 100644
 +    // Concurrent renames can interrupt IN_ROOT resolution without reaching the file.
 +    // Retry with the same confinement; an explicit RESOLVE_CACHED keeps its EAGAIN.
 +    for attempt in 0..16 {
-+        let fd = unsafe { libc::syscall(SYS_OPENAT2, root_fd.as_raw_fd(), c_path.as_ptr(),
++        let fd = unsafe { libc::syscall(SYS_OPENAT2, dirfd, c_path.as_ptr(),
 +            &how as *const OpenHow, std::mem::size_of::<OpenHow>()) } as i32;
 +        if fd >= 0 { return Ok(fd); }
 +        let error = last_errno(libc::ENOENT);
@@ -5871,12 +6430,12 @@ index dd61067..f8b5355 100644
      }
 +    unreachable!()
  }
-
+ 
  /// Empty C string for the `AT_EMPTY_PATH` family of calls (operate on the fd).
-@@ -136,68 +127,6 @@ pub(crate) fn statat_in_root(root: &Path, path: &str, follow: bool) -> Result<li
+@@ -136,68 +157,6 @@ pub(crate) fn statat_in_root(root: &Path, path: &str, follow: bool) -> Result<li
      }
  }
-
+ 
 -/// `statx` a path confined within `root`, writing the raw `struct statx` into
 -/// `buf` (must be at least `sizeof(struct statx)`, 256 bytes). The child's
 -/// `AT_SYMLINK_NOFOLLOW` in `flags` selects follow vs nofollow; other `flags`
@@ -5942,10 +6501,10 @@ index dd61067..f8b5355 100644
  /// Read a symlink's target confined within `root`. Returns the raw target
  /// bytes. `Err(EINVAL)` means the final component is not a symlink.
  pub(crate) fn readlink_in_root(root: &Path, path: &str) -> Result<Vec<u8>, i32> {
-@@ -666,46 +595,6 @@ mod tests {
+@@ -666,46 +625,6 @@ mod tests {
          assert_eq!(readlink_in_root(root, "dirlink/group"), Err(libc::ENOENT));
      }
-
+ 
 -    #[test]
 -    fn utimensat_confined_stamps_in_tree_and_refuses_escape() {
 -        let tmp = TempDir::new().unwrap();
@@ -5996,7 +6555,7 @@ index d7130ff..9c4391c 100644
 @@ -1695,557 +1695,123 @@ async fn test_chroot_hardlink_follow_links_the_target_inode() {
      cleanup_rootfs(&rootfs);
  }
-
+ 
 -/// A hard link hands out a second name for an inode, so after link(2) the
 -/// authority over that inode is the union of the policy on both names. Under
 -/// chroot the supervisor performs the link itself, so nothing downstream can
@@ -6031,7 +6590,7 @@ index d7130ff..9c4391c 100644
 -        .unwrap();
 +async fn test_chroot_hardlink_checks_both_names_and_the_followed_target() {
 +    use std::os::unix::fs::MetadataExt;
-
+ 
 -    let direct = match policy
 -        .clone()
 -        .run(&["rootfs-helper", "write", "/ro/secret.txt", "PWNED"])
@@ -6443,7 +7002,7 @@ index d7130ff..9c4391c 100644
 -
 -    cleanup_rootfs(&rootfs);
  }
-
+ 
 -/// The other direction, and the damaging one: a name taken out of the workdir
 -/// aliases the *lower* inode, so a write through it edits the very file the
 -/// branch promised to leave alone, and the edit outlives the abort.
@@ -6663,7 +7222,7 @@ index 3698cfe..2a7783c 100644
 @@ -27,10 +27,8 @@ async fn test_seccomp_cow_create_file() {
      let workdir = temp_dir("seccomp-create");
      fs::write(workdir.join("existing.txt"), "hello").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc")
@@ -6676,7 +7235,7 @@ index 3698cfe..2a7783c 100644
 @@ -57,10 +55,8 @@ async fn test_seccomp_cow_abort() {
      let workdir = temp_dir("seccomp-abort");
      fs::write(workdir.join("existing.txt"), "original").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc")
@@ -6689,7 +7248,7 @@ index 3698cfe..2a7783c 100644
 @@ -94,13 +90,7 @@ async fn test_seccomp_cow_relative_path_abort() {
      let workdir = temp_dir("seccomp-relpath");
      fs::write(workdir.join("orig.txt"), "original\n").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -6700,11 +7259,11 @@ index 3698cfe..2a7783c 100644
 +    let policy = cow_sandbox(&workdir, BranchAction::Abort)
          .build()
          .unwrap();
-
+ 
 @@ -129,13 +119,7 @@ async fn test_seccomp_cow_relative_path_commit() {
      let workdir = temp_dir("seccomp-relpath-commit");
      fs::write(workdir.join("orig.txt"), "original\n").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -6715,11 +7274,11 @@ index 3698cfe..2a7783c 100644
 +    let policy = cow_sandbox(&workdir, BranchAction::Commit)
          .build()
          .unwrap();
-
+ 
 @@ -159,51 +143,56 @@ async fn test_seccomp_cow_relative_path_commit() {
      let _ = fs::remove_dir_all(&workdir);
  }
-
+ 
 -/// Test that openat with O_DIRECTORY works for COW-created directories.
 -///
 -/// When a directory is created via COW (only in upper layer), openat with
@@ -6807,7 +7366,7 @@ index 3698cfe..2a7783c 100644
 +    assert!(workdir.join("deleted").exists());
      let _ = fs::remove_dir_all(&workdir);
  }
-
+ 
 -
  /// Test that chdir works for directories created inside COW.
  ///
@@ -6821,7 +7380,7 @@ index 3698cfe..2a7783c 100644
 +    for explicit_root in [false, true] {
 +        let workdir = temp_dir(if explicit_root { "seccomp-chdir-root" } else { "seccomp-chdir" });
 +        let out_file = workdir.join("chdir_ok.txt");
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -6836,7 +7395,7 @@ index 3698cfe..2a7783c 100644
 +        let policy = if explicit_root { policy.chroot("/") } else { policy.workdir(relative) }
 +            .build()
 +            .unwrap();
-
+ 
 -    // Create a nested directory through a dirfd so the COW handler must map the
 -    // upper-layer fd target back to the logical workdir before mkdirat.
 -    // Use physical pwd so the assertion covers getcwd virtualization.
@@ -6890,12 +7449,12 @@ index 3698cfe..2a7783c 100644
          }
 -        Err(e) => eprintln!("Seccomp COW chdir test skipped: {}", e),
 -    }
-
+ 
 -    let _ = fs::remove_dir_all(&workdir);
 +        let _ = fs::remove_dir_all(&workdir);
 +    }
  }
-
+ 
  /// Test that the raw open syscall ABI works correctly with COW.
 @@ -266,17 +253,8 @@ async fn test_seccomp_cow_chdir_to_created_dir() {
  #[tokio::test]
@@ -6904,7 +7463,7 @@ index 3698cfe..2a7783c 100644
 -    let out_file = std::env::temp_dir().join(format!(
 -        "sandlock-test-legacy-open-{}", std::process::id()
 -    ));
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -6915,7 +7474,7 @@ index 3698cfe..2a7783c 100644
 +    let policy = cow_sandbox(&workdir, BranchAction::Abort)
          .build()
          .unwrap();
-
+ 
 @@ -297,72 +275,41 @@ async fn test_seccomp_cow_legacy_open_syscall() {
          "    os.write(fd, b'created via raw open')\n",
          "    os.close(fd)\n",
@@ -6927,7 +7486,7 @@ index 3698cfe..2a7783c 100644
 -    ), wd = workdir.display(), out = out_file.display());
 +        "    print(f'FAILED:errno={{err}}')\n",
 +    ), wd = workdir.display());
-
+ 
      let result = policy.clone().run(&["python3", "-c", &script]).await.unwrap();
      assert!(result.success(), "exit={:?}, stderr={}", result.code(), result.stderr_str().unwrap_or(""));
 -    let content = fs::read_to_string(&out_file).unwrap_or_default();
@@ -6935,11 +7494,11 @@ index 3698cfe..2a7783c 100644
      assert_eq!(content, "created via raw open", "raw open ABI should work with COW");
      // After abort, the file should not exist on the real filesystem
      assert!(!workdir.join("newfile.txt").exists(), "newfile.txt should not exist after abort");
-
+ 
      let _ = fs::remove_dir_all(&workdir);
 -    let _ = fs::remove_file(&out_file);
  }
-
+ 
 -/// Legacy stat/lstat/access must honor whiteouts.
 -///
 -/// Regression test: handle_cow_stat parsed every syscall with the at-variant
@@ -7008,7 +7567,7 @@ index 3698cfe..2a7783c 100644
 +    assert!(!workdir.join("fresh").is_symlink());
 +    fs::remove_dir_all(&workdir).unwrap();
  }
-
+ 
  /// Test that O_CREAT|O_EXCL succeeds after unlink in COW mode.
 @@ -375,18 +322,9 @@ async fn test_seccomp_cow_legacy_stat_honors_whiteout() {
  #[tokio::test]
@@ -7018,7 +7577,7 @@ index 3698cfe..2a7783c 100644
 -        "sandlock-test-excl-unlink-{}", std::process::id()
 -    ));
      fs::write(workdir.join("target.txt"), "original").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -7029,7 +7588,7 @@ index 3698cfe..2a7783c 100644
 +    let policy = cow_sandbox(&workdir, BranchAction::Commit)
          .build()
          .unwrap();
-
+ 
 @@ -397,7 +335,7 @@ async fn test_seccomp_cow_excl_after_unlink() {
          "path = b'{wd}/target.txt'\n",
          "ret = libc.unlink(path)\n",
@@ -7050,7 +7609,7 @@ index 3698cfe..2a7783c 100644
 -    ), wd = workdir.display(), out = out_file.display());
 +        "    print(f'OPEN_FAILED:{{err}}')\n",
 +    ), wd = workdir.display());
-
+ 
      let result = policy.clone().run(&["python3", "-c", &script]).await.unwrap();
      assert!(result.success(), "exit={:?}, stderr={}", result.code(), result.stderr_str().unwrap_or(""));
 -    let content = fs::read_to_string(&out_file).unwrap_or_default();
@@ -7059,16 +7618,16 @@ index 3698cfe..2a7783c 100644
      // After commit, the file should contain the new content
      let target = fs::read_to_string(workdir.join("target.txt")).unwrap_or_default();
      assert_eq!(target, "recreated", "target.txt should have new content after commit");
-
+ 
      let _ = fs::remove_dir_all(&workdir);
 -    let _ = fs::remove_file(&out_file);
  }
-
+ 
  /// Test that seccomp COW read isolation works (reads original before any writes).
 @@ -431,10 +368,8 @@ async fn test_seccomp_cow_read_existing() {
      let workdir = temp_dir("seccomp-read");
      fs::write(workdir.join("data.txt"), "hello world").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc")
@@ -7086,7 +7645,7 @@ index 3698cfe..2a7783c 100644
 -        "sandlock-test-read-deleted-{}", std::process::id()
 -    ));
      fs::write(workdir.join("secret.txt"), "PREDELETE").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -7097,7 +7656,7 @@ index 3698cfe..2a7783c 100644
 +    let policy = cow_sandbox(&workdir, BranchAction::Abort)
          .build()
          .unwrap();
-
+ 
 @@ -487,35 +413,21 @@ async fn test_seccomp_cow_read_deleted_file_is_enoent() {
      // redirect, which stat first and would short-circuit on the (correct) stat
      // ENOENT without ever exercising the open path this fix targets. `dd`
@@ -7117,7 +7676,7 @@ index 3698cfe..2a7783c 100644
 -        leak = leak_file.display(),
 -        marker = out_file.display(),
      );
-
+ 
      let result = policy.clone().run(&["sh", "-c", &cmd]).await.unwrap();
      assert!(result.success(), "exit={:?}, stderr={}", result.code(), result.stderr_str().unwrap_or(""));
 -    let marker = fs::read_to_string(&out_file).unwrap_or_default();
@@ -7133,12 +7692,12 @@ index 3698cfe..2a7783c 100644
 +    assert_eq!(result.stdout_str().unwrap_or(""), "DENIED",
 +        "a deleted COW file must yield ENOENT without leaking pre-delete bytes");
 +    assert_eq!(fs::read_to_string(&secret).unwrap(), "PREDELETE");
-
+ 
      let _ = fs::remove_dir_all(&workdir);
 -    let _ = fs::remove_file(&out_file);
 -    let _ = fs::remove_file(&leak_file);
  }
-
+ 
  /// Regression test: statx on a COW-created file must succeed.
 @@ -527,17 +439,8 @@ async fn test_seccomp_cow_read_deleted_file_is_enoent() {
  #[tokio::test]
@@ -7147,7 +7706,7 @@ index 3698cfe..2a7783c 100644
 -    let out_file = std::env::temp_dir().join(format!(
 -        "sandlock-test-statx-{}", std::process::id()
 -    ));
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -7158,7 +7717,7 @@ index 3698cfe..2a7783c 100644
 +    let policy = cow_sandbox(&workdir, BranchAction::Abort)
          .build()
          .unwrap();
-
+ 
 @@ -554,16 +457,16 @@ async fn test_seccomp_cow_statx_created_file() {
          "nr = 291 if platform.machine() in ('aarch64', 'riscv64') else 332\n",
          "ret = libc.syscall(nr, AT_FDCWD, b'created.txt', 0, STATX_BASIC_STATS, buf)\n",
@@ -7167,23 +7726,23 @@ index 3698cfe..2a7783c 100644
 -    ), out = out_file.display());
 +        "print('OK' if ret == 0 else f'FAIL:errno={{err}}')\n",
 +    ));
-
+ 
      let result = policy.clone().run(&["python3", "-c", &script]).await.unwrap();
      assert!(result.success(), "exit={:?}, stderr={}", result.code(), result.stderr_str().unwrap_or(""));
 -    let content = fs::read_to_string(&out_file).unwrap_or_default();
 +    let content = result.stdout_str().unwrap_or("").trim();
      assert_eq!(content, "OK", "statx on COW-created file should succeed, got: {}", content);
 +    assert!(!workdir.join("created.txt").exists(), "the statx fixture must leave the host unchanged");
-
+ 
      let _ = fs::remove_dir_all(&workdir);
 -    let _ = fs::remove_file(&out_file);
  }
-
+ 
  /// Regression test: a binary created inside the COW workdir must
 @@ -576,14 +479,8 @@ async fn test_seccomp_cow_exec_created_file() {
      let helper = helper_binary();
      let helper_dir = helper.parent().unwrap().to_path_buf();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -7195,11 +7754,11 @@ index 3698cfe..2a7783c 100644
 -        .on_exit(BranchAction::Abort)
          .build()
          .unwrap();
-
+ 
 @@ -625,14 +522,8 @@ async fn test_seccomp_cow_exec_packed_argv_relocation() {
      let helper = helper_binary();
      let helper_dir = helper.parent().unwrap().to_path_buf();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc").fs_read("/dev")
@@ -7211,24 +7770,24 @@ index 3698cfe..2a7783c 100644
 -        .on_exit(BranchAction::Abort)
          .build()
          .unwrap();
-
+ 
 @@ -696,10 +587,8 @@ async fn test_abandoned_sandbox_honours_keep_and_still_reclaims_by_default() {
          let _ = fs::create_dir_all(d);
      }
-
+ 
 -    let base = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc")
 -        .fs_write(&workdir).workdir(&workdir).cwd(&workdir);
 +    let base = cow_system()
 +        .fs_read(&workdir).workdir(&workdir).cwd(&workdir);
-
+ 
      {
          let mut sb = base.clone()
 @@ -761,16 +650,25 @@ async fn test_abandoned_sandbox_honours_keep_and_still_reclaims_by_default() {
  // Branch disposition on a completed run
  // ============================================================
-
+ 
 +// Shared host runtime policy; each case still supplies its own write and COW boundaries.
 +fn cow_system() -> SandboxBuilder {
 +    Sandbox::builder()
@@ -7257,7 +7816,7 @@ index 3698cfe..2a7783c 100644
          .build()
 @@ -868,10 +766,8 @@ async fn test_kept_branch_marker_records_the_runs_deletion_not_only_its_upper()
      fs::write(workdir.join("victim.txt"), "ORIGINAL").unwrap();
-
+ 
      {
 -        let mut sb = Sandbox::builder()
 -            .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
@@ -7280,11 +7839,11 @@ index 3698cfe..2a7783c 100644
 +        .fs_read(workdir).workdir(workdir).cwd(workdir)
          .on_exit(on_exit)
  }
-
+ 
 @@ -1194,10 +1088,8 @@ async fn test_cow_child_rm_r_directory_stays_deleted() {
      fs::create_dir_all(workdir.join("d")).unwrap();
      fs::write(workdir.join("d/secret.txt"), "SECRET").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc")
@@ -7297,7 +7856,7 @@ index 3698cfe..2a7783c 100644
 @@ -1225,10 +1117,8 @@ async fn test_cow_child_mv_directory_preserves_contents() {
      fs::create_dir_all(workdir.join("d")).unwrap();
      fs::write(workdir.join("d/inner.txt"), "PRECIOUS").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc")
@@ -7310,7 +7869,7 @@ index 3698cfe..2a7783c 100644
 @@ -1260,10 +1150,8 @@ async fn test_cow_child_rmdir_nonempty_fails() {
      fs::create_dir_all(workdir.join("d")).unwrap();
      fs::write(workdir.join("d/inner.txt"), "DATA").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc")
@@ -7323,7 +7882,7 @@ index 3698cfe..2a7783c 100644
 @@ -1304,10 +1192,8 @@ async fn test_seccomp_cow_hardlink_cannot_cross_the_workdir_boundary() {
      fs::write(workdir.join("inside.txt"), "INSIDE").unwrap();
      fs::write(outside.join("outside.txt"), "OUTSIDE").unwrap();
-
+ 
 -    let policy = Sandbox::builder()
 -        .fs_read("/usr").fs_read("/lib").fs_read_if_exists("/lib64").fs_read("/bin").fs_read("/etc")
 -        .fs_read("/proc")
