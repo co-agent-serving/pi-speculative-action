@@ -50,10 +50,6 @@ import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
 import { directoryEntriesDigest } from "./workspace-sandbox.ts";
-const HANDOFF_JOIN_POLICY = Object.freeze({
-	headStartBreakevenMultiplier: 1,
-	maxWaitMultiplier: 1,
-});
 export interface ProvenanceValidationContext {
 	readonly signal?: AbortSignal;
 	/** Map a stable logical path from the certificate into the current physical execution world. */
@@ -1060,19 +1056,23 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						},
 					};
 				}
-				// Each producer advances independently; cap cumulative join wait by each producer's head start.
+				// Each producer advances independently; join up to known execution duration (capped by maxWait) or head start.
 				const { exclusiveJoinWaitBaseMs, exclusiveJoinWaitMaxMs } = speculativeConfig().runtime;
 				const elapsedMs = performance.now() - acquireStartedAt;
+				const knownMs = records.reduce(
+					(best, record) =>
+						Math.max(
+							best,
+							record.binding?.executionMs ?? 0,
+							record.state.status === "completed" ? record.state.result.executionMs : 0,
+						),
+					0,
+				);
 				const budgetFor = (record: HandoffRecord) => {
 					if (exclusiveJoinWaitMaxMs <= 0) return undefined;
 					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
-					return Math.min(
-						exclusiveJoinWaitMaxMs * HANDOFF_JOIN_POLICY.maxWaitMultiplier,
-						Math.max(
-							exclusiveJoinWaitBaseMs,
-							Math.round(headStartMs * HANDOFF_JOIN_POLICY.headStartBreakevenMultiplier),
-						),
-					);
+					const targetWait = knownMs > 0 ? Math.round(knownMs) : Math.round(headStartMs);
+					return Math.min(exclusiveJoinWaitMaxMs, Math.max(exclusiveJoinWaitBaseMs, targetWait));
 				};
 				const eligible =
 					request.join === false

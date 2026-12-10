@@ -280,7 +280,7 @@ export function createDrafterPlanSource(
 				depth < batch.budgetPolicy.drafterMaxDepth &&
 				tState.rootContinuations < maxContinuations &&
 				members.length > 0 &&
-				members.every((m) => m.issued)
+				members.every((m) => m.issued && m.issued.effect !== "unbounded")
 			) {
 				const nextPathProb = pathProbability * Math.max(...members.map((m) => m.stepProb));
 				const continueAfterActual = async () => {

@@ -72,8 +72,8 @@ import { SubcomputeService, type TrustedSubcomputeStep } from "./subcompute.ts";
 import { PythonImportStep } from "./python-compilation.ts";
 import { TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
 const PREPARED_OPERATION_POLICY = Object.freeze({
-	maxSlotsPerMutation: 2,
-	concurrencyDivisor: 4,
+	maxSlotsPerMutation: 1,
+	minPreferredExecutionMs: 50,
 });
 export interface DraftOptionsContext {
 	readonly actorModel: Model<Api>;
@@ -808,9 +808,12 @@ function assembleAgentExecutionHost(
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
+	const activePreparedRuns = new Map<string, string>();
+	const pendingPreparedAdoption = new Set<string>();
 	const preparedUnadopted = new Set<string>();
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
+		pendingPreparedAdoption.delete(id);
 		preparedUnadopted.delete(id);
 	};
 	const remember = (
@@ -824,6 +827,7 @@ function assembleAgentExecutionHost(
 			if (binding.permissionHash !== key.hash || binding.available === false || binding.fed) continue;
 			const id = JSON.stringify([key.hash, binding.identity]);
 			recordIds?.add(id);
+			pendingPreparedAdoption.delete(id);
 			preparedUnadopted.delete(id);
 			remembered.delete(id);
 			remembered.set(id, { key, binding });
@@ -984,13 +988,25 @@ function assembleAgentExecutionHost(
 				writes: (paths) => service?.invalidate(paths),
 				observed: async (call, key, branch) => {
 					const state = calls.get(call)!;
-					remember(key, state.tool, branch?.operations, (state.observedBindingIds ??= new Set()));
+					const observedIds = (state.observedBindingIds ??= new Set());
+					remember(key, state.tool, branch?.operations, observedIds);
+					const effect = actionSemantics.effect(key);
+					// Only mark previously prepared operations as unadopted after a non-mutation unbounded command passes them over;
+					// consecutive workspace edits keep the active edit-test operation eligible for fresh re-preparation.
+					if (effect === "unbounded") {
+						for (const id of [...pendingPreparedAdoption]) {
+							if (!observedIds.has(id)) {
+								pendingPreparedAdoption.delete(id);
+								preparedUnadopted.add(id);
+							}
+						}
+					}
 					if (state.tools)
 						void prepareOperations(
 							state.turnID,
 							state.tools,
-							actionSemantics.effect(key) === "workspace_mutation",
-							state.observedBindingIds,
+							effect === "workspace_mutation",
+							observedIds,
 						);
 				},
 				rejection: (call, rejection) => calls.get(call)?.rejections.push(rejection),
@@ -1355,10 +1371,15 @@ function assembleAgentExecutionHost(
 							!changed.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))))
 				)
 					return;
-				// Check staleness first so expensive observed operations claim slots in descending executionMs order.
+				// Prefer recently observed non-trivial operations so active edit-test loops beat ancient cold builds.
+				const minPreferred = PREPARED_OPERATION_POLICY.minPreferredExecutionMs;
 				const candidates = [...remembered.entries()]
 					.reverse()
-					.sort(([, left], [, right]) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0))
+					.sort(([, left], [, right]) => {
+						const leftHeavy = (left.binding.executionMs ?? 0) >= minPreferred ? 1 : 0;
+						const rightHeavy = (right.binding.executionMs ?? 0) >= minPreferred ? 1 : 0;
+						return rightHeavy - leftHeavy;
+					})
 					.filter(([id, { key, binding }]) => {
 						if (excludeIds?.has(id) || preparedUnadopted.has(id)) return false;
 						const tool = tools.find((t) => t.name === key.tool);
@@ -1376,23 +1397,26 @@ function assembleAgentExecutionHost(
 					})),
 				);
 				if (closed) return;
-				const slotBudget = Math.min(
-					PREPARED_OPERATION_POLICY.maxSlotsPerMutation,
-					Math.max(1, Math.floor((settings.maxConcurrentActions ?? 1) / PREPARED_OPERATION_POLICY.concurrencyDivisor)),
-				);
-				let launched = 0;
+				// Cancel any active prepared run whose inputs were just invalidated by this mutation.
+				for (const { entry: [id], stale } of checked) {
+					if (!stale) continue;
+					const runningId = activePreparedRuns.get(id);
+					if (runningId) {
+						activePreparedRuns.delete(id);
+						void releaseRun(runningId);
+					}
+				}
+				const slotBudget = Math.min(PREPARED_OPERATION_POLICY.maxSlotsPerMutation, Math.max(1, settings.maxConcurrentActions ?? 1));
 				for (const {
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
-					if (!stale || closed || launched >= slotBudget) continue;
+					if (!stale || closed || activePreparedRuns.size >= slotBudget || activePreparedRuns.has(id)) continue;
 					const tool = tools.find((t) => t.name === key.tool);
 					if (!tool) continue;
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 					const definition = permission && actionSemantics.definition(permission);
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
-					launched++;
-					preparedUnadopted.add(id);
 					const epoch = definition.epoch + ":operation:" + binding.backend;
 					const op = buildActionKey({
 						...permission,
@@ -1408,14 +1432,18 @@ function assembleAgentExecutionHost(
 					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 					const run = measured(call, () => local.speculate(call));
 					unreleased.add(run.runID);
+					activePreparedRuns.set(id, run.runID);
+					pendingPreparedAdoption.add(id);
 					void pending
 						.track(
 							run.completion.then(
 								(completion) => {
+									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
 									if (completion.status !== "completed" && !closed) forgetRemembered(id);
 									return releaseRun(run.runID);
 								},
 								() => {
+									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
 									if (!closed) forgetRemembered(id);
 									return releaseRun(run.runID);
 								},
@@ -1494,7 +1522,10 @@ function assembleAgentExecutionHost(
 		if (!cmd) return undefined;
 		const clauses = new Set<string>();
 		for (const raw of cmd.split(/&&|\|\||[;|\n]/)) {
-			const clause = raw.replace(/^[(\s]+|[)\s]+$/g, "").replace(/\s+/g, " ");
+			const clause = raw
+				.replace(/(?:^|\s)(?:\d*>>?|\d*<&|\d*>&|&>>?)\s*(?:&\d+|\S+)/g, "")
+				.replace(/^[(\s]+|[)\s]+$/g, "")
+				.replace(/\s+/g, " ");
 			if (clause && clause !== "cd" && !clause.startsWith("cd ")) clauses.add(clause);
 		}
 		return clauses.size ? clauses : undefined;

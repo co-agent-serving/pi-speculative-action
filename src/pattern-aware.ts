@@ -2,7 +2,6 @@ import { statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
 import {
 	DEFAULT_SPECULATIVE_CONFIG,
@@ -731,7 +730,7 @@ export async function acquirePatternAwareStore(
 	};
 }
 
-/** Project bounded path/location facts from the tool's displayed result. */
+/** Project bounded workspace-relative path/location facts from the tool's displayed result. */
 export function projectPatternAwareObservation(
 	output: unknown,
 	source: readonly string[] | { tool: string; input: Readonly<Record<string, unknown>>; failed?: boolean } = [],
@@ -746,7 +745,6 @@ export function projectPatternAwareObservation(
 	const locations = new Map<string, OutputLocation>();
 	let truncated = false;
 	let report = false;
-	let errorClass: string | undefined;
 
 	const add = (name: string, line?: number) => {
 		if (!name || name.length > maxValueCharacters || /[\x00-\x1f\x7f]/.test(name)) return;
@@ -756,7 +754,7 @@ export function projectPatternAwareObservation(
 		}
 		paths.add(name);
 		if (line === undefined || !isSafeCount(line, 1)) return;
-		const key = JSON.stringify([name, line]);
+		const key = `${name}:${line}`;
 		if (locations.size < maxValueItems) locations.set(key, { path: name, line });
 		else if (!locations.has(key)) truncated = true;
 	};
@@ -766,71 +764,43 @@ export function projectPatternAwareObservation(
 		report = !!blocks && !!resourceRoot && ["grep", "find", "ls", "bash"].includes(tool);
 		if (report) {
 			const details = asRecord(structured);
-			truncated = !!(
+			truncated = Boolean(
 				asRecord(details?.truncation)?.truncated ||
-				details?.matchLimitReached ||
-				details?.entryLimitReached ||
-				details?.resultLimitReached ||
-				details?.linesTruncated
+					details?.matchLimitReached ||
+					details?.entryLimitReached ||
+					details?.resultLimitReached ||
+					details?.linesTruncated,
 			);
 			const root = path.resolve(resourceRoot!);
 			const base = path.resolve(root, tool !== "bash" && typeof input.path === "string" ? input.path : ".");
-			let grepBaseIsFile: boolean | undefined;
+			let baseIsFile: boolean | undefined;
 			let remaining = maxValueCharacters;
 			for (const block of blocks!.slice(0, maxValueItems)) {
 				if (block?.type !== "text" || typeof block.text !== "string") continue;
-				let text = block.text.slice(0, remaining);
-				if (text.length < block.text.length) {
-					truncated = true;
-					if (block.text[text.length] !== "\n") text = text.slice(0, Math.max(0, text.lastIndexOf("\n")));
-				}
-				remaining -= Math.min(remaining, block.text.length);
+				const text = block.text.slice(0, remaining);
+				if (text.length < block.text.length) truncated = true;
+				remaining -= text.length;
 				for (const raw of text.split(/\r?\n/)) {
-					const clean = raw.replace(/\x1b\[[0-9;]*m/g, "");
-					const row = tool === "bash" ? clean.trim() : clean;
-					if (failed) errorClass ??= /\b([A-Z]\w*Error|TS\d+|ENOENT|EACCES)\b/.exec(row)?.[1];
+					const row = raw.trim();
+					if (!row) continue;
 					let name: string | undefined;
 					let line: number | undefined;
 					if (tool === "grep" || tool === "bash") {
-						const match = tool === "grep" ? /^(.+?):([1-9]\d*):(?:\s|$)/.exec(row) : diagnosticLocation(row);
+						const match =
+							/^(.+?):([1-9]\d*)(?::\d+)?(?::|\s|$)/.exec(row) ??
+							/^File "([^"]+)", line ([1-9]\d*)/.exec(row);
 						if (match) {
 							name = match[1];
 							line = Number(match[2]);
 						}
-					} else if (
-						!failed &&
-						row &&
-						row !== "(empty directory)" &&
-						row !== "No files found matching pattern" &&
-						!/^\[.*(?:limit reached|truncated).*\]$/i.test(row)
-					)
+					} else if (!failed && !/^[([]/.test(row)) {
 						name = row;
-					if (!name) continue;
-					if (name.startsWith("file:///")) {
-						try {
-							name = fileURLToPath(name);
-						} catch {
-							continue;
-						}
 					}
-					if (
-						/^(?:~|\\\\|\/\/)/.test(name) ||
-						(/^[a-z][\w+.-]*:/i.test(name) && !(path.sep === "\\" && /^[a-z]:[\\/]/i.test(name))) ||
-						(path.sep === "/" && name.includes("\\"))
-					)
-						continue;
+					if (!name || /^(?:~|\\\\|\/\/)/.test(name) || (path.sep === "/" && name.includes("\\"))) continue;
 					let target = path.resolve(base, name);
-					if (
-						tool === "grep" &&
-						name === path.basename(base) &&
-						relativeFilesystemPath(root, base) !== undefined
-					) {
-						try {
-							grepBaseIsFile ??= statSync(base, { throwIfNoEntry: false })?.isFile() ?? false;
-						} catch {
-							continue;
-						}
-						if (grepBaseIsFile) target = base;
+					if (tool === "grep" && name === path.basename(base) && relativeFilesystemPath(root, base) !== undefined) {
+						baseIsFile ??= statSync(base, { throwIfNoEntry: false })?.isFile() ?? false;
+						if (baseIsFile) target = base;
 					}
 					const relative = relativeFilesystemPath(root, target);
 					if (relative) add(slash(relative), line);
@@ -849,23 +819,12 @@ export function projectPatternAwareObservation(
 	const count = locations.size || paths.size;
 	return {
 		...(structured !== undefined ? { output: structured } : {}),
-		...(errorClass ? { errorClass } : {}),
 		...(paths.size ? { outputPaths: [...paths] } : {}),
 		...(locations.size ? { outputLocations: [...locations.values()] } : {}),
 		...(report
 			? { cardinality: truncated ? "truncated" : count === 0 ? "empty" : count === 1 ? "singleton" : "few" }
 			: {}),
 	};
-}
-
-function diagnosticLocation(row: string) {
-	const python = /^File "([^"]+)", line ([1-9]\d*)/.exec(row);
-	if (python) return python;
-	const frame = row.replace(/^at\s+(?:.* \((?=.+\)$)|(?:async )?)|^(?:-->|❯)\s*/, "");
-	return (
-		/^(.+?\.[\w+-]+):([1-9]\d*)(?::\d+)?(?=[:)\s]|$)/.exec(frame) ??
-		/^(.+?\.[\w+-]+)\(([1-9]\d*),\d+\):/.exec(frame)
-	);
 }
 
 function normalizeResourcePath(value: string, resourceRoot?: string): string {
