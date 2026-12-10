@@ -2,7 +2,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
@@ -31,7 +30,7 @@ import {
 } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
-import { containsFilesystemPath, digestObject, filesystemPathKey, hasErrorCode, sha256Digest, sha256DigestAsync } from "./primitives.ts";
+import { containsFilesystemPath, digestObject, filesystemPathKey, hasErrorCode, sha256Digest, sha256DigestAsync, speculativeTempDir } from "./primitives.ts";
 import { subcomputeTiming, TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
 import type { ObservedProcessPath, ExecutionObservation } from "./execution-observer.ts";
 /** A host-owned deterministic transform. The key identifies all options and input() supplies verified bytes. */
@@ -404,7 +403,7 @@ export class SubcomputeService {
 		let address: string;
 		if (process.platform === "win32") address = "\\\\.\\pipe\\pi-subcompute-" + id;
 		else {
-			this.directory = await mkdtemp(path.join(os.tmpdir(), "pi-step-"));
+			this.directory = await mkdtemp(path.join(speculativeTempDir(), "pi-step-"));
 			await chmod(this.directory, 0o700);
 			address = path.join(this.directory, "socket");
 		}

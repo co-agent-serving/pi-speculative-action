@@ -20,7 +20,6 @@ import { SourceRequestSuppressed, type SpeculativeActionSettings } from "./settl
 import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
 const PATTERN_SOURCE_POLICY = Object.freeze({
-	decisionFeedbackRetentionTurns: 4,
 	maxPeerSignaturesPerTurn: 2,
 	peerPathPriorProbability: 0.5,
 	predictionIdHashLength: 16,
@@ -67,10 +66,6 @@ export function createPatternPlanSource({
 	const turnIndex = new WeakMap<GeneratorTurn, number>();
 	const emittedForDecision = new Map<number, Set<string>>();
 	const peerSignaturesByTurn = new WeakMap<GeneratorTurn, Set<string>>();
-	const beamByDecision = new Map<
-		string,
-		{ decision: number; issued: number; settled: number; hit: boolean; missed: boolean; lastMiss?: Parameters<PatternAwareStore["settled"]>[1] }
-	>();
 	let analysisTail: Promise<void> = Promise.resolve();
 	const sourceSettings = (settings: SpeculativeActionSettings): PatternAwareSettings => {
 		const pattern = patternAwareSettings(settings.sourceConfig?.patternAware);
@@ -188,7 +183,6 @@ export function createPatternPlanSource({
 	) => {
 		const baseSeq = turnIndex.get(turn) ?? turnCounter;
 		const foreground = candidates.filter((c) => {
-			if (c.background) return false;
 			const targetDecision = baseSeq + c.horizon;
 			let emitted = emittedForDecision.get(targetDecision);
 			if (!emitted) emittedForDecision.set(targetDecision, (emitted = new Set()));
@@ -199,17 +193,8 @@ export function createPatternPlanSource({
 			return true;
 		});
 		if (!foreground.length) return;
-		// Aggregate multi-variant beam feedback per (patternID, targetDecision) so siblings,
-		// peer predictions, or turn_k:after + turn_{k+1} root penalize a pattern at most once per decision.
-		const beamFor = (support: string, decision: number) => {
-			const key = `${support}\0${decision}`;
-			let state = beamByDecision.get(key);
-			if (!state) beamByDecision.set(key, (state = { decision, issued: 0, settled: 0, hit: false, missed: false }));
-			return state;
-		};
 		await Promise.all(
 			foreground.map(async (c) => {
-				const targetDecision = baseSeq + c.horizon;
 				const id = patternPredictionID(c.actionIdentity, group);
 				const issued = await turn.issue(
 					{
@@ -218,36 +203,10 @@ export function createPatternPlanSource({
 						id,
 						source: "pattern_aware",
 						onIssued: () => {
-							for (const support of c.supportingPatternIDs) {
-								const state = beamFor(support, targetDecision);
-								if (state.issued++ === 0) store.issued(support);
-							}
+							for (const support of c.supportingPatternIDs) store.issued(support);
 						},
 						onFeedback: (settlement, served) => {
-							const hit =
-								served === true ||
-								(settlement.observation === "observed" && settlement.match.matched);
-							for (const support of c.supportingPatternIDs) {
-								const state = beamByDecision.get(`${support}\0${targetDecision}`);
-								if (!state) {
-									store.settled(support, settlement, served);
-									continue;
-								}
-								state.settled++;
-								if (settlement.observation === "unobserved") {
-									if (!state.hit && !state.missed) store.settled(support, settlement, served);
-								} else if (hit) {
-									state.hit = true;
-									store.settled(support, settlement, served);
-								} else {
-									state.lastMiss = settlement;
-								}
-								if (state.settled >= state.issued && !state.hit && !state.missed && state.lastMiss) {
-									state.missed = true;
-									store.settled(support, state.lastMiss, false);
-									state.lastMiss = undefined;
-								}
-							}
+							for (const support of c.supportingPatternIDs) store.settled(support, settlement, served);
 						},
 					},
 					{ after },
@@ -290,19 +249,17 @@ export function createPatternPlanSource({
 			const seq = ++turnCounter;
 			turnIndex.set(turn, seq);
 			for (const d of emittedForDecision.keys()) if (d < seq) emittedForDecision.delete(d);
-			for (const [k, v] of beamByDecision)
-				if (v.decision < seq - PATTERN_SOURCE_POLICY.decisionFeedbackRetentionTurns) beamByDecision.delete(k);
 			const policy = sourceSettings(turn.settings);
 			if (!turn.settings.enabled || !policy.enabled) return;
 			await turn.request("pattern_aware", "proposal", turn.signal, async () => {
 				const store = await predictionStore(policy, turn.signal);
 				if (!store) return 0;
 				const candidates = await store.predict(sessionID, turn.data.schemaHashes, policy, turn.data.patternIdentities);
-				if (!candidates.some((candidate) => !candidate.background))
+				if (!candidates.length)
 					throw new SourceRequestSuppressed({ stage: "source",
 						code: store.patternCount ? "no_foreground_match" : "pattern_pool_empty" });
 				await emit(turn, store, candidates, "pattern:" + turn.startInput.turnID);
-				return candidates.filter((c) => !c.background).length;
+				return candidates.length;
 			});
 		},
 		async peers(turn, source, calls: readonly CompletedCall[]) {
@@ -441,7 +398,6 @@ export function createPatternPlanSource({
 				openedStore = undefined;
 				turns.clear();
 				emittedForDecision.clear();
-				beamByDecision.clear();
 				await Promise.allSettled(leases.map(async (lease) => (await lease).release()));
 			}),
 	};

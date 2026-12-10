@@ -58,7 +58,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		draftBoundary: "auto",
 		forkEnabled: true,
 		forkActionEnabled: true,
-		forkActionMinConfidence: 0.5,
+		forkActionMinConfidence: 0,
 		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
 		forkTemperature: 0,
 		forkMaxAttempts: 8,
@@ -93,7 +93,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	},
 	processReuse: {
 		maxObservedInputs: 8192,
-		maxTraceRecords: 262144,
+		maxTraceRecords: 1048576,
 		invocationPathBytes: 8192,
 		startupTimeoutMs: 10000,
 		terminateGraceMs: 1000,

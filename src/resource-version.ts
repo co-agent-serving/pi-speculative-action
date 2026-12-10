@@ -2118,6 +2118,7 @@ type ResourceEvent = {
 };
 type ResourceWatcher = Pick<FSWatcher, "close"> & {
 	readonly settle?: () => Promise<void>;
+	readonly busy?: () => boolean;
 };
 const WATCH_SCAN_YIELD_INTERVAL = 64;
 /** Linux's recursive Node watcher performs ordinary stat/readdir calls. Install
@@ -2230,6 +2231,7 @@ async function watchReadonlyFilesystem(
 		await refresh();
 		return {
 			close,
+			busy: () => Boolean(pending || (!stopped && dirty.size)),
 			settle: async () => {
 				do {
 					await refresh();
@@ -2386,6 +2388,23 @@ export class ResourceVersionManager {
 	/** Notification cursor for preparation; empty observations cannot validate or seal any resource. */
 	observeChanges(): Promise<ResourceVersionToken> {
 		return this.captureToken([]);
+	}
+	/** Non-blocking notification cursor when the watcher is already active and settled. */
+	tryObserveChanges(): ResourceVersionToken | undefined {
+		if (this.status !== "watching" || this.watcher?.busy?.()) return undefined;
+		const observations = new ResourceObservations(this.persistentInputs?.memory);
+		this.references++;
+		const release = releaseOnce(() => this.releaseCapture(observations));
+		return {
+			root: this.root,
+			physicalRoot: this.root,
+			observations,
+			epoch: this.epoch,
+			watching: true,
+			preciseContent: Object.freeze([]),
+			manager: this,
+			release,
+		};
 	}
 	/** Keep discovery alive between independently rejected or released input records. */
 	acquire(): () => void | Promise<void> {
@@ -3416,6 +3435,9 @@ export async function captureResourceVersion(
 /** Shared notification cursor for preparation only; it cannot validate or seal an action's inputs. */
 export function observeResourceChanges(root: string): Promise<ResourceVersionToken> {
 	return resourceManager(root).observeChanges();
+}
+export function tryObserveResourceChanges(root: string): ResourceVersionToken | undefined {
+	return managers.get(path.resolve(root))?.tryObserveChanges();
 }
 function resourceManager(root: string, persistence?: ResourceInputPersistence): ResourceVersionManager {
 	const normalized = path.resolve(root);

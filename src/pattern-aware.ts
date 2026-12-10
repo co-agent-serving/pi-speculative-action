@@ -111,12 +111,6 @@ export type PatternAwareStoreLease = {
 	readonly release: () => Promise<void>;
 };
 
-const PATTERN_FEEDBACK_POLICY = Object.freeze({
-	minDemoteSamples: 4,
-	minDemoteHitRate: 0.25,
-	minCandidateConfidence: 0.2,
-});
-
 export function patternAwareActionSemantics(
 	registry: ActionSemanticsRegistry,
 	cwd: string,
@@ -578,9 +572,6 @@ export class PatternAwareStore {
 				const samples = rule.hits + rule.misses;
 				const adoption = samples > 0 ? (rule.hits + 1) / (samples + 2) : 1;
 				const confidence = pathProbability * empirical * adoption;
-				if (confidence < PATTERN_FEEDBACK_POLICY.minCandidateConfidence) continue;
-				const background =
-					samples >= PATTERN_FEEDBACK_POLICY.minDemoteSamples && adoption < PATTERN_FEEDBACK_POLICY.minDemoteHitRate;
 
 				const inputs: Record<string, unknown>[] = [];
 				if (rule.kind === "exact") {
@@ -616,7 +607,6 @@ export class PatternAwareStore {
 						adoptionProbability: adoption,
 						confidence,
 						...(horizon === 0 ? { immediateConfidence: confidence } : {}),
-						...(background ? { background: true } : {}),
 						...(rule.inputCoverage ? { inputCoverage: true } : {}),
 						continuation: {
 							history: history.slice(-maxLen),

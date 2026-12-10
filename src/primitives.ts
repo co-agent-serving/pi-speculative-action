@@ -1,11 +1,22 @@
 import type { ExecFileOptions } from "node:child_process";
 import { execFile } from "node:child_process";
 import { hash, webcrypto } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, mkdirSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify, types } from "node:util";
 import { speculativeConfig } from "./config-schema.ts";
+let runtimeTempDir: string | undefined;
+/** Isolated temp root so internal sandbox/cache directories do not mutate /tmp mtime. */
+export function speculativeTempDir(): string {
+	if (!runtimeTempDir) {
+		const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+		runtimeTempDir = path.join(os.tmpdir(), `pi-speculative-runtime-${uid}`);
+		mkdirSync(runtimeTempDir, { recursive: true, mode: 0o700 });
+	}
+	return runtimeTempDir;
+}
 export function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }

@@ -47,6 +47,7 @@ import {
 	resourceBudgetError,
 	resolveHostExecutable,
 	slash,
+	speculativeTempDir,
 } from "./primitives.ts";
 import {
 	createSerializablePreparationBinding,
@@ -595,7 +596,7 @@ async function prepareGrepEngine() {
 		speculativeConfig().processReuse.privateFileBytes,
 		true,
 	);
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-captured-search-"));
+	const root = await fs.mkdtemp(path.join(speculativeTempDir(), "pi-captured-search-"));
 	const executable = path.join(root, name);
 	const probeRoot = path.join(root, "qualification");
 	const pendingCleanup = new PendingTasks();

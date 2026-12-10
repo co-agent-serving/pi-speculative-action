@@ -32,7 +32,6 @@ import {
 	utimes,
 	writeFile,
 } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { PI_ACTION_SEMANTICS } from "./action-semantics.ts";
 import type {
@@ -117,6 +116,7 @@ import {
 	relativeFilesystemPath,
 	sha256Digest,
 	slash,
+	speculativeTempDir,
 } from "./primitives.ts";
 import { nativeFilesystem } from "./process-startup.mjs";
 import type { DynamicDependency } from "./provenance-certificate.ts";
@@ -1892,7 +1892,7 @@ export class WorkspaceSandboxService {
 		for (const pool of this.contents) if (pool.closed) this.contents.delete(pool);
 		const { store } = await (this.storage ??= this.store
 			? Promise.resolve({ store: this.store })
-			: mkdtemp(path.join(os.tmpdir(), "pi-workspace-content-")).then((ownedRoot) => ({
+			: mkdtemp(path.join(speculativeTempDir(), "pi-workspace-content-")).then((ownedRoot) => ({
 					store: new ProvenanceCertificateStore(ownedRoot),
 					ownedRoot,
 				})));
@@ -2630,7 +2630,7 @@ export class WorkspaceSandboxService {
 		if (!baseline.atimeShield) {
 			baseline.atimeShield = (async () => {
 				if (!LINUX_O_NOATIME) return undefined;
-				const shieldRoot = await mkdtemp(path.join(os.tmpdir(), "pi-workspace-shield-"));
+				const shieldRoot = await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-shield-"));
 				try {
 					const built = await prepareLiveOverlayAtimeShield(
 						sourceRoot,
@@ -2692,7 +2692,7 @@ export class WorkspaceSandboxService {
 		native: boolean,
 		signal?: AbortSignal,
 	) {
-		const root = leases.adopt(await mkdtemp(path.join(os.tmpdir(), "pi-workspace-")), (dir) => removeOwnedTree(dir));
+		const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) => removeOwnedTree(dir));
 		const processRoot = path.join(root, "process");
 		await mkdir(processRoot);
 		let atimeShield: { readonly root: string; readonly paths: ReadonlySet<string> } | undefined;
@@ -3915,7 +3915,7 @@ export class WorkspaceSandboxService {
 				if (claimed || (!nextDirectories && reuseWatcher && activeBaseline))
 					setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
 			} else {
-				const root = leases.adopt(await mkdtemp(path.join(os.tmpdir(), "pi-workspace-")), (dir) =>
+				const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) =>
 					removeOwnedTree(dir),
 				);
 				processRoot = path.join(root, "process");

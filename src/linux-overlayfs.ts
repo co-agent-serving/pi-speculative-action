@@ -17,6 +17,7 @@ import {
 	errorMessage,
 	execHostText,
 	resolveHostExecutable,
+	speculativeTempDir,
 } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 const OVERLAY_OPTIONS_EPOCH = "fuse-overlayfs-hardlinks-cow";
@@ -177,7 +178,7 @@ export async function mountLinuxOverlayfs(input: {
 	});
 }
 async function probeLinuxOverlayfs(resolved: ResolvedOverlayfs): Promise<LinuxOverlayfsCapability> {
-	const probeRoot = await mkdtemp(path.join(os.tmpdir(), "pi-fuse-overlayfs-probe-"));
+	const probeRoot = await mkdtemp(path.join(speculativeTempDir(), "pi-fuse-overlayfs-probe-"));
 	const lowerRoot = path.join(probeRoot, "lower");
 	const privateRoot = path.join(probeRoot, "private");
 	const marker = randomUUID();

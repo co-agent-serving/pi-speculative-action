@@ -1107,6 +1107,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						signal.throwIfAborted();
 						if ([...seen].some((entry) => entry.joinAborted))
 							return { status: "rejected", reason: "preparation_incomplete" };
+						const failedExact = [...seen].find(
+							(entry) =>
+								entry.parent === base &&
+								entry.key?.key === key.key &&
+								entry.work.execution.status === "failed",
+						);
+						if (failedExact && failedExact.work.execution.status === "failed")
+							return { status: "rejected", reason: failedExact.work.execution.cause.code };
 					}
 					if (!base) {
 						waitingKey = key.key;

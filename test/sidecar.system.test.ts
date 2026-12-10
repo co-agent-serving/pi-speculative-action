@@ -105,7 +105,12 @@ test.each(["valid", "low confidence", "HTTP failure"])(
 			else response.end(forkReply("notes.txt", mode === "low confidence" ? 0.1 : 0.95));
 		});
 		vi.stubEnv("PI_TEST_SIDECAR_TOKEN", "test-only-token");
-		const settings = { ...defaults, endpoint: http.endpoint, apiKeyEnv: "PI_TEST_SIDECAR_TOKEN" };
+		const settings = {
+			...defaults,
+			endpoint: http.endpoint,
+			apiKeyEnv: "PI_TEST_SIDECAR_TOKEN",
+			...(mode === "low confidence" ? { forkActionMinConfidence: 0.5 } : {}),
+		};
 		await using coordinator = disposable(new SelfSpeculationCoordinator({
 			settings: () => settings,
 			requestID: () => "actor-request",

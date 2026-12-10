@@ -11,7 +11,6 @@ import {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
 import { actionKeyMatch, buildActionKey, PI_ACTION_SEMANTICS } from "./action-semantics.ts";
@@ -43,8 +42,8 @@ import type { PatternAwareSettings, PatternAwareStore } from "./pattern-aware.ts
 import { patternAwareSettings } from "./pattern-aware.ts";
 import { createPatternPlanSource } from "./pattern-plan-source.ts";
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
-import { asRecord, immutableSnapshot, isImmutableSnapshot, stableValueHash } from "./primitives.ts";
-import { observeResourceChanges } from "./resource-version.ts";
+import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
+import { observeResourceChanges, tryObserveResourceChanges } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import type {
 	ActualToolCall,
@@ -432,7 +431,7 @@ export function createAgentExecutionHost(
 	const config = options.configuration ?? new SpeculativeConfiguration(options.config);
 	const ownsStore = !options.provenanceStore;
 	const ownsRoot = ownsStore && !config.current.storage.root;
-	const storeRoot = options.provenanceStore?.root ?? config.current.storage.root ?? path.join(os.tmpdir(), "pi-host-reuse-" + randomUUID());
+	const storeRoot = options.provenanceStore?.root ?? config.current.storage.root ?? path.join(speculativeTempDir(), "pi-host-reuse-" + randomUUID());
 	const store = options.executionSession
 		? undefined
 		: options.provenanceStore ?? withSpeculativeConfig(config, () => new ProvenanceCertificateStore(storeRoot));
@@ -1555,7 +1554,7 @@ function assembleAgentExecutionHost(
 				if (isUnboundedActor) activeActorUnbounded++;
 				const preActorCursor =
 					isUnboundedActor && local?.hasRunningExclusive()
-						? await observeResourceChanges(options.cwd).catch(() => undefined)
+						? tryObserveResourceChanges(options.cwd)
 						: undefined;
 				let result: Awaited<ReturnType<typeof session.execute>>;
 				try {
@@ -1574,6 +1573,8 @@ function assembleAgentExecutionHost(
 							mutated = true;
 							local?.evictExclusiveBefore(issued, false);
 						}
+					} else if (isUnboundedActor && local?.hasRunningExclusive()) {
+						local.evictExclusiveBefore(issued, true);
 					}
 					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
 				}

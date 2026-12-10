@@ -125,6 +125,7 @@ import {
 	resolveHostExecutable,
 	sha256Digest,
 	slash,
+	speculativeTempDir,
 	stableEqual,
 } from "./primitives.ts";
 import type {
@@ -1935,7 +1936,7 @@ export class LinuxProcessReuseBackend {
 		]);
 		if (!sandlockCheck.includes("Status:         OK"))
 			throw new Error("Sandlock kernel protections are unavailable");
-		const mountProbe = await mkdtemp(path.join(os.tmpdir(), "pi-process-view-probe-"));
+		const mountProbe = await mkdtemp(path.join(speculativeTempDir(), "pi-process-view-probe-"));
 		let executionContext: ProcessExecutionContext | undefined;
 		try {
 			const logicalRoot = path.join(mountProbe, "logical");
@@ -2413,6 +2414,11 @@ export class LinuxProcessReuseBackend {
 									async () => {
 										const liveReason = await probeLiveUnadoptable();
 										if (liveReason) return failRunningHandoff(liveReason), true;
+										const hostDelta = session.workspace.sourceChanges?.();
+										if (hostDelta && (hostDelta.uncertain || hostDelta.paths.length > 0)) {
+											const becameStale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
+											if (becameStale) return this.handoffs.complete(weakKey, work), true;
+										}
 										return false;
 									},
 								);
