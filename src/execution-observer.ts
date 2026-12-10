@@ -1003,7 +1003,7 @@ export async function observeExecution(
 			ordered.push(record);
 		}
 	}
-	ordered.sort((a, b) => a.order - b.order);
+	if (selected.size > 1) ordered.sort((a, b) => a.order - b.order);
 	const taints = new Set<ProvenanceTaint>(["clock", "random"]);
 	const diagnostics = new Set<string>();
 	let truncated = false;

@@ -1514,15 +1514,30 @@ function assembleAgentExecutionHost(
 			timeline = new TaskTimeline(performance.now());
 		}
 	};
-	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
-		const unbounded = keep.filter((target) => actionSemantics.effect(target) === "unbounded");
-		if (unbounded.length && activePreparedRuns.size) {
-			for (const [id, runningId] of [...activePreparedRuns]) {
-				activePreparedRuns.delete(id);
-				supersededPreparedRuns.add(runningId);
-				void releaseRun(runningId);
+	const commandClauses = (key: ActionKey): Set<string>[] => {
+		const raw = typeof key.input.command === "string" ? key.input.command : JSON.stringify(key.input);
+		const cwd = typeof key.input.cwd === "string" ? key.input.cwd : "";
+		return raw
+			.split(/(?:&&|\|\||[;\n|])+/)
+			.map((clause) => new Set(clause.replace(/['"`]/g, "").split(/\s+/).filter((t) => t && t !== cwd)))
+			.filter((tokens) => tokens.size > 0);
+	};
+	const primaryClauseOverlap = (candidate: ActionKey, targets: readonly ActionKey[]): number => {
+		const candClauses = commandClauses(candidate);
+		if (!candClauses.length) return 0;
+		const primary = candClauses.reduce((a, b) => (b.size > a.size ? b : a));
+		let best = 0;
+		for (const target of targets) {
+			if (candidate.tool !== target.tool) continue;
+			for (const clause of commandClauses(target)) {
+				const [smaller, larger] = primary.size <= clause.size ? [primary, clause] : [clause, primary];
+				if (smaller.size > best && [...smaller].every((tok) => larger.has(tok))) best = smaller.size;
 			}
 		}
+		return best;
+	};
+	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
+		const unbounded = keep.filter((target) => actionSemantics.effect(target) === "unbounded");
 		const allMatched =
 			!unbounded.length ||
 			unbounded.every((target) =>
@@ -1530,7 +1545,19 @@ function assembleAgentExecutionHost(
 					(p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target),
 				),
 			);
-		let retainedUnmatched = allMatched ? 0 : 1;
+		for (const [id, runningId] of unbounded.length ? [...activePreparedRuns] : []) {
+			const row = remembered.get(id);
+			if (
+				row &&
+				(unbounded.some((target) => actionKeyMatch(row.key, target)) ||
+					(!allMatched && primaryClauseOverlap(row.key, unbounded) > 0))
+			)
+				continue;
+			activePreparedRuns.delete(id);
+			supersededPreparedRuns.add(runningId);
+			void releaseRun(runningId);
+		}
+		const unmatched: { id: string; score: number }[] = [];
 		for (const [id, p] of predictions.entries()) {
 			if (
 				p.state.kind !== "running" ||
@@ -1542,12 +1569,13 @@ function assembleAgentExecutionHost(
 				keep.some((target) => actionKeyMatch(p.key, target))
 			)
 				continue;
-			if (retainedUnmatched > 0) {
-				retainedUnmatched--;
-				continue;
-			}
-			void releaseRun(id);
+			unmatched.push({ id, score: allMatched ? 0 : primaryClauseOverlap(p.key, unbounded) });
 		}
+		const retained = unmatched.reduce<{ id: string; score: number } | undefined>(
+			(best, item) => (item.score > (best?.score ?? 0) ? item : best),
+			undefined,
+		);
+		for (const { id } of unmatched) if (id !== retained?.id) void releaseRun(id);
 	};
 	return {
 		sessionID,

@@ -1634,12 +1634,12 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	maxSettledBaselineBytes: 128 * 1024 * 1024,
 	maxSettledFileBytes: 16 * 1024 * 1024,
 	maxSettledBaselineEntries: 16384,
-	maxStagedLiveOverlays: 2,
+	maxStagedLiveOverlays: 3,
 	atimeShieldMaxFiles: 64,
 	atimeShieldMaxTotalBytes: 4 * 1024 * 1024,
 	atimeShieldMaxFileBytes: 1024 * 1024,
 	abortCheckIntervalMask: 63,
-	syncYieldIntervalMask: 127,
+	syncYieldIntervalMask: 1023,
 	syncMaterializeDirectMaxBytes: 524288,
 	syncMaterializeAsyncChunkMaxBytes: 65536,
 });
@@ -2501,6 +2501,11 @@ export class WorkspaceSandboxService {
 						for (const change of changes)
 							if (!change.validationOnly && (change.kind !== "directory" || !change.after))
 								inputs.set(change.target, change.kind === "directory" ? null : (change.after ?? null));
+					const mutatedRoots = new Set(changes.filter((c) => !c.validationOnly).map((c) => c.root));
+					if (mutatedRoots.size && process.platform === "linux" && !this.lifetime.sealed)
+						setImmediate(() => {
+							for (const root of mutatedRoots) this.prewarm(root);
+						});
 					return execution.output;
 				},
 				view,
@@ -2684,7 +2689,6 @@ export class WorkspaceSandboxService {
 		overlayOpts: LinuxOverlayfsOptions,
 		leases: LeaseScope,
 		native: boolean,
-		allowUpper: boolean,
 		signal?: AbortSignal,
 	) {
 		const root = leases.adopt(await mkdtemp(path.join(os.tmpdir(), "pi-workspace-")), (dir) => removeOwnedTree(dir));
@@ -2740,7 +2744,7 @@ export class WorkspaceSandboxService {
 			signal,
 			atimeShield?.root,
 		);
-		if ((!allowUpper && preseeded?.hasUpper) || signal?.aborted) return undefined;
+		if (signal?.aborted) return undefined;
 		const rootSource = await lstat(sourceRoot, { bigint: true });
 		const metadata = await preserveLiveOverlayMetadata(
 			sourceRoot,
@@ -2796,89 +2800,92 @@ export class WorkspaceSandboxService {
 			return;
 		const ready = this.stagedOverlays.get(watchKey)?.length ?? 0;
 		const active = this.stagingInFlight.get(watchKey) ?? 0;
-		if (ready + active >= WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays) return;
+		const needed = WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays - ready - active;
+		if (needed <= 0) return;
 		let controller = this.stagingControllers.get(watchKey);
 		if (!controller || controller.signal.aborted) {
 			controller = new AbortController();
 			this.stagingControllers.set(watchKey, controller);
 		}
 		const signal = controller.signal;
-		this.stagingInFlight.set(watchKey, active + 1);
-		const task = (async () => {
-			const stagedLeases = new LeaseScope();
-			let stored = false;
-			try {
-				if (signal.aborted || this.lifetime.sealed || this.sourceBaselines.get(watchKey) !== cachedBaseline) return;
-				const versions = this.getWatcher(sourceRoot);
-				if (cachedBaseline.baselineCursor?.manager !== versions) return;
-				const priorDelta = versions.changesSince(cachedBaseline.baselineCursor);
-				if (priorDelta.uncertain || priorDelta.paths.length > 0) {
-					this.invalidateStagedOverlays(watchKey);
-					if (!this.baselineWarmups.has(watchKey))
-						this.trackBackground(
-							this.warmLiveOverlayBaseline(sourceRoot, undefined, true).then(() => {
-								if (this.sourceBaselines.get(watchKey) !== cachedBaseline && !this.lifetime.sealed)
-									setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
-							}),
-						);
-					return;
-				}
-				const cursor = await versions.observeChanges();
-				stagedLeases.adopt(cursor, (item) => item.release());
-				if (!cursor.watching || signal.aborted || this.lifetime.sealed) return;
-				const mounted = await this.mountFastLiveOverlay(
-					sourceRoot,
-					{
-						captured: cachedBaseline.captured,
-						original: cachedBaseline.original,
-						liveOverlayCache: cachedBaseline.liveOverlayCache!,
+		const launchCount = cachedBaseline.atimeShield ? needed : 1;
+		for (let slot = 0; slot < launchCount; slot++) {
+			this.stagingInFlight.set(watchKey, (this.stagingInFlight.get(watchKey) ?? 0) + 1);
+			const task = (async () => {
+				const stagedLeases = new LeaseScope();
+				let stored = false;
+				try {
+					if (signal.aborted || this.lifetime.sealed || this.sourceBaselines.get(watchKey) !== cachedBaseline) return;
+					const versions = this.getWatcher(sourceRoot);
+					if (cachedBaseline.baselineCursor?.manager !== versions) return;
+					const priorDelta = versions.changesSince(cachedBaseline.baselineCursor);
+					if (priorDelta.uncertain || priorDelta.paths.length > 0) {
+						this.invalidateStagedOverlays(watchKey);
+						if (!this.baselineWarmups.has(watchKey))
+							this.trackBackground(
+								this.warmLiveOverlayBaseline(sourceRoot, undefined, true).then(() => {
+									if (this.sourceBaselines.get(watchKey) !== cachedBaseline && !this.lifetime.sealed)
+										setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
+								}),
+							);
+						return;
+					}
+					const cursor = await versions.observeChanges();
+					stagedLeases.adopt(cursor, (item) => item.release());
+					if (!cursor.watching || signal.aborted || this.lifetime.sealed) return;
+					const mounted = await this.mountFastLiveOverlay(
+						sourceRoot,
+						{
+							captured: cachedBaseline.captured,
+							original: cachedBaseline.original,
+							liveOverlayCache: cachedBaseline.liveOverlayCache!,
+							baseline: cachedBaseline,
+						},
+						overlayOpts,
+						stagedLeases,
+						true,
+						signal,
+					);
+					const postDelta = versions.changesSince(cursor);
+					if (
+						!mounted ||
+						signal.aborted ||
+						this.lifetime.sealed ||
+						this.sourceBaselines.get(watchKey) !== cachedBaseline ||
+						postDelta.uncertain ||
+						postDelta.paths.length > 0
+					)
+						return;
+					let pool = this.stagedOverlays.get(watchKey);
+					if (!pool) this.stagedOverlays.set(watchKey, (pool = []));
+					if (pool.length >= WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays) return;
+					pool.push({
 						baseline: cachedBaseline,
-					},
-					overlayOpts,
-					stagedLeases,
-					true,
-					false,
-					signal,
-				);
-				const postDelta = versions.changesSince(cursor);
-				if (
-					!mounted ||
-					signal.aborted ||
-					this.lifetime.sealed ||
-					this.sourceBaselines.get(watchKey) !== cachedBaseline ||
-					postDelta.uncertain ||
-					postDelta.paths.length > 0
-				)
-					return;
-				let pool = this.stagedOverlays.get(watchKey);
-				if (!pool) this.stagedOverlays.set(watchKey, (pool = []));
-				if (pool.length >= WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays) return;
-				pool.push({
-					baseline: cachedBaseline,
-					versions,
-					cursor,
-					...mounted,
-					leases: stagedLeases,
-					close: () => stagedLeases.dispose(),
-				});
-				stored = true;
-			} catch {
-				// Best-effort background warmup; normal on-demand capture remains authoritative.
-			} finally {
-				if (!stored) await stagedLeases.dispose().catch(() => {});
-				const current = (this.stagingInFlight.get(watchKey) ?? 1) - 1;
-				if (current <= 0) this.stagingInFlight.delete(watchKey);
-				else this.stagingInFlight.set(watchKey, current);
-				if (
-					stored &&
-					!signal.aborted &&
-					!this.lifetime.sealed &&
-					(this.stagedOverlays.get(watchKey)?.length ?? 0) < WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays
-				)
-					setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
-			}
-		})();
-		this.trackBackground(task);
+						versions,
+						cursor,
+						...mounted,
+						leases: stagedLeases,
+						close: () => stagedLeases.dispose(),
+					});
+					stored = true;
+				} catch {
+					// Best-effort background warmup; normal on-demand capture remains authoritative.
+				} finally {
+					if (!stored) await stagedLeases.dispose().catch(() => {});
+					const current = (this.stagingInFlight.get(watchKey) ?? 1) - 1;
+					if (current <= 0) this.stagingInFlight.delete(watchKey);
+					else this.stagingInFlight.set(watchKey, current);
+					if (
+						stored &&
+						!signal.aborted &&
+						!this.lifetime.sealed &&
+						(this.stagedOverlays.get(watchKey)?.length ?? 0) < WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays
+					)
+						setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
+				}
+			})();
+			this.trackBackground(task);
+		}
 	}
 	private async claimStagedLiveOverlay(
 		sourceRoot: string,
@@ -3853,7 +3860,6 @@ export class WorkspaceSandboxService {
 						options,
 						fastLeases,
 						process.platform === "linux" && !!options.liveLower,
-						true,
 						options.signal,
 					);
 				} finally {

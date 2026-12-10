@@ -1090,8 +1090,15 @@ export class LinuxProcessReuseBackend {
 				if (recordedChildren.length && !request.signal?.aborted) {
 					const snapshotTrace = await trace.read();
 					finalTraceSource = { ...trace, read: () => Promise.resolve(snapshotTrace) };
+					const maxChildren = speculativeConfig().processReuse.maxProcesses;
+					const publishCandidates =
+						recordedChildren.length > maxChildren
+							? [...recordedChildren]
+									.sort((a, b) => b.clock.completedAt - b.clock.startedAt - (a.clock.completedAt - a.clock.startedAt))
+									.slice(0, maxChildren)
+							: recordedChildren;
 					await withActorReadView(async (view, cache) => {
-						for (const entry of recordedChildren) {
+						for (const entry of publishCandidates) {
 							if (request.signal?.aborted) break;
 							try {
 								const events = snapshotTrace.journal(entry.pid);
