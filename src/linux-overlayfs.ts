@@ -307,6 +307,7 @@ async function startLinuxOverlayfs(
 	const lowerDirs = [...extraLowerDirs, lowerRoot];
 	for (const value of [...lowerDirs, upperRoot, workRoot]) assertOverlayOptionPath(value);
 	await mapFilesystem([root, upperRoot, workRoot], (directory) => mkdir(directory, { recursive: true }));
+	if (extraLowerDirs.length) await Promise.all(extraLowerDirs.map((directory) => lstat(directory)));
 	const backing = await Promise.all([lowerRoot, upperRoot, workRoot].map((directory) => lstat(directory)));
 	if (!backing.every((directory) => directory.isDirectory() && directory.dev === backing[0]!.dev))
 		throw new Error("OverlayFS lower, upper, and work roots must share one backing filesystem");

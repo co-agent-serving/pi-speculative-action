@@ -568,8 +568,7 @@ export class PatternAwareStore {
 			const total = Math.max(1, this.contextTotals.get(ctxKey) ?? 0);
 
 			for (const rule of rules) {
-				const fastSingleStep =
-					rule.contextLength === 1 && (rule.kind === "output_path" || rule.occurrences * 2 >= total);
+				const fastSingleStep = rule.contextLength === 1 && rule.kind === "output_path";
 				const requiredOccurrences = fastSingleStep ? 1 : minOcc;
 				if (rule.occurrences < requiredOccurrences || visitedSet.has(rule.id)) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
@@ -577,7 +576,7 @@ export class PatternAwareStore {
 					continue;
 				const empirical = Math.min(1, rule.occurrences / total);
 				const samples = rule.hits + rule.misses;
-				const adoption = samples > 0 ? rule.hits / samples : 1;
+				const adoption = samples > 0 ? (rule.hits + 1) / (samples + 2) : 1;
 				const confidence = pathProbability * empirical * adoption;
 				if (confidence < PATTERN_FEEDBACK_POLICY.minCandidateConfidence) continue;
 				const background =

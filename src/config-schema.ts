@@ -250,8 +250,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		hotFraction: 0.8,
 		preparedOperations: 128,
 		preparedCommands: 16,
-		exclusiveJoinWaitBaseMs: 250,
-		exclusiveJoinWaitMaxMs: 0,
 		logCharacters: 120,
 		sourceFailureCharacters: 200,
 	},

@@ -1007,7 +1007,6 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			waiters.add(wake);
 			this.waiters.set(watchKey, waiters);
 		}
-		const acquireStartedAt = performance.now();
 		try {
 			while (!this.lifetime.sealed && !request.signal?.aborted) {
 				// One subscription spans the lookup; a change invalidates only this pass's negative evidence.
@@ -1072,41 +1071,14 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						},
 					};
 				}
-				// Each producer advances independently; apply empirical break-even check first, then known duration or configured ceiling.
-				const { exclusiveJoinWaitMaxMs } = speculativeConfig().runtime;
-				const elapsedMs = performance.now() - acquireStartedAt;
-				const nativeKnownMs = records.reduce((best, record) => Math.max(best, record.binding?.executionMs ?? 0), 0);
-				const specKnownMs = records.reduce(
-					(best, record) => Math.max(best, record.state.status === "completed" ? record.state.result.executionMs : 0),
-					0,
-				);
-				const knownMs = Math.max(nativeKnownMs, specKnownMs);
-				const budgetFor = (record: HandoffRecord) => {
-					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
-					if (
-						!producer &&
-						record.state.status === "running" &&
-						nativeKnownMs > 0 &&
-						specKnownMs > 0 &&
-						specKnownMs - headStartMs >= nativeKnownMs
-					)
-						return 0;
-					if (knownMs > 0) {
-						const bound = Math.round(knownMs);
-						return exclusiveJoinWaitMaxMs > 0 ? Math.min(exclusiveJoinWaitMaxMs, bound) : bound;
-					}
-					return exclusiveJoinWaitMaxMs > 0 ? exclusiveJoinWaitMaxMs : undefined;
-				};
+				// Each producer advances independently; join any compatible in-flight producer bounded only by caller signal.
 				const eligible =
 					request.join === false
 						? []
 						: records.filter((record) => {
 								if (producer && record.ownership === producer.ownership) return false;
 								if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
-								if (record.state.status !== "running" && (producer || !record.ownership.pendingWhole))
-									return false;
-								const budget = budgetFor(record);
-								return budget === undefined || elapsedMs < budget;
+								return record.state.status === "running" || (!producer && Boolean(record.ownership.pendingWhole));
 							});
 				if (!eligible.length) {
 					if (producer)
@@ -1121,9 +1093,6 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					eligible.map(async (record) => {
 						const running = record.state.status === "running";
 						const startedAt = performance.now();
-						const budget = budgetFor(record);
-						const remainingMs =
-							budget !== undefined ? Math.max(1, Math.round(budget - (startedAt - acquireStartedAt))) : undefined;
 						const ready = running
 							? (record.advance?.() ?? Promise.resolve(true)).then(
 									(advanced) => advanced && record.completion.then(() => true),
@@ -1132,8 +1101,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 									() => true,
 									() => true,
 								) ?? new Promise<never>(() => {}));
-						const advanced = await waitForCompletion(ready, stop, remainingMs);
-						if (advanced.status === "deadline") return;
+						const advanced = await waitForCompletion(ready, stop);
 						if (advanced.status === "completed" && !advanced.value) return;
 						waits.push({
 							handoff: record,

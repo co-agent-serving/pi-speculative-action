@@ -59,7 +59,6 @@ interface ResultCacheLimits {
 }
 const inputPartition = (resource: string, descendants = false) =>
 	`inputs:${descendants ? "tree" : "path"}:` + filesystemPathKey(resource);
-const OBSERVED_DURATION_CACHE_MAX_ENTRIES = 128;
 
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
 class CandidateStore<Entry extends CandidateStoreEntry> {
@@ -456,25 +455,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	>();
 	private readonly running = new Set<Entry<Output>>();
 	private readonly actorExecuting = new Map<string, number>();
-	private readonly observedDurations = new Map<string, number>();
 	private sequence = 0;
-	private recordObservedDuration(tool: string, key: ActionKey | undefined, ms: number, explicitKey?: string) {
-		if (!Number.isFinite(ms) || ms <= 0) return;
-		const put = (k: string, v: number) => {
-			this.observedDurations.delete(k);
-			this.observedDurations.set(k, v);
-			if (this.observedDurations.size > OBSERVED_DURATION_CACHE_MAX_ENTRIES)
-				this.observedDurations.delete(this.observedDurations.keys().next().value!);
-		};
-		if (explicitKey) {
-			put(explicitKey, ms);
-			return;
-		}
-		if (key) put(key.hash, ms);
-		const tk = "tool:" + tool;
-		const prev = this.observedDurations.get(tk);
-		put(tk, prev === undefined ? ms : (prev + ms) / 2);
-	}
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
 		this.hooks = hooks;
@@ -798,8 +779,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				work.controller.signal.throwIfAborted();
 			}
 			this.retain(entry, branch, evaluation.computation);
-			if (route.reuse === "exclusive_branch" && key)
-				this.recordObservedDuration(call.tool, undefined, performance.now() - (entry.executionReadyAt ?? started), "spec:" + key.hash);
 			this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 		} catch (error) {
 			const failure = cause("execution", "candidate_failed", errorDetail(error));
@@ -886,57 +865,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					rejectRunning(cause("freshness", "process_provenance_indeterminate", entry.unadoptable));
 					continue;
 				}
-				const runtimeCfg = speculativeConfig().runtime;
+				if (exclusiveRunning && entry.preparing && entry.executionReadyAt === undefined) {
+					rejectRunning(cause("control", "preparation_incomplete"));
+					continue;
+				}
 				const unadoptableController = exclusiveRunning
 					? (entry.unadoptableAbort ??= new AbortController())
 					: undefined;
-				let joinController: AbortController | undefined;
-				let joinTimer: ReturnType<typeof setTimeout> | undefined;
-				if (exclusiveRunning && executionState.status === "running") {
-					if (entry.preparing && entry.executionReadyAt === undefined && effect !== "workspace_mutation") {
-						rejectRunning(cause("control", "join_budget_exceeded"));
-						continue;
-					}
-					const expectedMs =
-						this.observedDurations.get(key.hash) ??
-						(effect === "unbounded" ? 0 : (this.observedDurations.get("tool:" + call.tool) ?? 0));
-					const headStartMs = Math.max(0, performance.now() - (entry.executionReadyAt ?? executionState.startedAt));
-					const observedSpecMs = this.observedDurations.get("spec:" + key.hash) ?? 0;
-					if (expectedMs > 0 && observedSpecMs > 0 && observedSpecMs - headStartMs >= expectedMs) {
-						rejectRunning(cause("control", "join_budget_exceeded"));
-						continue;
-					}
-					const maxWait = runtimeCfg.exclusiveJoinWaitMaxMs;
-					const budget =
-						expectedMs > 0
-							? maxWait > 0
-								? Math.min(maxWait, Math.round(expectedMs))
-								: Math.round(expectedMs)
-							: maxWait > 0
-								? maxWait
-								: undefined;
-					if (budget !== undefined) {
-						joinController = new AbortController();
-						joinTimer = setTimeout(() => joinController!.abort(), budget);
-						joinTimer.unref?.();
-					}
-				}
-				const extraSignals = [joinController?.signal, unadoptableController?.signal].filter(
-					(s): s is AbortSignal => s !== undefined,
-				);
-				const waitSignal = extraSignals.length ? AbortSignal.any([signal, ...extraSignals]) : signal;
-				let waiting: Awaited<ReturnType<typeof waitForCompletion<typeof entry.work.completion extends Promise<infer T> ? T : never>>>;
-				try {
-					waiting = await waitForCompletion(entry.work.completion, waitSignal);
-				} finally {
-					if (joinTimer !== undefined) clearTimeout(joinTimer);
-				}
+				const waitSignal = unadoptableController
+					? AbortSignal.any([signal, unadoptableController.signal])
+					: signal;
+				const waiting = await waitForCompletion(entry.work.completion, waitSignal);
 				if (!signal.aborted && unadoptableController?.signal.aborted) {
 					rejectRunning(cause("freshness", "process_provenance_indeterminate", entry.unadoptable));
-					continue;
-				}
-				if (!signal.aborted && joinController?.signal.aborted) {
-					rejectRunning(cause("control", "join_budget_exceeded"));
 					continue;
 				}
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)
@@ -1107,7 +1048,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (joined) return { status: "completed", ...joined };
 						signal.throwIfAborted();
 						if ([...seen].some((entry) => entry.joinAborted))
-							return { status: "rejected", reason: "join_budget_exceeded" };
+							return { status: "rejected", reason: "preparation_incomplete" };
 					}
 					if (!base) {
 						waitingKey = key.key;
@@ -1222,10 +1163,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				signal.throwIfAborted();
 				const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
 				const selected = await this.select(call, key, signal, true, undefined, undefined, exhausted, skipped);
-				if (selected) {
-					this.recordObservedDuration(call.tool, key, selected.toolExecution.completedAt - selected.toolExecution.startedAt);
-					return selected;
-				}
+				if (selected) return selected;
 				const opening = this.capturing.get(key.key);
 				const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 				const skipAdmission = effect === "unbounded";
@@ -1303,7 +1241,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						}
 					}
 					if (key) await this.hooks.observed?.(call, key).catch(() => {});
-					this.recordObservedDuration(call.tool, key, computation.completedAt - computation.startedAt);
 					return { output, served: false, toolExecution: computation, producerRunID: id };
 				} finally {
 					if (pending) {

@@ -3236,36 +3236,74 @@ export class LinuxProcessReuseBackend {
 			}
 			const platformFingerprint = await this.resolvePlatformFingerprint();
 			const stepContext = controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps;
-			if (!learning && !available) {
-				this.add(undefined, "misses");
-				const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
-				const buildDeferredPrototype = async (): Promise<ExecPrototype | undefined> => {
-					let digest: `sha256:${string}`;
-					if (cachedExe) {
-						digest = `sha256:${cachedExe.hash}`;
-					} else {
-						if (!installedStat.nlink) return undefined;
-						const currentStat = await stat(executable, { bigint: true }).catch(() => undefined);
-						if (!currentStat || !sameFilesystemIdentity(installedStat, currentStat)) return undefined;
-						digest = (await TimelineInterval.collect(() => hashExecutableFile(executable, process.signal))).output;
-					}
-					return bufferedProcessPrototype(snapshot, projection, digest, platformFingerprint, stepContext);
-				};
-				return measured({
-					kind: "continue",
-					observeCompletion: record
-						? async (durationMs, clock) => {
-								if (durationMs === undefined || process.signal?.aborted) return;
-								if (clock && snapshot.outputRoute)
-									await record(process.pid, buildDeferredPrototype, snapshot, installedStat, clock);
-							}
-						: undefined,
-				});
-			}
 			const lineage: Omit<ObservedProcessLineage, "exitOrder"> | undefined =
 				observation && !observation.closed
 					? { pid: process.pid, ancestors: readProcessAncestors(process.pid) }
 					: undefined;
+			const recordLearnedBinding = (prototype: ExecPrototype, durationMs: number) => {
+				if (!learning || observation!.closed || !snapshot.outputRoute) return;
+				const weakKey = processWeakKey(prototype);
+				const bytesPrototype = byteStreamPrototype(prototype);
+				const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
+				const { argv, context: _context, ...invocation } = snapshot;
+				const binding = this.handoffs.observe(weakKey, executablePath, scope!, {
+					...invocation, ...boundEnvironment(invocation.environment), argv0: argv[0]!, args: argv.slice(1),
+					cwd: projection.toLogical(snapshot.cwd), executable: executablePath, sourceRoot,
+					outputRoute: snapshot.outputRoute,
+				}, durationMs, aliasKey);
+				if (!binding) return;
+				const limit = Math.min(this.store.limits.maxCertificates, speculativeConfig().processReuse.learnedLaunches);
+				const victim = observation!.learned.has(weakKey) ? weakKey :
+					observation!.bindings.size >= limit ? observation!.learned.keys().next().value : undefined;
+				if (victim !== undefined) {
+					const victimOrder = observation!.learned.get(victim)!;
+					observation!.bindings.delete(victimOrder);
+					observation!.bindingLineage.delete(victimOrder);
+					observation!.learned.delete(victim);
+				}
+				if (observation!.bindings.size < limit) {
+					observation!.bindings.set(order, binding);
+					if (lineage)
+						observation!.bindingLineage.set(order, {
+							...lineage,
+							exitOrder: Atomics.load(observation!.ordering, 0),
+						});
+					observation!.learned.set(weakKey, order);
+				}
+			};
+			if (!available) {
+				this.add(undefined, "misses");
+				const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
+				let deferredPrototype: Promise<ExecPrototype | undefined> | undefined;
+				const buildDeferredPrototype = (): Promise<ExecPrototype | undefined> =>
+					(deferredPrototype ??= (async () => {
+						let digest: `sha256:${string}`;
+						if (cachedExe) {
+							digest = `sha256:${cachedExe.hash}`;
+						} else {
+							if (!installedStat.nlink) return undefined;
+							const currentStat = await stat(executable, { bigint: true }).catch(() => undefined);
+							if (!currentStat || !sameFilesystemIdentity(installedStat, currentStat)) return undefined;
+							digest = (await TimelineInterval.collect(() => hashExecutableFile(executable, process.signal))).output;
+						}
+						return bufferedProcessPrototype(snapshot, projection, digest, platformFingerprint, stepContext);
+					})());
+				return measured({
+					kind: "continue",
+					observeCompletion:
+						learning || record
+							? async (durationMs, clock) => {
+									if (durationMs === undefined || process.signal?.aborted) return;
+									if (learning && !observation!.closed && snapshot.outputRoute) {
+										const built = await buildDeferredPrototype();
+										if (built) recordLearnedBinding(built, durationMs);
+									}
+									if (clock && snapshot.outputRoute)
+										await record?.(process.pid, buildDeferredPrototype, snapshot, installedStat, clock);
+								}
+							: undefined,
+				});
+			}
 			const digest = (
 				await TimelineInterval.collect(() => hashExecutableFile(`/proc/${process.pid}/exe`, process.signal))
 			).output;
@@ -3283,41 +3321,10 @@ export class LinuxProcessReuseBackend {
 				kind: "continue",
 				observeCompletion: (learning || record) ? async (durationMs, clock) => {
 					if (durationMs === undefined || process.signal?.aborted) return;
-					if (learning && !observation!.closed && snapshot.outputRoute) {
-						const { argv, context: _context, ...invocation } = snapshot;
-						const binding = this.handoffs.observe(weakKey, executablePath, scope!, {
-							...invocation, ...boundEnvironment(invocation.environment), argv0: argv[0]!, args: argv.slice(1),
-							cwd: projection.toLogical(snapshot.cwd), executable: executablePath, sourceRoot,
-							outputRoute: snapshot.outputRoute,
-						}, durationMs, aliasKey);
-						if (binding) {
-							const limit = Math.min(this.store.limits.maxCertificates, speculativeConfig().processReuse.learnedLaunches);
-							const victim = observation!.learned.has(weakKey) ? weakKey :
-								observation!.bindings.size >= limit ? observation!.learned.keys().next().value : undefined;
-							if (victim !== undefined) {
-								const victimOrder = observation!.learned.get(victim)!;
-								observation!.bindings.delete(victimOrder);
-								observation!.bindingLineage.delete(victimOrder);
-								observation!.learned.delete(victim);
-							}
-							if (observation!.bindings.size < limit) {
-								observation!.bindings.set(order, binding);
-								if (lineage)
-									observation!.bindingLineage.set(order, {
-										...lineage,
-										exitOrder: Atomics.load(observation!.ordering, 0),
-									});
-								observation!.learned.set(weakKey, order);
-							}
-						}
-					}
+					recordLearnedBinding(prototype, durationMs);
 					if (clock && snapshot.outputRoute) await record?.(process.pid, prototype, snapshot, installedStat, clock);
 				} : undefined,
 			});
-			if (!available) {
-				this.add(undefined, "misses");
-				return continued();
-			}
 			const accepted = (producer: ProcessProducerProof) =>
 				actorReplayProducer(producer, sensitivePaths(this.options.storeRoot, this.options.deniedPaths));
 			const result = await this.handoffs.acquire({

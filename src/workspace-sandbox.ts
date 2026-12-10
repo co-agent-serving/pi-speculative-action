@@ -1646,7 +1646,7 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 interface SharedLiveOverlayAtimeShield {
 	readonly root: string;
 	readonly paths: ReadonlySet<string>;
-	retain(): () => Promise<void>;
+	retain(): (() => Promise<void>) | undefined;
 	releaseOwner(): Promise<void>;
 }
 interface SourceBaselineEntry {
@@ -2651,6 +2651,7 @@ export class WorkspaceSandboxService {
 						root: built.root,
 						paths: built.paths,
 						retain: () => {
+							if (refs <= 0) return undefined;
 							refs++;
 							let released = false;
 							return async () => {
@@ -2697,11 +2698,13 @@ export class WorkspaceSandboxService {
 		let atimeShield: { readonly root: string; readonly paths: ReadonlySet<string> } | undefined;
 		if (input.baseline) {
 			const shared = await this.sharedAtimeShield(sourceRoot, input.baseline, signal);
-			if (shared) {
-				leases.defer(shared.retain());
+			const releaseShield = shared?.retain();
+			if (shared && releaseShield) {
+				leases.defer(releaseShield);
 				atimeShield = shared;
 			}
-		} else {
+		}
+		if (!atimeShield) {
 			atimeShield = await prepareLiveOverlayAtimeShield(
 				sourceRoot,
 				path.join(root, "shield"),

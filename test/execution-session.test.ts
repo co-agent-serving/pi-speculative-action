@@ -6,7 +6,6 @@ import { afterEach, expect, test, vi } from "vitest";
 import { fauxText, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
-import { SpeculativeConfiguration } from "../src/config-schema.ts";
 import { LocalExecutionSession } from "../src/runtime-engine.ts";
 import type { ExecutionCall, ExecutionSession, RunCompletion } from "../src/execution-session.ts";
 import { registerExecutionWorld, ToolExecutionGateway, WORKSPACE_PATH_MUTATION_EFFECTS } from "../src/execution-world.ts";
@@ -875,7 +874,7 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
 	} finally { await host.dispose(); await sandbox.dispose(); }
 });
-test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, and peer dedup", async () => {
+test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight join, and peer dedup", async () => {
 	const route: SpeculativeExecutionRoute = {
 		backend: "linux_process_reuse",
 		fingerprint: "sandbox",
@@ -883,80 +882,73 @@ test("exclusive_branch enforces join wait, preparation/unadoptable fast-abort, a
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const cfg = new SpeculativeConfiguration({
-		runtime: {
-			exclusiveJoinWaitBaseMs: 250,
-			exclusiveJoinWaitMaxMs: 400,
-		},
-	});
-	const gates = { slow: gated(), unadopt: gated(), prep: gated() };
+	const gates = { running: gated(), unadopt: gated(), prep: gated() };
 	const rejections: string[] = [];
-	let abortedSlow = false;
-	await cfg.run(async () => {
-		const session = new LocalExecutionSession<string>({
-			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
-			key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
-			route: async () => route,
-			authorize: async () => ({ ok: true }),
-			capture: async () => undefined,
-			native: async (call) => `native:${(call.input as { command: string }).command}`,
-			fork: async (call, _key, _route, _runID, signal, resources) => {
-				const cmd = (call.input as { command: string }).command;
-				if (cmd === "prep-fast") {
-					resources.onPreparationStart?.();
-					await Promise.race([gates.prep.wait(), aborted(signal, gates.prep)]);
-					signal.throwIfAborted();
-				}
-				resources.onExecutionReady?.();
-				if (cmd === "slow") {
-					signal.addEventListener("abort", () => { abortedSlow = true; }, { once: true });
-					await Promise.race([gates.slow.wait(), aborted(signal, gates.slow)]);
-				} else {
-					resources.onUnadoptable?.("mutable_host_input");
-					await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
-				}
+	const session = new LocalExecutionSession<string>({
+		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
+		route: async () => route,
+		authorize: async () => ({ ok: true }),
+		capture: async () => undefined,
+		native: async (call) => `native:${(call.input as { command: string }).command}`,
+		fork: async (call, _key, _route, _runID, signal, resources) => {
+			const cmd = (call.input as { command: string }).command;
+			if (cmd === "prep-fast") {
+				resources.onPreparationStart?.();
+				await Promise.race([gates.prep.wait(), aborted(signal, gates.prep)]);
 				signal.throwIfAborted();
-				return { ...capturedText("spec", async () => "spec"), resources: [], commit: async () => "spec", dispose: async () => {} };
-			},
-			rejection: (_call, r) => { rejections.push(r.cause.code); },
-		});
-		try {
-			// Seed a fast observed duration (~1ms) so fast-tool join-wait clamping and preparing-skip activate.
-			expect(await session.execute({ tool: "bash", input: { command: "seed-fast" } })).toMatchObject({ output: "native:seed-fast", served: false });
-			const prepCall: ExecutionCall = { tool: "bash", input: { command: "prep-fast" } };
-			const hp = session.speculate(prepCall);
-			await gates.prep.entered;
-			const tp0 = performance.now();
-			expect(await session.execute(prepCall)).toMatchObject({ output: "native:prep-fast", served: false });
-			expect(performance.now() - tp0).toBeLessThan(120);
-			await hp.completion;
-
-			const slowCall: ExecutionCall = { tool: "bash", input: { command: "slow" } };
-			const h1 = session.speculate(slowCall);
-			const h2 = session.speculate(slowCall);
-			await gates.slow.entered;
-			const ts0 = performance.now();
-			expect(await session.execute(slowCall)).toMatchObject({ output: "native:slow", served: false });
-			expect(performance.now() - ts0).toBeLessThan(160);
-			expect(abortedSlow).toBe(true);
-			expect(rejections).toContain("join_budget_exceeded");
-			await Promise.all([h1.completion, h2.completion]);
-
-			const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
-			const h3 = session.speculate(badCall);
-			await gates.unadopt.entered;
-			const t0 = performance.now();
-			expect(await session.execute(badCall)).toMatchObject({ output: "native:bad", served: false });
-			expect(performance.now() - t0).toBeLessThan(150);
-			expect(rejections).toContain("process_provenance_indeterminate");
-			await h3.completion;
-		} finally {
-			gates.prep.release();
-			gates.slow.release();
-			gates.unadopt.release();
-			await session.close();
-		}
+			}
+			resources.onExecutionReady?.();
+			if (cmd === "running") {
+				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
+			} else {
+				resources.onUnadoptable?.("mutable_host_input");
+				await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
+			}
+			signal.throwIfAborted();
+			return {
+				...capturedText("spec", async () => "spec"),
+				backend: route.backend,
+				compatibility: { status: "compatible", backend: route.backend, executionFingerprint: route.fingerprint },
+				resources: [],
+				commit: async () => "spec",
+				dispose: async () => {},
+			};
+		},
+		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
+	try {
+		const prepCall: ExecutionCall = { tool: "bash", input: { command: "prep-fast" } };
+		const hp = session.speculate(prepCall);
+		await gates.prep.entered;
+		const tp0 = performance.now();
+		expect(await session.execute(prepCall)).toMatchObject({ output: "native:prep-fast", served: false });
+		expect(performance.now() - tp0).toBeLessThan(120);
+		expect(rejections).toContain("preparation_incomplete");
+		await hp.completion;
+
+		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
+		const h1 = session.speculate(runCall);
+		const h2 = session.speculate(runCall);
+		await gates.running.entered;
+		setTimeout(() => gates.running.release(), 40);
+		expect(await session.execute(runCall)).toMatchObject({ output: "spec", served: true });
+		await Promise.all([h1.completion, h2.completion]);
+
+		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
+		const h3 = session.speculate(badCall);
+		await gates.unadopt.entered;
+		const t0 = performance.now();
+		expect(await session.execute(badCall)).toMatchObject({ output: "native:bad", served: false });
+		expect(performance.now() - t0).toBeLessThan(150);
+		expect(rejections).toContain("process_provenance_indeterminate");
+		await h3.completion;
+	} finally {
+		gates.prep.release();
+		gates.running.release();
+		gates.unadopt.release();
+		await session.close();
+	}
 });
 test("pattern_aware learns observation resource coverage across varying slice args without suppressing drafter", () => {
 	const cwd = process.cwd();

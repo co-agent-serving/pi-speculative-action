@@ -1318,19 +1318,8 @@ function assembleAgentExecutionHost(
 		for (const generator of generators)
 			void pending.track(Promise.resolve(generator.start(turn))).catch(() => {});
 		if (settings.enabled && settings.reuseEnabled !== false && startInput.tools.length) {
-			const toolNames = startInput.tools.map((tool) => tool.name);
 			void pending
-				.track(
-					new Promise<void>((resolve) => {
-						setImmediate(() => {
-							if (closed || signal?.aborted) {
-								resolve();
-								return;
-							}
-							void executionGateway.prewarm(options.cwd, toolNames).then(resolve, () => resolve());
-						});
-					}),
-				)
+				.track(executionGateway.prewarm(options.cwd, startInput.tools.map((tool) => tool.name)))
 				.catch(() => {});
 		}
 	};
@@ -1545,18 +1534,6 @@ function assembleAgentExecutionHost(
 					(p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target),
 				),
 			);
-		for (const [id, runningId] of unbounded.length ? [...activePreparedRuns] : []) {
-			const row = remembered.get(id);
-			if (
-				row &&
-				(unbounded.some((target) => actionKeyMatch(row.key, target)) ||
-					(!allMatched && primaryClauseOverlap(row.key, unbounded) > 0))
-			)
-				continue;
-			activePreparedRuns.delete(id);
-			supersededPreparedRuns.add(runningId);
-			void releaseRun(runningId);
-		}
 		const unmatched: { id: string; score: number }[] = [];
 		for (const [id, p] of predictions.entries()) {
 			if (
@@ -1666,11 +1643,35 @@ function assembleAgentExecutionHost(
 				)
 					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action!], true);
 				if (isUnboundedActor) activeActorUnbounded++;
+				const preActorCursor =
+					isUnboundedActor &&
+					[...predictions.values()].some(
+						(p) => p.state.kind === "running" && !p.after && actionSemantics.effect(p.key) === "unbounded",
+					)
+						? await observeResourceChanges(options.cwd).catch(() => undefined)
+						: undefined;
 				let result: Awaited<ReturnType<typeof session.execute>>;
 				try {
 					result = await measured(call, () => session.execute(call, { signal }));
 				} finally {
 					if (isUnboundedActor) activeActorUnbounded--;
+					if (preActorCursor) {
+						const delta = preActorCursor.manager.changesSince(preActorCursor);
+						void Promise.resolve(preActorCursor.release()).catch(() => {});
+						if (
+							delta.uncertain ||
+							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
+						) {
+							for (const [id, p] of predictions)
+								if (
+									p.state.kind === "running" &&
+									!p.after &&
+									p.startedAt < issued &&
+									actionSemantics.effect(p.key) === "unbounded"
+								)
+									void releaseRun(id);
+						}
+					}
 				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
