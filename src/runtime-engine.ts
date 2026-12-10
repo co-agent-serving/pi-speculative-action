@@ -13,6 +13,7 @@ import type {
 	WorldCompatibilityEvidence,
 } from "./execution-world.ts";
 import { effectCommitFailure, isPoisonedEffectCommit, validateWorldBranch } from "./execution-world.ts";
+import { withRetainedFilesystemReadView } from "./filesystem-evidence.ts";
 import type {
 	ExecutionCall,
 	ExecutionSession,
@@ -979,27 +980,41 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				resultView = view;
 				signal.throwIfAborted();
 				let output = view.output;
-				if (actor && !view.validate) {
-					try {
-						const committed = await execution.output.commit();
-						if (match.kind === "exact") output = committed;
-					} catch (error) {
-						if (entry.route.reuse === "exclusive_branch") this.evictFromPool(entry);
-						if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
-						continue;
-					}
-				}
 				if (actor && entry.route.reuse === "exclusive_branch") {
-					lease!.adopt();
-					entry.phase = "adopted";
-					this.dropFromPool(entry);
-					this.recheckWrites(key, execution.output);
-					if (!entry.parent) {
-						this.adoptedHandles.add(entry.id);
-						for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
-					}
-					await this.keepInputs(entry, execution.output, execution.toolExecution, true);
+					let commitFailed = false;
+					await withRetainedFilesystemReadView(async () => {
+						if (!view.validate) {
+							try {
+								const committed = await execution.output.commit();
+								if (match.kind === "exact") output = committed;
+							} catch (error) {
+								this.evictFromPool(entry);
+								if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
+								commitFailed = true;
+								return;
+							}
+						}
+						lease!.adopt();
+						entry.phase = "adopted";
+						this.dropFromPool(entry);
+						this.recheckWrites(key, execution.output);
+						if (!entry.parent) {
+							this.adoptedHandles.add(entry.id);
+							for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
+						}
+						await this.keepInputs(entry, execution.output, execution.toolExecution, true);
+					});
+					if (commitFailed) continue;
 				} else {
+					if (actor && !view.validate) {
+						try {
+							const committed = await execution.output.commit();
+							if (match.kind === "exact") output = committed;
+						} catch (error) {
+							if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
+							continue;
+						}
+					}
 					if (handle) this.attach(handle, entry);
 					if (this.pool.isCached(entry)) {
 						try {

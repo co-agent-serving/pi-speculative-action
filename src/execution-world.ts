@@ -709,6 +709,10 @@ export interface ExecutionOperationBinding {
 	readonly stale?: () => Promise<boolean>;
 	/** It reads what another process writes while it runs: alone, it runs only up to that input. */
 	readonly fed?: true;
+	/** Whole-action cache-refresh descriptor keyed by observed workspace input paths. */
+	readonly wholeAction?: true;
+	readonly readPaths?: ReadonlySet<string>;
+	readonly writtenPaths?: ReadonlySet<string>;
 }
 /** Delivered only after the authoritative OS boundary confirms the internal result was consumed. */
 export interface ExecutionOperationAdoption {

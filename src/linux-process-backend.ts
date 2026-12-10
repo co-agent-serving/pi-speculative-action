@@ -284,11 +284,17 @@ type MutableLinuxProcessReuseMetrics = {
 } & {
 	lastError?: string;
 };
+export interface WholeCommandObservation {
+	readonly readPaths: ReadonlySet<string>;
+	readonly writtenPaths: ReadonlySet<string>;
+	readonly durationMs: number;
+}
 export interface LinuxProcessSession {
 	readonly executor: ProcessExecutor;
 	readonly computationDependencies: () => readonly TimelineDependency[];
 	/** Captured exec units in dispatcher arrival order, still speculative until the enclosing branch is adopted. */
 	readonly executionBindings: () => readonly ProcessExecutionBinding[];
+	readonly wholeCommandObservation: () => WholeCommandObservation | undefined;
 	/** Execute one retained exec unit in this fresh sandbox; its output is not the enclosing tool's result. */
 	readonly executeBinding: (binding: ProcessExecutionBinding) => Promise<{
 		readonly output: readonly BufferedOutput[];
@@ -506,8 +512,31 @@ interface NativeObservation {
 	readonly computations: TimelineDependency[];
 	readonly heldClock: ActorHeldClock;
 	readonly metrics: MutableLinuxProcessReuseMetrics;
+	wholeCommand?: WholeCommandObservation;
 	claims?: Int32Array;
 	effects?: Pick<WorkspaceSandboxService, "commitDelta">;
+}
+function summarizeWholeCommand(
+	sourceRoot: string,
+	observation: ExecutionObservation,
+	durationMs: number,
+	project?: (p: string) => string,
+): WholeCommandObservation | undefined {
+	const accepted = acceptedReplayTaints();
+	if (observation.taints.some((taint) => !accepted.includes(taint))) return undefined;
+	const readPaths = new Set<string>();
+	for (const input of observation.paths) {
+		if ("lookupFailure" in input && input.lookupFailure) continue;
+		const resolved = path.resolve(project ? project(input.path) : input.path);
+		if (pathContains(sourceRoot, resolved)) readPaths.add(resolved);
+	}
+	if (!readPaths.size) return undefined;
+	const writtenPaths = new Set<string>();
+	for (const target of observation.written ?? []) {
+		const resolved = path.resolve(project ? project(target) : target);
+		if (pathContains(sourceRoot, resolved)) writtenPaths.add(resolved);
+	}
+	return { readPaths, writtenPaths, durationMs: Math.max(0, durationMs) };
 }
 /** Linux-only process substrate. Unavailable dependencies remove the route instead of weakening it. */
 export class LinuxProcessReuseBackend {
@@ -523,6 +552,7 @@ export class LinuxProcessReuseBackend {
 		observe: (
 			bindings: readonly ProcessExecutionBinding[],
 			computations: readonly TimelineDependency[],
+			wholeCommand?: WholeCommandObservation,
 		) => void,
 		learn = false,
 		inputs?: ExecutionResourceContext["inputs"],
@@ -551,6 +581,7 @@ export class LinuxProcessReuseBackend {
 				observe(
 					dominantBindings(observation.bindings, observation.bindingLineage),
 					Object.freeze([...observation.computations, ...observation.heldClock.dependencies()]),
+					observation.wholeCommand,
 				);
 			} catch {
 				/* Learning cannot replace the native result or error. */
@@ -1219,6 +1250,10 @@ export class LinuxProcessReuseBackend {
 					for (const item of preparedChildren) if (item) preparedCertificates.push(item);
 				}
 				const observation = await wholeObservationPromise;
+				const nativeObs = this.observations.getStore();
+				if (nativeObs && !nativeObs.closed && nativeObs.learn) {
+					nativeObs.wholeCommand = summarizeWholeCommand(options.sourceRoot, observation, ended - began);
+				}
 				const willAttemptPublish =
 					canAdopt && Boolean(prototype) && output!.captureComplete !== false && !observation.pids?.some((pid) => replayed.has(pid));
 				const hasWorkspaceInputs = Boolean(files) && (actorWorkspaceFiles.size > 0 || readsWorkspace(observation));
@@ -1597,6 +1632,7 @@ export class LinuxProcessReuseBackend {
 				ownership: session.ownership,
 				computationDependencies: () => Object.freeze([...session.computations]),
 				executionBindings: () => orderedBindings(session.executionBindings),
+				wholeCommandObservation: () => session.wholeCommand,
 				unadoptable: () => session.incompleteReasons.size > 0,
 				executor: {
 					execute: (request) =>
@@ -1852,6 +1888,7 @@ export class LinuxProcessReuseBackend {
 			// Completed reusable children and retained live frontiers produced by this preparation.
 			preparedResults: 0,
 			executionBindings: new Map<number, ProcessExecutionBinding>(),
+			wholeCommand: undefined as WholeCommandObservation | undefined,
 			computations: [] as TimelineDependency[],
 			// One physical session setup, shared by every result that depended on it.
 			preparation: undefined as TimelineDependency | undefined,
@@ -2968,6 +3005,14 @@ export class LinuxProcessReuseBackend {
 										producer: session.nestedProducer,
 									});
 								if (binding) session.executionBindings.set(requestID, binding);
+								if (outlet) {
+									session.wholeCommand = summarizeWholeCommand(
+										session.sourceRoot,
+										observation,
+										computation.completedAt - computation.startedAt,
+										(p) => session.projection.toLogical(p),
+									);
+								}
 								if (!outlet) {
 									// A sealed frontier or input seed remains useful even when its result cannot enter history.
 									reusable = transferable;

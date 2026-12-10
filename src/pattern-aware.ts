@@ -61,6 +61,7 @@ export type PatternAwareActionSemantics = {
 	readonly coversInputs?: (speculative: ActionKey, actor: ActionKey) => boolean;
 	readonly exists?: (target: string) => boolean;
 	readonly normalizePath?: (target: string) => string;
+	readonly isMutation?: (tool: string) => boolean;
 };
 
 export type PatternAwareEvent = PatternAwareEventInput & {
@@ -133,6 +134,7 @@ export function patternAwareActionSemantics(
 		},
 		...(exists ? { exists } : {}),
 		normalizePath: (target: string) => normalizeResourcePath(target, cwd),
+		isMutation: (tool: string) => registry.definition(tool)?.effect === "workspace_mutation",
 	});
 }
 
@@ -482,6 +484,7 @@ export class PatternAwareStore {
 		seen.add(id);
 		const existing = this.rules.get(id);
 		const nonPathKeys = Object.fromEntries(Object.entries(target.input).filter(([k]) => k !== "path"));
+		if (Object.keys(nonPathKeys).length > 0 && this.actionSemantics?.isMutation?.(target.tool)) return;
 		const bareCoverage =
 			Object.keys(nonPathKeys).length > 0 &&
 			this.canCoverBarePath(target.tool, targetPath, target.input, target.schemaHash);

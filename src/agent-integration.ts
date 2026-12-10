@@ -1299,6 +1299,7 @@ function assembleAgentExecutionHost(
 		tools: readonly AgentTool[],
 		write: boolean,
 		excludeIds?: ReadonlySet<string>,
+		mutatedPaths?: readonly string[],
 	) => {
 		maintenance = maintenance
 			.then(async () => {
@@ -1316,16 +1317,30 @@ function assembleAgentExecutionHost(
 				workspaceCursor = await observeResourceChanges(options.cwd).catch(() => undefined);
 				const changed = before?.manager.changesSince(before);
 				await before?.release();
-				if (
-					!write &&
-					(!changed ||
-						(!changed.uncertain &&
-							!changed.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))))
-				)
-					return;
+				const dirtyPaths = new Set<string>();
+				if (mutatedPaths) for (const p of mutatedPaths) dirtyPaths.add(path.resolve(p));
+				if (changed && !changed.uncertain) {
+					for (const p of changed.paths) {
+						if (!path.relative(options.cwd, p).split(path.sep).includes(".git"))
+							dirtyPaths.add(path.resolve(p));
+					}
+				}
+				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
+				const isWholeStale = (binding: ExecutionOperationBinding) => {
+					if (!binding.readPaths?.size) return false;
+					if (!dirtyPaths.size) return Boolean(changed?.uncertain && write);
+					for (const dirty of dirtyPaths) {
+						if (binding.writtenPaths?.has(dirty)) continue;
+						if (binding.readPaths.has(dirty) || binding.readPaths.has(path.dirname(dirty))) return true;
+					}
+					return false;
+				};
 				const candidates = [...remembered.entries()]
 					.reverse()
-					.sort(([, left], [, right]) => (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0))
+					.sort(([, left], [, right]) => {
+						const wholeDiff = (right.binding.wholeAction ? 1 : 0) - (left.binding.wholeAction ? 1 : 0);
+						return wholeDiff || (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0);
+					})
 					.filter(([id, { key, binding }]) => {
 						if (excludeIds?.has(id)) return false;
 						const tool = tools.find((t) => t.name === key.tool);
@@ -1339,7 +1354,11 @@ function assembleAgentExecutionHost(
 				const checked = await Promise.all(
 					candidates.map(async (entry) => ({
 						entry,
-						stale: !closed && (await entry[1].binding.stale?.().catch(() => false)) === true,
+						stale:
+							!closed &&
+							(entry[1].binding.wholeAction
+								? isWholeStale(entry[1].binding)
+								: (await entry[1].binding.stale?.().catch(() => false)) === true),
 					})),
 				);
 				if (closed) return;
@@ -1356,29 +1375,42 @@ function assembleAgentExecutionHost(
 				}
 				if (closed || activeActorUnbounded > 0) return;
 				const slotBudget = Math.max(1, settings.maxConcurrentActions ?? 1);
+				const refreshedWholeKeys = new Set<string>();
 				for (const {
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
 					if (!stale || closed || activePreparedRuns.size >= slotBudget || activePreparedRuns.has(id)) continue;
+					if (!binding.wholeAction && refreshedWholeKeys.has(key.key)) continue;
 					const tool = tools.find((t) => t.name === key.tool);
 					if (!tool) continue;
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 					const definition = permission && actionSemantics.definition(permission);
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
-					const epoch = definition.epoch + ":operation:" + binding.backend;
-					const op = buildActionKey({
-						...permission,
-						input: { operation: binding.identity },
-						semanticsEpoch: epoch,
-						semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
-						executionContext: {
-							...(permission.executionContext as ToolInvocation),
-							operation: { binding, permission },
-						},
-					});
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
-					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
+					if (binding.wholeAction) {
+						refreshedWholeKeys.add(key.key);
+						calls.set(call, {
+							tool,
+							turnID,
+							binding: { action: permission },
+							prediction: { source: "backend", group: "backend", id: binding.identity, tool: tool.name, input: key.input },
+							rejections: [],
+						});
+					} else {
+						const epoch = definition.epoch + ":operation:" + binding.backend;
+						const op = buildActionKey({
+							...permission,
+							input: { operation: binding.identity },
+							semanticsEpoch: epoch,
+							semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
+							executionContext: {
+								...(permission.executionContext as ToolInvocation),
+								operation: { binding, permission },
+							},
+						});
+						calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
+					}
 					const run = measured(call, () => local.speculate(call));
 					local.detach(run.runID);
 					activePreparedRuns.set(id, run.runID);
@@ -1575,8 +1607,12 @@ function assembleAgentExecutionHost(
 					}
 					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);
+					const mutatedPaths =
+						actorEffect === "workspace_mutation" && action
+							? action.resources.map((r) => path.resolve(action.resourceRoot ?? options.cwd, r))
+							: undefined;
 					if (callState?.tools)
-						void prepareOperations(callState.turnID, callState.tools, mutated, callState.observedBindingIds);
+						void prepareOperations(callState.turnID, callState.tools, mutated, callState.observedBindingIds, mutatedPaths);
 				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];

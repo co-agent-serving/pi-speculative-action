@@ -473,9 +473,6 @@ export const positiveMilliseconds = <F extends number | undefined>(value: unknow
 export function nonNegativeNumber<F extends number | undefined>(value: unknown, fallback: F): number | F {
 	return isFiniteNumber(value) && value >= 0 ? value : fallback;
 }
-export function probability<F extends number | undefined>(value: unknown, fallback: F): number | F {
-	return isFiniteNumber(value) && value >= 0 && value <= 1 ? value : fallback;
-}
 export function booleanOr(value: unknown, fallback: boolean): boolean {
 	return typeof value === "boolean" ? value : fallback;
 }

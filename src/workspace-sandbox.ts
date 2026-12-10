@@ -2150,14 +2150,11 @@ export class WorkspaceSandboxService {
 				throw effectCommitFailure(error, "recoverable");
 			});
 			release = contents?.retain();
-			await using source = privateView
-				? undefined
-				: await openFilesystemReadView().catch((error) => {
-						throw effectCommitFailure(error, "recoverable");
-					});
-			const view = privateView ?? source!;
 			const readonlySource = !privateView && process.platform === "linux";
-			return await withCommitLocks(
+			let enteredLocks = false;
+			return await withFilesystemReadView(privateView, async (view) => {
+				enteredLocks = true;
+				return withCommitLocks(
 				changes,
 				async () => {
 					const staged = new Map<SandboxFileChange, string>();
@@ -2518,6 +2515,9 @@ export class WorkspaceSandboxService {
 				},
 				view,
 			);
+			}).catch((error) => {
+				throw enteredLocks ? error : effectCommitFailure(error, "recoverable");
+			});
 		})()
 			.catch((error) => {
 				throw effectCommitFailure(error, "poisoned");
