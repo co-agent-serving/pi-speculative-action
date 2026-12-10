@@ -73,7 +73,7 @@ index 96309ec..f30b2a3 100644
          if policy.workdir.is_none() {
              return Err(anyhow!("--dry-run requires --workdir"));
 diff --git a/crates/sandlock-core/src/chroot/dispatch.rs b/crates/sandlock-core/src/chroot/dispatch.rs
-index 6e4ab93..b166578 100644
+index 6e4ab93..fe0ad99 100644
 --- a/crates/sandlock-core/src/chroot/dispatch.rs
 +++ b/crates/sandlock-core/src/chroot/dispatch.rs
 @@ -47,19 +47,20 @@
@@ -639,7 +639,7 @@ index 6e4ab93..b166578 100644
          None => return NotifAction::Continue,
      };
  
-@@ -583,59 +706,107 @@ pub(crate) async fn handle_chroot_open(
+@@ -583,59 +706,110 @@ pub(crate) async fn handle_chroot_open(
          None => return NotifAction::Continue,
      };
  
@@ -722,12 +722,15 @@ index 6e4ab93..b166578 100644
              let host_str = host_path.to_string_lossy();
              if cow.matches(&host_str) {
 -                match cow.handle_open(&host_str, flags) {
++                let mut captured_regular = false;
 +                if ctx.private_writes && !ctx.is_mounted(&virtual_path) {
 +                    // The object is fixed before the child receives a descriptor. Uncapturable resources still
 +                    // execute normally, but have no input-image proof and cannot gain replay authority from it.
-+                    let _ = capture_input_image(cow, &host_path, &full_path, opath_fd.as_ref(), ctx.metadata_image);
++                    captured_regular = capture_input_image(cow, &host_path, &full_path, opath_fd.as_ref(), ctx.metadata_image).is_ok();
 +                }
-+                let cow_target = if !is_write_open && opath_fd.is_some() {
++                let cow_target = if !is_write_open && captured_regular {
++                    Ok(Some(cow.upper_dir().join(host_str.trim_start_matches('/'))))
++                } else if !is_write_open && opath_fd.is_some() {
 +                    match cow.resolve_stat_override(&host_str) {
 +                        Err(()) => Err(crate::error::BranchError::Deleted),
 +                        Ok(Some(upper)) => Ok(Some(upper)),
@@ -751,7 +754,7 @@ index 6e4ab93..b166578 100644
 +                            fd if fd < 0 => Err(last_errno(libc::EIO)),
 +                            fd => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
 +                        }, flags_i, mode);
-+                        if blocking_fifo(Path::new(&real_path), flags_i) {
++                        if !captured_regular && blocking_fifo(Path::new(&real_path), flags_i) {
 +                            return defer_open(open, newfd_flags);
                          }
 -                        let newfd_flags = if flags & libc::O_CLOEXEC as u64 != 0 {
@@ -774,7 +777,7 @@ index 6e4ab93..b166578 100644
                      Err(crate::error::BranchError::QuotaExceeded) => {
                          return NotifAction::Errno(libc::ENOSPC);
                      }
-@@ -656,26 +827,38 @@ pub(crate) async fn handle_chroot_open(
+@@ -656,26 +830,38 @@ pub(crate) async fn handle_chroot_open(
          }
      }
  
@@ -832,7 +835,7 @@ index 6e4ab93..b166578 100644
  }
  
  /// Open `virtual_path` within the child's virtual namespace, returning an fd to
-@@ -714,22 +897,20 @@ fn open_in_namespace(
+@@ -714,22 +900,20 @@ fn open_in_namespace(
  
      // Category 2, named directly: skip the open and dup straight away.
      if let Some(child_fd) = magic_self_fd(&vp_str, child_pid) {
@@ -859,7 +862,7 @@ index 6e4ab93..b166578 100644
                  None => Err(errno),
              }
          }
-@@ -737,11 +918,50 @@ fn open_in_namespace(
+@@ -737,11 +921,50 @@ fn open_in_namespace(
      }
  }
  
@@ -911,7 +914,7 @@ index 6e4ab93..b166578 100644
      let is_self =
          who == "self" || who == "thread-self" || who.parse::<u32>().ok() == Some(child_pid);
      if !is_self || fd_part.contains('/') {
-@@ -867,6 +1087,39 @@ fn read_pt_interp(fd: RawFd) -> Option<(String, u64, usize)> {
+@@ -867,6 +1090,39 @@ fn read_pt_interp(fd: RawFd) -> Option<(String, u64, usize)> {
      None
  }
  
@@ -951,7 +954,7 @@ index 6e4ab93..b166578 100644
  /// Create a memfd copy of `src_fd` with PT_INTERP patched to `new_interp`.
  /// Uses sendfile for efficient kernel-to-kernel copy, then patches the
  /// interpreter path in place.
-@@ -934,12 +1187,40 @@ fn memfd_with_patched_interp(
+@@ -934,12 +1190,40 @@ fn memfd_with_patched_interp(
  // execve/execveat handler
  // ============================================================
  
@@ -993,7 +996,7 @@ index 6e4ab93..b166578 100644
  ) -> NotifAction {
      let nr = notif.data.nr as i64;
      let (dirfd, path_ptr, argv_ptr, envp_ptr) = if nr == libc::SYS_execveat {
-@@ -952,7 +1233,22 @@ pub(crate) async fn handle_chroot_exec(
+@@ -952,7 +1236,22 @@ pub(crate) async fn handle_chroot_exec(
          Some(p) => p,
          None => return NotifAction::Continue,
      };
@@ -1017,7 +1020,7 @@ index 6e4ab93..b166578 100644
      // Build the full virtual path from dirfd + relative path.
      let full_path = if Path::new(&rel_path).is_absolute() {
          rel_path
-@@ -974,29 +1270,142 @@ pub(crate) async fn handle_chroot_exec(
+@@ -974,29 +1273,142 @@ pub(crate) async fn handle_chroot_exec(
          return NotifAction::Errno(libc::EACCES);
      }
  
@@ -1174,7 +1177,7 @@ index 6e4ab93..b166578 100644
          // Open the image's interpreter from the chroot root (intentionally
          // NOT mount-aware ��� the dynamic linker should come from the base
          // image, not from workspace mounts).
-@@ -1019,7 +1428,7 @@ pub(crate) async fn handle_chroot_exec(
+@@ -1019,7 +1431,7 @@ pub(crate) async fn handle_chroot_exec(
              flags: 0,
              srcfd: interp_src as u32,
              newfd: 0,
@@ -1183,7 +1186,7 @@ index 6e4ab93..b166578 100644
          };
          let child_interp_fd = unsafe {
              libc::ioctl(
-@@ -1058,7 +1467,7 @@ pub(crate) async fn handle_chroot_exec(
+@@ -1058,7 +1470,7 @@ pub(crate) async fn handle_chroot_exec(
      // correct path (memfd-backed binaries would otherwise show the memfd path).
      {
          let mut cs = chroot_state.lock().await;
@@ -1192,7 +1195,7 @@ index 6e4ab93..b166578 100644
      }
  
      // Inject the (possibly patched) binary fd into the child and rewrite
-@@ -1068,7 +1477,7 @@ pub(crate) async fn handle_chroot_exec(
+@@ -1068,7 +1480,7 @@ pub(crate) async fn handle_chroot_exec(
          flags: 0,
          srcfd: exec_fd.as_raw_fd() as u32,
          newfd: 0,
@@ -1201,7 +1204,7 @@ index 6e4ab93..b166578 100644
      };
      let child_fd = unsafe {
          libc::ioctl(
-@@ -1084,13 +1493,13 @@ pub(crate) async fn handle_chroot_exec(
+@@ -1084,13 +1496,13 @@ pub(crate) async fn handle_chroot_exec(
      }
  
      // Rewrite the path to /proc/self/fd/N, relocating argv[0] when it aliases
@@ -1220,7 +1223,7 @@ index 6e4ab93..b166578 100644
      )
      .is_err()
      {
-@@ -1111,348 +1520,628 @@ pub(crate) async fn handle_chroot_write(
+@@ -1111,348 +1523,665 @@ pub(crate) async fn handle_chroot_write(
      notif_fd: RawFd,
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
@@ -1568,12 +1571,12 @@ index 6e4ab93..b166578 100644
 -            // AT_SYMLINK_FOLLOW on a dangling symlink.
 -            None if follow_old => return NotifAction::Errno(libc::ENOENT),
 -            None => return NotifAction::Errno(libc::EACCES),
--        };
++            0
+         };
 -        let (new_host, new_vp) = match resolve_chroot_path_nofollow(notif, notif.data.args[2] as i64, &new_path, ctx) {
 -            Some(r) => r,
 -            None => return NotifAction::Errno(libc::EACCES),
-+            0
-         };
+-        };
 -        // A hard link is a second name for one inode, so afterwards the
 -        // authority over that inode is the union of the policy on both names.
 -        // Gating the destination alone lets a guest re-file a readable but
@@ -1584,6 +1587,7 @@ index 6e4ab93..b166578 100644
 -        // Landlock enforces this already: linking needs REFER on both sides.
 -        if !ctx.can_write(&old_vp) || !ctx.can_write(&new_vp) {
 -            return NotifAction::Errno(libc::EACCES);
+-        }
 +        return Ok([
 +            libc::makedev(x.stx_dev_major, x.stx_dev_minor) as i128,
 +            x.stx_ino as i128,
@@ -1628,7 +1632,7 @@ index 6e4ab93..b166578 100644
 +    if current != Path::new(original) { return Err(invalid()); }
 +    Ok(links)
 +}
-+
+ 
 +fn index_input_image(metadata: &MetadataImage, original: &str, requested: &str, key: Option<&str>, sealed: bool) -> std::io::Result<()> {
 +    index_input_image_with_links(metadata, original, requested, key, sealed, None)
 +}
@@ -1654,25 +1658,14 @@ index 6e4ab93..b166578 100644
 +            crate::seccomp::notif::pi_observe_record(0, 10, bytes.as_ptr(), bytes.len());
 +            if known { paths.insert(name.to_string(), row); } else { failed.insert(name.to_string()); }
 +            continue;
-         }
++        }
 +        let key = key.unwrap();
-+        let links = match precomputed.and_then(|v| v.get(idx)) {
-+            Some(existing) => existing.clone(),
-+            None => input_links(name, original)?,
-+        };
-+        let row = serde_json::json!({ "path": name, "image": key, "sealed": sealed, "links": links });
-+        if paths.get(name) == Some(&row) { continue; }
-+        let known = paths.contains_key(name);
-+        if !known && paths.len() >= 8192 { return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)); }
-+        let bytes = serde_json::to_vec(&row)?;
-+        crate::seccomp::notif::pi_observe_record(0, 10, bytes.as_ptr(), bytes.len());
-+        failed.remove(name);
-+        paths.insert(name.to_string(), row);
-+    }
-+    Ok(())
-+}
- 
--        {
++        if precomputed.is_none()
++            && paths.get(name).is_some_and(|v| {
++                v.get("image").and_then(|s| s.as_str()) == Some(key)
++                    && v.get("sealed") == Some(&serde_json::Value::Bool(sealed))
++            })
+         {
 -            let mut cs = cow_state.lock().await;
 -            if let Some(cow) = cs.branch.as_mut() {
 -                let old_s = old_host.to_string_lossy();
@@ -1690,6 +1683,24 @@ index 6e4ab93..b166578 100644
 -                if cow.matches(&new_s) {
 -                    return crate::cow::result::link_result(cow.handle_link(&old_s, &new_s));
 -                }
++            continue;
++        }
++        let links = match precomputed.and_then(|v| v.get(idx)) {
++            Some(existing) => existing.clone(),
++            None => input_links(name, original)?,
++        };
++        let row = serde_json::json!({ "path": name, "image": key, "sealed": sealed, "links": links });
++        if paths.get(name) == Some(&row) { continue; }
++        let known = paths.contains_key(name);
++        if !known && paths.len() >= 8192 { return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)); }
++        let bytes = serde_json::to_vec(&row)?;
++        crate::seccomp::notif::pi_observe_record(0, 10, bytes.as_ptr(), bytes.len());
++        failed.remove(name);
++        paths.insert(name.to_string(), row);
++    }
++    Ok(())
++}
++
 +fn capture_input_image(cow: &mut crate::cow::seccomp::SeccompCowBranch, path: &Path, requested: &str,
 +    existing_fd: Option<&OwnedFd>, metadata: &MetadataImage) -> std::io::Result<()> {
 +    use std::fs::{self, OpenOptions};
@@ -1943,6 +1954,7 @@ index 6e4ab93..b166578 100644
 +    root_fds: std::sync::RwLock<std::collections::HashMap<PathBuf, OwnedFd>>,
 +    fuse_devs: std::sync::RwLock<std::collections::HashMap<u64, bool>>,
 +    allowed_fs_devs: std::sync::RwLock<std::collections::HashMap<u64, bool>>,
++    mount_virtual_devs: std::sync::RwLock<std::collections::HashMap<PathBuf, Option<u64>>>,
 +    images_ready: std::sync::atomic::AtomicBool,
 +    images_default_owned: std::sync::atomic::AtomicBool,
 +}
@@ -2015,11 +2027,36 @@ index 6e4ab93..b166578 100644
 -        let (host_path, vp) = match resolve_chroot_path(notif, libc::AT_FDCWD as i64, &path, ctx) {
 -            Some(r) => r,
 -            None => return NotifAction::Errno(libc::EACCES),
--        };
--        if !ctx.can_write(&vp) { return NotifAction::Errno(libc::EACCES); }
--        let length = notif.data.args[1] as i64;
 +    pub fn serialize<S: serde::Serializer>(image: &Arc<Self>, serializer: S) -> Result<S::Ok, S::Error> {
 +        serde::Serialize::serialize(&image.objects.read().unwrap().values().collect::<Vec<_>>(), serializer)
++    }
++
++    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<Self>, D::Error> {
++        Self::from_rows(serde::Deserialize::deserialize(deserializer)?).map(Arc::new).map_err(serde::de::Error::custom)
++    }
++
++    pub fn is_empty(&self) -> bool { self.objects.read().unwrap().is_empty() }
++
++    /// Superblock FUSE check cached by raw `st_dev` (a superblock's filesystem magic never changes).
++    pub(crate) fn is_fuse_dev(&self, dev: u64, existing_fd: Option<RawFd>, path: &Path) -> bool {
++        if let Some(&is_fuse) = self.fuse_devs.read().unwrap().get(&dev) {
++            return is_fuse;
++        }
++        let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
++        let ok = if let Some(fd) = existing_fd {
++            unsafe { libc::fstatfs(fd, &mut filesystem) == 0 }
++        } else {
++            path_cstr(path, libc::EINVAL)
++                .is_ok_and(|name| unsafe { libc::statfs(name.as_ptr(), &mut filesystem) == 0 })
+         };
+-        if !ctx.can_write(&vp) { return NotifAction::Errno(libc::EACCES); }
+-        let length = notif.data.args[1] as i64;
++        if !ok {
++            return false;
++        }
++        let is_fuse = filesystem.f_type == libc::FUSE_SUPER_MAGIC;
++        self.fuse_devs.write().unwrap().insert(dev, is_fuse);
++        is_fuse
 +    }
  
 -        {
@@ -2032,36 +2069,6 @@ index 6e4ab93..b166578 100644
 -                        Err(crate::error::BranchError::QuotaExceeded) => return NotifAction::Errno(libc::ENOSPC),
 -                        _ => {}
 -                    }
--                }
--            }
-+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<Self>, D::Error> {
-+        Self::from_rows(serde::Deserialize::deserialize(deserializer)?).map(Arc::new).map_err(serde::de::Error::custom)
-+    }
-+
-+    pub fn is_empty(&self) -> bool { self.objects.read().unwrap().is_empty() }
-+
-+    /// Superblock FUSE check cached by raw `st_dev` (a superblock's filesystem magic never changes).
-+    pub(crate) fn is_fuse_dev(&self, dev: u64, existing_fd: Option<RawFd>, path: &Path) -> bool {
-+        if let Some(&is_fuse) = self.fuse_devs.read().unwrap().get(&dev) {
-+            return is_fuse;
-         }
--        return exec_on_host(|p| unsafe { libc::truncate(p, length) }, &host_path);
-+        let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
-+        let ok = if let Some(fd) = existing_fd {
-+            unsafe { libc::fstatfs(fd, &mut filesystem) == 0 }
-+        } else {
-+            path_cstr(path, libc::EINVAL)
-+                .is_ok_and(|name| unsafe { libc::statfs(name.as_ptr(), &mut filesystem) == 0 })
-+        };
-+        if !ok {
-+            return false;
-+        }
-+        let is_fuse = filesystem.f_type == libc::FUSE_SUPER_MAGIC;
-+        self.fuse_devs.write().unwrap().insert(dev, is_fuse);
-+        is_fuse
-     }
- 
--    NotifAction::Continue
 +    /// Superblock pseudo-fs exclusion check cached by `st_dev` (`f_type` is immutable per superblock).
 +    pub(crate) fn is_capturable_fs(&self, dev: u64, fd: RawFd) -> bool {
 +        if let Some(&allowed) = self.allowed_fs_devs.read().unwrap().get(&dev) {
@@ -2084,6 +2091,34 @@ index 6e4ab93..b166578 100644
 +
 +    fn inode(&self, device: u64, inode: u64) -> u64 {
 +        self.objects.read().unwrap().get(&(device, inode)).map_or(inode, |(_, source, _)| source[1] as u64)
++    }
++
++    /// Cache the source `st_dev` for a mounted virtual root when `/proc/self/mountinfo` proves
++    /// no sub-mount exists strictly beneath it, avoiding per-stat host `statx` calls.
++    pub(crate) fn cached_mount_virtual_dev(&self, virtual_root: &Path) -> Option<u64> {
++        if let Some(&cached) = self.mount_virtual_devs.read().unwrap().get(virtual_root) {
++            return cached;
++        }
++        use std::os::unix::fs::MetadataExt;
++        let computed = (|| -> Option<u64> {
++            let root_dev = std::fs::metadata(virtual_root).ok()?.dev();
++            let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
++            for line in mountinfo.lines() {
++                let Some(mp_raw) = line.split_whitespace().nth(4) else { continue; };
++                let mp_unescaped = mp_raw
++                    .replace("\\040", " ")
++                    .replace("\\011", "\t")
++                    .replace("\\012", "\n")
++                    .replace("\\134", "\\");
++                let mp = Path::new(&mp_unescaped);
++                if mp != virtual_root && mp.starts_with(virtual_root) {
++                    return None;
+                 }
+             }
++            Some(root_dev)
++        })();
++        self.mount_virtual_devs.write().unwrap().insert(virtual_root.to_path_buf(), computed);
++        computed
 +    }
 +
 +    fn project(&self, values: &mut [i128; 14]) {
@@ -2130,8 +2165,11 @@ index 6e4ab93..b166578 100644
 +        state.stx_size = fields[7] as _; state.stx_blksize = fields[8] as _; state.stx_blocks = fields[9] as _;
 +        for (stamp, value) in [&mut state.stx_atime, &mut state.stx_mtime, &mut state.stx_ctime, &mut state.stx_btime].into_iter().zip(&fields[10..]) {
 +            stamp.tv_sec = value.div_euclid(1_000_000_000) as _; stamp.tv_nsec = value.rem_euclid(1_000_000_000) as _;
-+        }
-+    }
+         }
+-        return exec_on_host(|p| unsafe { libc::truncate(p, length) }, &host_path);
+     }
+-
+-    NotifAction::Continue
  }
  
 -// ============================================================
@@ -2148,7 +2186,7 @@ index 6e4ab93..b166578 100644
  
      // Let libc lay the struct out. Hand-packing it in field order is an
      // x86_64 assumption: aarch64 and riscv64 put st_mode and st_nlink before
-@@ -1460,22 +2149,32 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
+@@ -1460,22 +2189,32 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
      // child read st_nlink's low half as its mode. st_size happens to land at
      // the same offset on all three, which is why only a test that looks at
      // the mode ever noticed.
@@ -2190,7 +2228,7 @@ index 6e4ab93..b166578 100644
      let bytes = unsafe {
          std::slice::from_raw_parts(
              &st as *const libc::stat as *const u8,
-@@ -1488,6 +2187,8 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
+@@ -1488,6 +2227,8 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
      NotifAction::ReturnValue(0)
  }
  
@@ -2199,7 +2237,7 @@ index 6e4ab93..b166578 100644
  pub(crate) async fn handle_chroot_stat(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
-@@ -1496,98 +2197,157 @@ pub(crate) async fn handle_chroot_stat(
+@@ -1496,98 +2237,163 @@ pub(crate) async fn handle_chroot_stat(
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
      let nr = notif.data.nr as i64;
@@ -2353,14 +2391,21 @@ index 6e4ab93..b166578 100644
 -    // AT_EMPTY_PATH: stat the fd directly, no chroot path resolution needed.
 -    if (flags & libc::AT_EMPTY_PATH) != 0 {
 -        return NotifAction::Continue;
+-    }
 +/// The mounted tree represents its source filesystem; FUSE's transport device is not a program input.
 +fn mounted_device(ctx: &ChrootCtx<'_>, host: &Path, virtual_path: &Path, follow: bool) -> Option<u64> {
 +    use std::os::unix::fs::MetadataExt;
-+    if !ctx.is_mounted(virtual_path) { return None; }
++    let virtual_root = ctx.mounts.iter()
++        .filter(|(vp, _)| virtual_path.starts_with(vp))
++        .max_by_key(|(vp, _)| vp.as_os_str().len())
++        .map(|(vp, _)| vp.as_path())?;
++    if let Some(dev) = ctx.metadata_image.cached_mount_virtual_dev(virtual_root) {
++        return Some(dev);
++    }
 +    let direct = if follow { std::fs::metadata(virtual_path) } else { std::fs::symlink_metadata(virtual_path) };
 +    if let Ok(state) = direct {
 +        return Some(state.dev());
-     }
++    }
 +    let path = viewed_filesystem(ctx, host, virtual_path);
 +    (if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }).ok().map(|state| state.dev())
 +}
@@ -2434,7 +2479,7 @@ index 6e4ab93..b166578 100644
          return NotifAction::Continue;
      }
      NotifAction::ReturnValue(0)
-@@ -1687,7 +2447,7 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1687,7 +2493,7 @@ pub(crate) async fn handle_chroot_readlink(
      // (needed because memfd-backed binaries would show "/memfd:sandlock-exec" otherwise).
      if path == format!("{}/exe", own_proc) {
          let cs = chroot_state.lock().await;
@@ -2443,7 +2488,7 @@ index 6e4ab93..b166578 100644
              let s = exe.to_string_lossy();
              return write_target(s.as_bytes());
          }
-@@ -1704,8 +2464,8 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1704,8 +2510,8 @@ pub(crate) async fn handle_chroot_readlink(
      // readlink must read the link itself, never what it points at, which is
      // exactly what the no-follow resolver gives.
      let (host_path, _) = match resolve_chroot_path_nofollow(notif, dirfd, &path, ctx) {
@@ -2454,7 +2499,7 @@ index 6e4ab93..b166578 100644
      };
  
      // COW
-@@ -1714,19 +2474,23 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1714,19 +2520,23 @@ pub(crate) async fn handle_chroot_readlink(
          if let Some(cow) = cs.branch.as_ref() {
              let host_str = host_path.to_string_lossy();
              if cow.matches(&host_str) {
@@ -2484,7 +2529,7 @@ index 6e4ab93..b166578 100644
      };
  
      // Strip chroot/mount prefix from absolute targets
-@@ -1742,96 +2506,8 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1742,96 +2552,8 @@ pub(crate) async fn handle_chroot_readlink(
  // xattr handler
  // ============================================================
  
@@ -2583,7 +2628,7 @@ index 6e4ab93..b166578 100644
  pub(crate) async fn handle_chroot_xattr(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
-@@ -1839,100 +2515,60 @@ pub(crate) async fn handle_chroot_xattr(
+@@ -1839,100 +2561,60 @@ pub(crate) async fn handle_chroot_xattr(
      notif_fd: RawFd,
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
@@ -2672,7 +2717,10 @@ index 6e4ab93..b166578 100644
 -                Err(a) => return a,
 -            };
 -            xattr_read(notif, notif_fd, &c_path, Some(&name), follow, 2, 3)
--        }
++        if buffer_index != 0 {
++            args[buffer_index] = if !writing && buffer.is_empty() { 0 } else { buffer.as_mut_ptr() as u64 };
++            args[buffer_index + 1] = buffer.len() as u64;
+         }
 -        XattrOp::List => xattr_read(notif, notif_fd, &c_path, None, follow, 1, 2),
 -        XattrOp::Set => {
 -            let name = match read_name() {
@@ -2701,10 +2749,7 @@ index 6e4ab93..b166578 100644
 -            } else {
 -                NotifAction::ReturnValue(0)
 -            }
-+        if buffer_index != 0 {
-+            args[buffer_index] = if !writing && buffer.is_empty() { 0 } else { buffer.as_mut_ptr() as u64 };
-+            args[buffer_index + 1] = buffer.len() as u64;
-         }
+-        }
 -        XattrOp::Remove => {
 -            let name = match read_name() {
 -                Ok(n) => n,
@@ -2730,7 +2775,7 @@ index 6e4ab93..b166578 100644
  }
  
  // ============================================================
-@@ -1940,18 +2576,15 @@ pub(crate) async fn handle_chroot_xattr(
+@@ -1940,18 +2622,15 @@ pub(crate) async fn handle_chroot_xattr(
  // ============================================================
  
  pub(crate) async fn handle_chroot_getdents(
@@ -2756,7 +2801,7 @@ index 6e4ab93..b166578 100644
  }
  
  // ============================================================
-@@ -1961,57 +2594,24 @@ pub(crate) async fn handle_chroot_getdents(
+@@ -1961,57 +2640,24 @@ pub(crate) async fn handle_chroot_getdents(
  pub(crate) async fn handle_chroot_chdir(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
@@ -2827,7 +2872,7 @@ index 6e4ab93..b166578 100644
      NotifAction::ReturnValue(0)
  }
  
-@@ -2043,6 +2643,20 @@ pub(crate) async fn handle_chroot_fchdir(
+@@ -2043,6 +2689,20 @@ pub(crate) async fn handle_chroot_fchdir(
      NotifAction::Continue
  }
  
@@ -2848,7 +2893,7 @@ index 6e4ab93..b166578 100644
  // ============================================================
  // getcwd handler
  // ============================================================
-@@ -2092,12 +2706,38 @@ pub(crate) async fn handle_chroot_statfs(
+@@ -2092,12 +2752,38 @@ pub(crate) async fn handle_chroot_statfs(
          None => return NotifAction::Continue,
      };
  
@@ -2891,7 +2936,7 @@ index 6e4ab93..b166578 100644
          Ok(c) => c,
          Err(a) => return a,
      };
-@@ -2118,327 +2758,6 @@ pub(crate) async fn handle_chroot_statfs(
+@@ -2118,327 +2804,6 @@ pub(crate) async fn handle_chroot_statfs(
      NotifAction::ReturnValue(0)
  }
  
@@ -3219,7 +3264,7 @@ index 6e4ab93..b166578 100644
  #[cfg(test)]
  mod self_rewrite_tests {
      use super::canon_proc_self;
-@@ -2475,13 +2794,19 @@ mod mount_ro_tests {
+@@ -2475,13 +2840,19 @@ mod mount_ro_tests {
          writable: &'a [PathBuf],
          processes: &'a Arc<ProcessIndex>,
      ) -> ChrootCtx<'a> {
@@ -5233,7 +5278,7 @@ index 3673d84..de0f2b2 100644
                  virtual_hostname: None,
                  has_http_acl: false,
 diff --git a/crates/sandlock-core/src/seccomp/notif.rs b/crates/sandlock-core/src/seccomp/notif.rs
-index abcd92c..c155a86 100644
+index abcd92c..20e716f 100644
 --- a/crates/sandlock-core/src/seccomp/notif.rs
 +++ b/crates/sandlock-core/src/seccomp/notif.rs
 @@ -360,13 +360,13 @@ pub(crate) fn is_path_denied_for_notif(
@@ -6045,16 +6090,134 @@ index abcd92c..c155a86 100644
          use crate::policy_fn::Verdict;
          match verdict {
              Verdict::Deny => { action = NotifAction::Errno(libc::EPERM); }
-@@ -2420,7 +2566,7 @@ pub async fn supervisor(
-     // child on an old kernel, or its watcher panicked). At 5 minutes
-     // this is cheap enough to leave on; the primary cleanup path is
-     // still per-child pidfd readiness in `spawn_pid_watcher`.
+@@ -2385,20 +2531,6 @@ pub async fn supervisor(
+     pending_handlers: Vec<(i64, std::sync::Arc<dyn super::dispatch::Handler>)>,
+     startup: tokio::sync::oneshot::Sender<io::Result<()>>,
+ ) {
+-    // Register the notif fd with the Tokio IO driver so we can wait for
+-    // readiness via epoll instead of a dedicated blocking thread.
+-    let async_fd = match tokio::io::unix::AsyncFd::with_interest(
+-        notif_fd,
+-        tokio::io::Interest::READABLE,
+-    ) {
+-        Ok(fd) => fd,
+-        Err(err) => {
+-            let _ = startup.send(Err(err));
+-            return;
+-        }
+-    };
+-    let fd = async_fd.get_ref().as_raw_fd();
+-
+     // Build the dispatch table once at startup.
+     let dispatch_table = Arc::new(super::dispatch::build_dispatch_table(
+         &ctx.policy,
+@@ -2408,34 +2540,71 @@ pub async fn supervisor(
+     ));
+ 
+     // Try to enable sync wakeup (Linux 6.7+, ignore error on older kernels).
+-    try_set_sync_wakeup(fd);
+-
+-    // The IO driver has the fd registered; subsequent block_on cycles
+-    // can resume this task and pick up readiness events. Tell the
+-    // caller it is safe to release the child.
+-    let _ = startup.send(Ok(()));
++    try_set_sync_wakeup(notif_fd.as_raw_fd());
+ 
+     // Periodic sweep as a defensive backstop in case pidfd-based
+     // lifecycle cleanup misses an entry (e.g. pidfd_open failed for a
+-    // child on an old kernel, or its watcher panicked). At 5 minutes
+-    // this is cheap enough to leave on; the primary cleanup path is
+-    // still per-child pidfd readiness in `spawn_pid_watcher`.
 -    let gc = tokio::spawn(process_index_gc(Arc::clone(&ctx.processes)));
++    // child on an old kernel, or its watcher panicked).
 +    let gc = tokio::spawn(process_index_gc(Arc::clone(&ctx)));
  
      // Bounds the number of in-flight deferred handler futures (see
      // `DEFER_MAX_INFLIGHT`). Shared across all notifications this supervisor
-@@ -2475,14 +2621,13 @@ pub async fn supervisor(
+     // processes.
+     let defer_sem = Arc::new(tokio::sync::Semaphore::new(DEFER_MAX_INFLIGHT));
+ 
+-    // Edge-triggered drain: each `readable().await` returns once per
+-    // epoll edge, then we drain the kernel queue via `probe_notif_fd`
+-    // until empty. The drain is necessary because tokio's AsyncFd is
+-    // edge-triggered and `recv_notif` does not signal "would block",
+-    // so a burst of arrivals between two `readable().await` calls
+-    // would coalesce into a single wake event.
+-    //
+-    // Notifications are processed sequentially (not spawned) to avoid
+-    // mutex contention between concurrent handlers.
++    let rt_handle = tokio::runtime::Handle::current();
++    if rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
++        // Dedicated blocking poll(-1) loop avoids epoll_wait + 2x poll(0) and
++        // Tokio reactor wakeups on every intercepted syscall, while still
++        // observing POLLHUP cleanly when all tracees exit.
++        let _ = startup.send(Ok(()));
++        let loop_ctx = Arc::clone(&ctx);
++        let loop_table = Arc::clone(&dispatch_table);
++        let loop_sem = Arc::clone(&defer_sem);
++        let _ = tokio::task::spawn_blocking(move || {
++            let _owned = notif_fd;
++            let fd = _owned.as_raw_fd();
++            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
++            loop {
++                pfd.revents = 0;
++                let r = unsafe { libc::poll(&mut pfd, 1, -1) };
++                if r < 0 {
++                    if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
++                        continue;
++                    }
++                    break;
++                }
++                if (pfd.revents & libc::POLLIN) != 0 {
++                    let notif = match recv_notif(fd) {
++                        Ok(n) => n,
++                        Err(e) if matches!(e.raw_os_error(), Some(libc::EINTR | libc::ENOENT)) => continue,
++                        Err(_) => break,
++                    };
++                    rt_handle.block_on(handle_notification(notif, &loop_ctx, &loop_table, fd, &loop_sem));
++                } else if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
++                    break;
++                }
++            }
++        }).await;
++        gc.abort();
++        return;
++    }
++
++    // CurrentThread fallback: register with Tokio's AsyncFd IO driver.
++    let async_fd = match tokio::io::unix::AsyncFd::with_interest(
++        notif_fd,
++        tokio::io::Interest::READABLE,
++    ) {
++        Ok(fd) => fd,
++        Err(err) => {
++            gc.abort();
++            let _ = startup.send(Err(err));
++            return;
++        }
++    };
++    let fd = async_fd.get_ref().as_raw_fd();
++    let _ = startup.send(Ok(()));
++
+     'outer: loop {
+         let mut ready = match async_fd.readable().await {
+             Ok(r) => r,
+@@ -2450,14 +2619,6 @@ pub async fn supervisor(
+                     let notif = match recv_notif(fd) {
+                         Ok(n) => n,
+                         Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+-                        // The notification the probe saw can be withdrawn
+-                        // before RECV picks it up: the target was killed
+-                        // while the notification was being generated
+-                        // (seccomp_unotify(2), RECV ENOENT). Other tasks'
+-                        // notifications may still be queued or coming, so
+-                        // this is an empty probe, not a dead fd. Breaking
+-                        // here retired the whole supervisor and parked
+-                        // every later intercepted syscall forever.
+                         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                         Err(_) => break 'outer,
+                     };
+@@ -2475,14 +2636,13 @@ pub async fn supervisor(
  /// Periodic sweep that drops `ProcessIndex` entries for exited PIDs.
  /// Per-process state hangs off these entries via `Arc`, so dropping
  /// them releases everything in one step.
@@ -6072,7 +6235,7 @@ index abcd92c..c155a86 100644
      }
  }
  
-@@ -2538,14 +2683,25 @@ pub(crate) fn spawn_pid_watcher(
+@@ -2538,14 +2698,25 @@ pub(crate) fn spawn_pid_watcher(
  /// killing innocent workloads. Only a thread-group leader's entry carries
  /// a charge, so crediting whatever this entry holds is self-limiting.
  pub(crate) async fn cleanup_pid(ctx: &super::ctx::SupervisorCtx, key: super::state::PidKey) {
@@ -6105,7 +6268,7 @@ index abcd92c..c155a86 100644
  }
  
  // ============================================================
-@@ -2595,7 +2751,7 @@ mod tests {
+@@ -2595,7 +2766,7 @@ mod tests {
                  .map(|s| s.to_vec())
                  .ok_or_else(|| NotifError::Supervisor("read past fake memory".into()))
          };

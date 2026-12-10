@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import path from "node:path";
 import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
 import type { AgentRuntime, AgentRuntimeEvents, AgentStartInput } from "./agent-integration.ts";
@@ -58,7 +59,11 @@ export function createPatternPlanSource({
 	readonly store?: PatternAwareStore | Promise<PatternAwareStore>;
 }): PatternPlanSourceController {
 	cwd = path.resolve(cwd);
-	const patternActionSemantics = patternAwareActionSemantics(actionSemantics, cwd);
+	const patternActionSemantics = patternAwareActionSemantics(
+		actionSemantics,
+		cwd,
+		(target) => statSync(path.resolve(cwd, target), { throwIfNoEntry: false }) !== undefined,
+	);
 	let openedStore:
 		| {
 				readonly key: string;

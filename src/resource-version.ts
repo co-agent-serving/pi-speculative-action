@@ -1573,13 +1573,21 @@ export class ResourceReadView {
 							objectBytes: _objectBytes,
 							...data
 						} = selected;
+						const metaDep =
+							selected.metadata?.dependency && observations.has(selected.metadata.dependency)
+								? selected.metadata.dependency
+								: undefined;
 						aggregate.capture(target, {
 							...data,
 							computation: selected.type === "file" && selected.content ? selected.computation : undefined,
-							metadata: selected.metadata && {
-								...selected.metadata,
-								computation: undefined,
-							},
+							metadata:
+								selected.metadata && (metaDep !== undefined || selected.metadata.size !== undefined)
+									? {
+											...selected.metadata,
+											dependency: metaDep,
+											computation: undefined,
+										}
+									: undefined,
 						});
 					}
 				}
@@ -1589,10 +1597,17 @@ export class ResourceReadView {
 				[...aggregate.entries],
 				async ([target, entry]): Promise<PersistentResourceEntry> => {
 					const { type, realPath, dependency } = entry;
-					const metadata = entry.metadata && {
-						dependency: entry.metadata.dependency,
-						size: entry.metadata.size,
-					};
+					const metaDep =
+						entry.metadata?.dependency && observations.has(entry.metadata.dependency)
+							? entry.metadata.dependency
+							: undefined;
+					const metadata =
+						entry.metadata && (metaDep !== undefined || entry.metadata.size !== undefined)
+							? {
+									...(metaDep !== undefined ? { dependency: metaDep } : {}),
+									...(entry.metadata.size !== undefined ? { size: entry.metadata.size } : {}),
+								}
+							: undefined;
 					let content: ChunkedContentManifest | undefined;
 					if (type === "file" && entry.content) {
 						const bytes = entry.content;
@@ -2197,40 +2212,53 @@ async function watchReadonlyFilesystem(
 		throw error;
 	}
 }
-const parsedPersistentPayloads = new WeakMap<
-	StoredInputVersion,
-	{
-		readonly root: string;
-		readonly payload: PersistentResourcePayload;
-		readonly observationsByKey: ReadonlyMap<string, ResourceObservation>;
-		readonly preparationsByKey: ReadonlyMap<string, PersistentPreparation>;
-	}
->();
+type ParsedVerifiedRecord =
+	| {
+			readonly root: string;
+			readonly invalid?: undefined;
+			readonly payload: PersistentResourcePayload;
+			readonly observationsByKey: ReadonlyMap<string, ResourceObservation>;
+			readonly preparationsByKey: ReadonlyMap<string, PersistentPreparation>;
+	  }
+	| {
+			readonly root: string;
+			readonly invalid: string;
+	  };
+const parsedPersistentPayloads = new WeakMap<StoredInputVersion, ParsedVerifiedRecord>();
 function parseVerifiedPersistentRecord(record: StoredInputVersion, root: string) {
 	const cached = parsedPersistentPayloads.get(record);
-	if (cached && cached.root === root) return cached;
-	const payload = parsePersistentResourcePayload(record.payload, root);
-	const references = new Map<Sha256Digest, number>();
-	for (const [, entry] of payload.entries) {
-		for (const reference of entry.content?.chunks ?? [])
-			if (reference) validateArtifact(reference, references);
+	if (cached && cached.root === root) {
+		if (cached.invalid !== undefined) throw new Error(cached.invalid);
+		return cached;
 	}
-	const preparationsByKey = new Map<string, PersistentPreparation>();
-	for (const item of payload.preparations) {
-		validateArtifact(item.value, references);
-		const composite = `${item.binding}\0${item.key}`;
-		if (!preparationsByKey.has(composite)) preparationsByKey.set(composite, item);
+	try {
+		const payload = parsePersistentResourcePayload(record.payload, root);
+		const references = new Map<Sha256Digest, number>();
+		for (const [, entry] of payload.entries) {
+			for (const reference of entry.content?.chunks ?? [])
+				if (reference) validateArtifact(reference, references);
+		}
+		const preparationsByKey = new Map<string, PersistentPreparation>();
+		for (const item of payload.preparations) {
+			validateArtifact(item.value, references);
+			const composite = `${item.binding}\0${item.key}`;
+			if (!preparationsByKey.has(composite)) preparationsByKey.set(composite, item);
+		}
+		if (
+			record.artifacts.length !== references.size ||
+			record.artifacts.some((reference) => references.get(reference.digest) !== reference.size)
+		)
+			throw new Error("persistent input artifact closure mismatch");
+		const observationsByKey = new Map<string, ResourceObservation>();
+		for (const obs of payload.observations) observationsByKey.set(dependencyKey(obs), obs);
+		const entry = { root, payload, observationsByKey, preparationsByKey };
+		parsedPersistentPayloads.set(record, entry);
+		return entry;
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		parsedPersistentPayloads.set(record, { root, invalid: message });
+		throw error;
 	}
-	if (
-		record.artifacts.length !== references.size ||
-		record.artifacts.some((reference) => references.get(reference.digest) !== reference.size)
-	)
-		throw new Error("persistent input artifact closure mismatch");
-	const observationsByKey = new Map<string, ResourceObservation>();
-	for (const obs of payload.observations) observationsByKey.set(dependencyKey(obs), obs);
-	const entry = { root, payload, observationsByKey, preparationsByKey };
-	parsedPersistentPayloads.set(record, entry);
-	return entry;
 }
 export class ResourceVersionManager {
 	private epoch = 0;
@@ -3147,6 +3175,9 @@ export class ResourceInputSession {
 			} catch {
 				signal.throwIfAborted();
 				store.signal.throwIfAborted();
+				// A structurally invalid record cannot satisfy any single-target slice either.
+				const parsed = parsedPersistentPayloads.get(record);
+				if (parsed && parsed.root === manager.root && parsed.invalid !== undefined) return {};
 				// An invalid historical input leaves the current filesystem authoritative.
 				return { record };
 			}
@@ -3227,9 +3258,12 @@ export class ResourceInputSession {
 						yield full.token;
 						continue;
 					}
+					if (!full.record) continue;
 				}
 				const record = await loadRecord(id);
 				if (!record) continue;
+				const knownInvalid = parsedPersistentPayloads.get(record);
+				if (knownInvalid && knownInvalid.root === manager.root && knownInvalid.invalid !== undefined) continue;
 				const entries = (record.payload as { entries?: unknown[] } | null)?.entries;
 				const preparations = (record.payload as { preparations?: unknown[] } | null)?.preparations;
 				const worthSlicing =

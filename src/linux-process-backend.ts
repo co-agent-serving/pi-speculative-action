@@ -1251,6 +1251,10 @@ export class LinuxProcessReuseBackend {
 			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${reasons.join(",")}`, "tainted");
 			return;
 		}
+		if (observation.paths.length > speculativeConfig().processReuse.maxObservedInputs) {
+			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:observed_inputs_limit`, "tainted");
+			return;
+		}
 		const { dependencies, taints } = await captureActorDependencies(
 			observation,
 			sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
@@ -1306,6 +1310,10 @@ export class LinuxProcessReuseBackend {
 		const captured = new Map<string, BorrowedFileDigest>();
 		const denied = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
 		const inputs = observation.paths.filter((input) => input.role !== "metadata" && !input.lookupFailure && pathContains(root, input.path));
+		if (!sealDependencies && inputs.length > speculativeConfig().processReuse.maxObservedInputs) {
+			if (publish) await this.publishFileInputs(files, undefined, readView);
+			return captured;
+		}
 		return withFilesystemReadView(readView, async (view) => {
 			if (inputs.length) {
 				const named = await mapFilesystem(inputs, async (input) => {

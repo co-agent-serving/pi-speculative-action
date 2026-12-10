@@ -53,6 +53,7 @@ import {
 	type ToolFilesystemOperations,
 } from "./resource-version.ts";
 import { PendingTasks, SharedAbortScope } from "./runtime-lifecycle.ts";
+import { TimelineInterval } from "./task-timing.ts";
 const requirePi = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const { Minimatch } = requirePi("minimatch") as {
 	Minimatch: new (
@@ -714,9 +715,10 @@ async function prepareGrepEngine() {
 			const limit = Math.min(maxDirectoryEntries, maxEntries);
 			if (!limit) throw resourceBudgetError("search entry budget");
 			if (withinRawEntryBudget(target, limit)) return;
-			// The captured walk prunes directories only on negative or positive multi-segment globs;
-			// single-segment positive globs still inspect all non-ignored directories.
+			// Count both files and their unique unseen parent directories to match walkSearchInputs' entryLimit.
 			let entries = 1;
+			const seenDirs = new Set<string>([target]);
+			let remainder = "";
 			const parsed = parseGrepGlob(query.glob, speculativeConfig().search.braceExpandMax);
 			const budgetGlob =
 				query.glob && (parsed?.negative || (parsed?.prunable && relativeFilesystemPath(cwd, target) !== undefined))
@@ -725,19 +727,30 @@ async function prepareGrepEngine() {
 			const child = spawn(executable, ["--no-config", "--hidden", ...paths(budgetGlob, true), "--files", "--null", "--", target], {
 				cwd, env: environment, signal, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
 			});
+			const recordFile = (filePath: string) => {
+				if (!filePath || entries > limit) return;
+				entries++;
+				for (let dir = path.dirname(filePath); dir && dir !== path.dirname(dir) && !seenDirs.has(dir); dir = path.dirname(dir)) {
+					seenDirs.add(dir);
+					if (++entries > limit) break;
+				}
+				if (entries > limit) child.kill();
+			};
 			await new Promise<void>((resolve, reject) => {
 				child.once("error", reject);
 				child.once("close", () => resolve());
 				child.stdout.on("data", (chunk: Buffer) => {
 					if (entries > limit) return;
-					for (let i = chunk.indexOf(0); i >= 0; i = chunk.indexOf(0, i + 1)) {
-						if (++entries > limit) {
-							child.kill();
-							break;
-						}
+					const text = remainder + chunk.toString("utf8");
+					const parts = text.split("\0");
+					remainder = parts.pop() ?? "";
+					for (const part of parts) {
+						recordFile(part);
+						if (entries > limit) break;
 					}
 				});
 			});
+			if (remainder) recordFile(remainder);
 			signal.throwIfAborted();
 			if (entries > limit) throw resourceBudgetError("search entry budget");
 		};
@@ -853,58 +866,66 @@ async function runCapturedGrep(
 	if (selection.kind === "entry_limit") throw resourceBudgetError("search entry budget");
 	const { files } = selection;
 	for (const [name, size] of selection.ruleInputs) charge(name, size);
-	let pending: { source: string; inputs: ToolFilesystemOperations; signal: AbortSignal }[] = [];
+	let pending: {
+		source: string;
+		inputs: ToolFilesystemOperations;
+		signal: AbortSignal;
+		run: <T>(fn: () => T) => T;
+	}[] = [];
 	let batch: Promise<GrepMatch[][]> | undefined;
 	const enqueue = (source: string, inputs: ToolFilesystemOperations, signal: AbortSignal) => {
-		const index = pending.push({ source, inputs, signal }) - 1;
-		batch ??= new Promise<void>(setImmediate).then(async () => {
-			const inputs = pending;
-			pending = [];
-			batch = undefined;
-			const root = await fs.mkdtemp(path.join(engine.root, "matches-"));
-			const scope = new SharedAbortScope();
-			const release = inputs.map((item) => scope.acquire(item.signal));
-			try {
-				const stats = await Promise.allSettled(
-					inputs.map((item) =>
-						item.source
-							? Promise.resolve(item.inputs.stat!(item.source, "type"))
-							: Promise.resolve({ size: 0 }),
-					),
-				);
-				const sizes = inputs.map((item, index) => {
-					scope.signal.throwIfAborted();
-					const settled = stats[index]!;
-					if (settled.status === "rejected") throw settled.reason;
-					if (!item.source) return 0;
-					const { size } = settled.value;
-					if (!isSafeCount(size)) throw new Error("search input size unavailable");
-					charge(item.source, size);
-					return size;
-				});
-				const contents = await Promise.allSettled(
-					inputs.map(async (item, index) => {
+		const run = AsyncLocalStorage.snapshot();
+		const index = pending.push({ source, inputs, signal, run }) - 1;
+		batch ??= new Promise<void>(setImmediate).then(() =>
+			TimelineInterval.collect(async () => {
+				const inputs = pending;
+				pending = [];
+				batch = undefined;
+				const root = await fs.mkdtemp(path.join(engine.root, "matches-"));
+				const scope = new SharedAbortScope();
+				const release = inputs.map((item) => scope.acquire(item.signal));
+				try {
+					const stats = await Promise.allSettled(
+						inputs.map((item) =>
+							item.source
+								? item.run(() => Promise.resolve(item.inputs.stat!(item.source, "type")))
+								: Promise.resolve({ size: 0 }),
+						),
+					);
+					const sizes = inputs.map((item, index) => {
 						scope.signal.throwIfAborted();
-						const content = item.source
-							? await item.inputs.readFile(item.source, sizes[index]! + 1)
-							: Buffer.alloc(0);
-						if (item.source) assert.equal(content.length, sizes[index]!, "search input size changed");
-						const stagedPath = path.join(root, String(index));
-						if (process.platform === "linux" && content.length <= 65536) writeFileSync(stagedPath, content);
-						else await fs.writeFile(stagedPath, content);
-					}),
-				);
-				for (const settled of contents) if (settled.status === "rejected") throw settled.reason;
-				const args = ["--", query.pattern, root];
-				if (query.ignoreCase) args.unshift("--ignore-case");
-				if (query.literal) args.unshift("--fixed-strings");
-				const byFile = await engine.execute(root, args, scope.signal);
-				return inputs.map((_, index) => byFile.get(String(index)) ?? []);
-			} finally {
-				for (const withdraw of release) withdraw();
-				engine.cleanup(root);
-			}
-		});
+						const settled = stats[index]!;
+						if (settled.status === "rejected") throw settled.reason;
+						if (!item.source) return 0;
+						const { size } = settled.value;
+						if (!isSafeCount(size)) throw new Error("search input size unavailable");
+						charge(item.source, size);
+						return size;
+					});
+					const contents = await Promise.allSettled(
+						inputs.map(async (item, index) => {
+							scope.signal.throwIfAborted();
+							const content = item.source
+								? await item.run(() => item.inputs.readFile(item.source, sizes[index]! + 1))
+								: Buffer.alloc(0);
+							if (item.source) assert.equal(content.length, sizes[index]!, "search input size changed");
+							const stagedPath = path.join(root, String(index));
+							if (process.platform === "linux" && content.length <= 65536) writeFileSync(stagedPath, content);
+							else await fs.writeFile(stagedPath, content);
+						}),
+					);
+					for (const settled of contents) if (settled.status === "rejected") throw settled.reason;
+					const args = ["--", query.pattern, root];
+					if (query.ignoreCase) args.unshift("--ignore-case");
+					if (query.literal) args.unshift("--fixed-strings");
+					const byFile = await engine.execute(root, args, scope.signal);
+					return inputs.map((_, index) => byFile.get(String(index)) ?? []);
+				} finally {
+					for (const withdraw of release) withdraw();
+					engine.cleanup(root);
+				}
+			}).then((evaluation) => evaluation.output),
+		);
 		return batch.then((results) => {
 			signal.throwIfAborted();
 			return results[index]!;

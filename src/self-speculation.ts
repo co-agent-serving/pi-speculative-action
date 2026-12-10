@@ -282,7 +282,7 @@ export class ActorForkPlanSource {
 			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
-		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates;
+		pending.retryAt = pending.outputChunks + pending.schedule.retryStreamUpdates * (1 << pending.attempts);
 		pending.attempts++;
 		return {
 			attempt: pending.attempts,
