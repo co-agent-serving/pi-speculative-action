@@ -751,6 +751,7 @@ function assembleAgentExecutionHost(
 			turnID: string;
 			lastDecision: number;
 			run: SpeculativeRun<ToolSettlement>;
+			startedAt: number;
 			after?: string;
 			descriptor?: CandidateEventDescriptor;
 			state: PredictionState;
@@ -1230,6 +1231,7 @@ function assembleAgentExecutionHost(
 						key,
 						turnID,
 						run,
+						startedAt: performance.now(),
 						after,
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
 						descriptor: owners.get(run.runID),
@@ -1522,6 +1524,17 @@ function assembleAgentExecutionHost(
 		}
 	};
 	const releaseUnmatchedUnbounded = (keep: readonly ActionKey[], excludePreview: boolean) => {
+		const unbounded = keep.filter((target) => actionSemantics.effect(target) === "unbounded");
+		const allMatched =
+			!unbounded.length ||
+			unbounded.every((target) =>
+				[...predictions.values()].some(
+					(p) => p.lastDecision <= decision && !p.after && actionKeyMatch(p.key, target),
+				),
+			);
+		const now = performance.now();
+		const minHeadStartMs = speculativeConfig().runtime.exclusiveJoinWaitBaseMs;
+		let retainedUnmatched = allMatched ? 0 : 1;
 		for (const [id, p] of predictions.entries()) {
 			if (
 				p.state.kind !== "running" ||
@@ -1533,6 +1546,10 @@ function assembleAgentExecutionHost(
 				keep.some((target) => actionKeyMatch(p.key, target))
 			)
 				continue;
+			if (retainedUnmatched > 0 && now - p.startedAt >= minHeadStartMs) {
+				retainedUnmatched--;
+				continue;
+			}
 			void releaseRun(id);
 		}
 	};

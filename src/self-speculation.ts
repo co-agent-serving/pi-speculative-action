@@ -422,7 +422,6 @@ interface TurnState {
 	providerPayload?: unknown;
 	forkContextCached?: boolean;
 	forkContextPrewarmFallback?: boolean;
-	lastCommittedBatchKey?: string;
 	readonly actorActionKeys: Set<string>;
 	readonly forkCandidateKeys: Set<string>;
 	readonly agreedForkKeys: Set<string>;
@@ -791,10 +790,7 @@ export class SelfSpeculationCoordinator {
 				const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
 				const batches = settings.forkActionEnabled ? (outcome?.batches ?? []) : [];
 				if (settings.forkActionEnabled && outcome?.committed && batches.length) {
-					const batchKey = batches.map((batch) => batch.id).join(",");
-					const stabilized = state.lastCommittedBatchKey === batchKey;
-					state.lastCommittedBatchKey = batchKey;
-					if (exhausted || stabilized) this.actorForkPlanSource.publish(state.turnID, batches);
+					if (exhausted) this.actorForkPlanSource.publish(state.turnID, batches);
 					else this.actorForkPlanSource.emit(state.turnID, batches);
 					this.reconcileForkMatches(state);
 					return;

@@ -1071,9 +1071,9 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				const budgetFor = (record: HandoffRecord) => {
 					if (exclusiveJoinWaitMaxMs <= 0) return undefined;
 					if (knownMs > 0) return Math.max(exclusiveJoinWaitBaseMs, Math.round(knownMs));
-					// Do not block the authoritative Actor on an unproven in-flight child with no prior replayable history.
-					if (!producer && record.state.status === "running") return 0;
 					const headStartMs = Math.max(0, acquireStartedAt - record.startedAt);
+					if (!producer && record.state.status === "running")
+						return headStartMs >= exclusiveJoinWaitBaseMs ? Math.min(exclusiveJoinWaitMaxMs, Math.round(headStartMs)) : 0;
 					return Math.min(exclusiveJoinWaitMaxMs, Math.max(exclusiveJoinWaitBaseMs, Math.round(headStartMs)));
 				};
 				const eligible =

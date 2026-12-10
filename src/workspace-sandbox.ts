@@ -1780,8 +1780,13 @@ export class WorkspaceSandboxService {
 					}
 				});
 		}
-		if (this.liveOverlayOptions.has(watchKey) && this.sourceBaselines.has(watchKey))
-			this.scheduleStageLiveOverlay(sourceRoot, watchKey);
+		if (this.liveOverlayOptions.has(watchKey)) {
+			if (this.sourceBaselines.has(watchKey)) this.scheduleStageLiveOverlay(sourceRoot, watchKey);
+			else
+				this.trackBackground(
+					this.warmLiveOverlayBaseline(sourceRoot).then(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey)),
+				);
+		}
 	}
 	async fingerprint(options: WorkspaceSandboxOptions = {}): Promise<string> {
 		this.assertOpen();
@@ -2805,7 +2810,16 @@ export class WorkspaceSandboxService {
 				const versions = this.getWatcher(sourceRoot);
 				if (cachedBaseline.baselineCursor?.manager !== versions) return;
 				const priorDelta = versions.changesSince(cachedBaseline.baselineCursor);
-				if (priorDelta.uncertain || priorDelta.paths.length > 0) return;
+				if (priorDelta.uncertain || priorDelta.paths.length > 0) {
+					this.invalidateStagedOverlays(watchKey);
+					if (!this.baselineWarmups.has(watchKey))
+						this.trackBackground(
+							this.warmLiveOverlayBaseline(sourceRoot, undefined, true).then(() =>
+								this.scheduleStageLiveOverlay(sourceRoot, watchKey),
+							),
+						);
+					return;
+				}
 				const cursor = await versions.observeChanges();
 				stagedLeases.adopt(cursor, (item) => item.release());
 				if (!cursor.watching || signal.aborted || this.lifetime.sealed) return;
@@ -2941,25 +2955,107 @@ export class WorkspaceSandboxService {
 		}
 		return stored;
 	}
-	private warmLiveOverlayBaseline(sourceRoot: string, signal?: AbortSignal): Promise<void> {
+	private classifyWatchedBaselineDelta(
+		sourceRoot: string,
+		cachedBaseline: SourceBaselineEntry,
+		versions: ResourceVersionManager,
+		excludes: readonly string[],
+	): SourceBaselineScan | undefined {
+		if (!cachedBaseline.baselineCursor?.watching || cachedBaseline.baselineCursor.manager !== versions)
+			return undefined;
+		const watched = versions.changesSince(cachedBaseline.baselineCursor);
+		if (!watched.uncertain && watched.paths.length === 0) return "unchanged";
+		if (watched.uncertain || watched.paths.length > WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries)
+			return undefined;
+		const dirtyDirSet = new Set<string>();
+		const dirtyFileSet = new Set<string>();
+		for (const changedPath of watched.paths) {
+			const rel = relativeFilesystemPath(sourceRoot, changedPath);
+			if (rel === undefined) continue;
+			if (rel && rel.split(path.sep).some((seg) => excludes.includes(seg))) continue;
+			const prior = cachedBaseline.captured.entries.get(rel);
+			if (!prior) {
+				const parentRel = rel ? path.dirname(rel) : "";
+				const normalizedParent = parentRel === "." ? "" : parentRel;
+				if (cachedBaseline.captured.entries.get(normalizedParent)?.entry.kind === "directory") {
+					dirtyDirSet.add(normalizedParent);
+				} else {
+					return undefined;
+				}
+			} else if (prior.entry.kind === "symlink" || prior.entry.kind === "unsupported") {
+				return undefined;
+			} else if (prior.entry.kind === "directory") {
+				dirtyDirSet.add(rel);
+			} else {
+				dirtyFileSet.add(rel);
+			}
+		}
+		if (dirtyDirSet.size + dirtyFileSet.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries)
+			return undefined;
+		return dirtyDirSet.size || dirtyFileSet.size
+			? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
+			: "unchanged";
+	}
+	private warmLiveOverlayBaseline(sourceRoot: string, signal?: AbortSignal, refreshStale = false): Promise<void> {
 		const watchKey = filesystemPathKey(sourceRoot);
 		const existing = this.baselineWarmups.get(watchKey);
 		if (existing) return existing;
 		const configured = speculativeConfig().filesystem;
 		const excludesKey = configured.excludes.join("\0");
 		const cached = this.sourceBaselines.get(watchKey);
-		if (cached && cached.maxTreeBytes === configured.maxTreeBytes && cached.excludesKey === excludesKey)
-			return Promise.resolve();
+		const matchesConfig =
+			cached && cached.maxTreeBytes === configured.maxTreeBytes && cached.excludesKey === excludesKey;
+		if (matchesConfig && !refreshStale) return Promise.resolve();
 		const task = (async () => {
 			signal?.throwIfAborted();
+			const versions = process.platform === "linux" ? this.getWatcher(sourceRoot) : undefined;
+			let scan: SourceBaselineScan = "full";
+			if (matchesConfig && versions) {
+				const fastScan = this.classifyWatchedBaselineDelta(sourceRoot, cached, versions, configured.excludes);
+				if (fastScan === "unchanged") return;
+				scan =
+					fastScan ??
+					(await scanSourceBaselineChanges(sourceRoot, cached.captured, cached.capturedAtMs, signal));
+				if (scan === "unchanged") return;
+			}
 			let baselineCursor: ResourceVersionToken | undefined;
-			if (process.platform === "linux") {
-				const token = await this.getWatcher(sourceRoot).observeChanges().catch(() => undefined);
+			if (versions) {
+				const token = await versions.observeChanges().catch(() => undefined);
 				if (token?.watching) baselineCursor = token;
 				else if (token) await Promise.resolve(token.release()).catch(() => {});
 			}
-			const capturedAtMs = Date.now();
-			const captured = await new WorkspaceStructureCapture(sourceRoot, { signal }).captureVersions();
+			let captured: WorkspaceCapturedVersions | undefined;
+			let capturedAtMs = Date.now();
+			if (matchesConfig && typeof scan === "object") {
+				const refreshed = await withFilesystemReadView(undefined, (view) =>
+					refreshSourceBaseline(
+						sourceRoot,
+						cached.captured,
+						scan,
+						configured.excludes,
+						configured.maxTreeEntries,
+						configured.maxTreeBytes,
+						view,
+						undefined,
+						undefined,
+						undefined,
+						signal,
+						false,
+					),
+				).catch(() => undefined);
+				if (refreshed) {
+					captured = refreshed.captured;
+					capturedAtMs = refreshed.capturedAtMs;
+				}
+			}
+			if (!captured) {
+				capturedAtMs = Date.now();
+				captured = await new WorkspaceStructureCapture(sourceRoot, { signal }).captureVersions().catch((error: unknown) => {
+					if (error instanceof WorkspaceSizeLimit && error.paths.length)
+						this.oversize = { root: sourceRoot, witness: error };
+					throw error;
+				});
+			}
 			signal?.throwIfAborted();
 			if (!captured.snapshot.complete || this.lifetime.sealed) {
 				if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
@@ -3573,49 +3669,9 @@ export class WorkspaceSandboxService {
 				cachedBaseline.pools.every((pool) => !pool.closed);
 			let baselineScan: SourceBaselineScan = "full";
 			if (baselineUsable) {
-				if (cachedBaseline.baselineCursor?.watching && cachedBaseline.baselineCursor.manager === versions) {
-					const watched = versions.changesSince(cachedBaseline.baselineCursor);
-					if (!watched.uncertain && watched.paths.length === 0) {
-						baselineScan = "unchanged";
-					} else if (!watched.uncertain && watched.paths.length <= WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries) {
-						const dirtyDirSet = new Set<string>();
-						const dirtyFileSet = new Set<string>();
-						let fallbackFull = false;
-						for (const changedPath of watched.paths) {
-							const rel = relativeFilesystemPath(sourceRoot, changedPath);
-							if (rel === undefined) continue;
-							if (rel && rel.split(path.sep).some((seg) => configured.excludes.includes(seg))) continue;
-							const prior = cachedBaseline.captured.entries.get(rel);
-							if (!prior) {
-								const parentRel = rel ? path.dirname(rel) : "";
-								const normalizedParent = parentRel === "." ? "" : parentRel;
-								if (cachedBaseline.captured.entries.get(normalizedParent)?.entry.kind === "directory") {
-									dirtyDirSet.add(normalizedParent);
-								} else {
-									fallbackFull = true;
-									break;
-								}
-							} else if (prior.entry.kind === "symlink" || prior.entry.kind === "unsupported") {
-								fallbackFull = true;
-								break;
-							} else if (prior.entry.kind === "directory") {
-								dirtyDirSet.add(rel);
-							} else {
-								dirtyFileSet.add(rel);
-							}
-						}
-						if (!fallbackFull && dirtyDirSet.size + dirtyFileSet.size <= WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries) {
-							baselineScan = dirtyDirSet.size || dirtyFileSet.size
-								? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
-								: "unchanged";
-						} else {
-							registerBaselineRefresh();
-							baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
-						}
-					} else {
-						registerBaselineRefresh();
-						baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
-					}
+				const fastScan = this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes);
+				if (fastScan !== undefined) {
+					baselineScan = fastScan;
 				} else {
 					registerBaselineRefresh();
 					baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
