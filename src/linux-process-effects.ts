@@ -17,6 +17,7 @@ import {
 	settledFilesystemStat,
 } from "./filesystem-evidence.ts";
 import {
+	containsAnyFilesystemPath,
 	containsFilesystemPath as pathContains,
 	ignoreMissing,
 	slash,
@@ -444,7 +445,7 @@ export function classifyObservedSpecialPath(
 ): "ignored" | ProvenanceTaint | undefined {
 	if (
 		(includeStableDevices && settings.stableDevices.includes(observedPath)) ||
-		settings.kernelConfigurationPaths.some((root) => pathContains(root, observedPath))
+		containsAnyFilesystemPath(settings.kernelConfigurationPaths, observedPath)
 	)
 		return "ignored";
 	// A process reading its own state, or the host's CPU, sysctl, and cgroup limits, observes this one run like the clock or its pid.
@@ -512,7 +513,7 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 			const entry = await probeAt(prefix);
 			leaf = entry;
 			if (entry.link) {
-				if (entry.resolvedLink && deniedPaths.some((denied) => pathContains(denied, entry.resolvedLink!)))
+				if (entry.resolvedLink && containsAnyFilesystemPath(deniedPaths, entry.resolvedLink!))
 					throw new Error(`actor_denied_input:${entry.resolvedLink}`);
 				links.push(entry.link);
 			}

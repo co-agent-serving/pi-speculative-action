@@ -7,7 +7,6 @@ import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
 import {
 	DEFAULT_SPECULATIVE_CONFIG,
 	nonNegativeInteger,
-	probability as probabilitySetting,
 	settingsParser,
 	speculativeConfig,
 } from "./config-schema.ts";
@@ -25,7 +24,7 @@ import { type PredictionSettlement, type ResolutionStage } from "./settlement.ts
 
 const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settingsParser(
 	DEFAULT_SPECULATIVE_CONFIG.pattern,
-	{ maxFutureGap: nonNegativeInteger, futureGapCoverage: probabilitySetting },
+	{ maxFutureGap: nonNegativeInteger },
 );
 
 export type PatternAwareSettings = Readonly<typeof patternAwareDefaults>;
@@ -208,12 +207,11 @@ export function patternAwarePersistenceFile(workspace: string, stateDirectory?: 
 	return path.join(root, "pattern-aware", `${sha256Digest(path.resolve(workspace)).slice(7, 39)}.json`);
 }
 
-function eventSignature(event: Pick<PatternAwareEventInput, "tool" | "patternIdentity" | "outcome" | "operation" | "cardinality">): string {
+function eventSignature(event: Pick<PatternAwareEventInput, "tool" | "patternIdentity" | "outcome" | "operation">): string {
 	return stableStringify({
 		t: event.patternIdentity ?? event.tool,
 		o: event.outcome,
 		...(event.operation ? { op: event.operation } : {}),
-		...(event.cardinality ? { c: event.cardinality } : {}),
 	});
 }
 
@@ -607,7 +605,8 @@ export class PatternAwareStore {
 			const total = Math.max(1, this.contextTotals.get(ctxKey) ?? 0);
 
 			for (const rule of rules) {
-				if (rule.occurrences < minOcc || visitedSet.has(rule.id)) continue;
+				const requiredOccurrences = rule.kind === "output_path" && rule.contextLength === 1 ? 1 : minOcc;
+				if (rule.occurrences < requiredOccurrences || visitedSet.has(rule.id)) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
 				if (identities && rule.patternIdentity && identities[rule.tool] && identities[rule.tool] !== rule.patternIdentity)
 					continue;

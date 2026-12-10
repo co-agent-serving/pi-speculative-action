@@ -59,4 +59,9 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 export interface CallGenerator {
 	start(turn: GeneratorTurn): void | Promise<void>;
 	peers?(turn: GeneratorTurn, source: string, calls: readonly CompletedCall[]): void | Promise<void>;
+	/** Triggered while a single authoritative Actor tool call has been executing past the lookahead delay. */
+	onLongAction?(
+		turn: GeneratorTurn,
+		call: { readonly id: string; readonly tool: string; readonly input: Record<string, unknown> },
+	): void | Promise<void>;
 }

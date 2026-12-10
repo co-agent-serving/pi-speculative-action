@@ -126,18 +126,18 @@ function isNormalizedAbsolutePosix(value: string, rejectBackslash = false): bool
 	if (len === 0 || value.charCodeAt(0) !== 47) return false;
 	if (len === 1) return rejectBackslash;
 	if (value.charCodeAt(len - 1) === 47) return false;
-	let segStart = 1;
-	for (let i = 1; i <= len; i++) {
-		const ch = i < len ? value.charCodeAt(i) : 47;
-		if (ch === 47) {
-			const segLen = i - segStart;
-			if (segLen === 0) return false;
-			if (segLen === 1 && value.charCodeAt(segStart) === 46) return false;
-			if (segLen === 2 && value.charCodeAt(segStart) === 46 && value.charCodeAt(segStart + 1) === 46) return false;
-			segStart = i + 1;
-		} else if (rejectBackslash && ch === 92) {
+	if (rejectBackslash && value.indexOf("\\") !== -1) return false;
+	if (value.indexOf("//") !== -1) return false;
+	let idx = value.indexOf("/.");
+	while (idx !== -1) {
+		const next = idx + 2;
+		if (
+			next === len ||
+			value.charCodeAt(next) === 47 ||
+			(value.charCodeAt(next) === 46 && (next + 1 === len || value.charCodeAt(next + 1) === 47))
+		)
 			return false;
-		}
+		idx = value.indexOf("/.", next);
 	}
 	return true;
 }
@@ -168,6 +168,51 @@ export function relativeFilesystemPath(root: string, target: string): string | u
 }
 export const containsFilesystemPath = (root: string, target: string): boolean =>
 	relativeFilesystemPath(root, target) !== undefined;
+const posixPrefixMatchers = new WeakMap<readonly string[], (target: string) => boolean>();
+/** Fast membership check for whether `target` is inside any root in `roots` (cached per array instance on POSIX). */
+export function containsAnyFilesystemPath(roots: readonly string[], target: string): boolean {
+	if (!roots.length) return false;
+	if (path.sep !== "/") return roots.some((root) => containsFilesystemPath(root, target));
+	let matcher = posixPrefixMatchers.get(roots);
+	if (!matcher) {
+		if (roots.every((r) => r === "/" || isNormalizedAbsolutePosix(r))) {
+			const hasSlashRoot = roots.includes("/");
+			const byFirst = new Map<string, string[]>();
+			for (const r of roots) {
+				if (r === "/") continue;
+				const end = r.indexOf("/", 1);
+				const seg = end === -1 ? r.slice(1) : r.slice(1, end);
+				let bucket = byFirst.get(seg);
+				if (!bucket) byFirst.set(seg, (bucket = []));
+				bucket.push(r);
+			}
+			matcher = (candidate: string) => {
+				if (!isNormalizedAbsolutePosix(candidate)) {
+					if (candidate === "/") return hasSlashRoot;
+					return roots.some((root) => containsFilesystemPath(root, candidate));
+				}
+				if (hasSlashRoot) return true;
+				const end = candidate.indexOf("/", 1);
+				const seg = end === -1 ? candidate.slice(1) : candidate.slice(1, end);
+				const bucket = byFirst.get(seg);
+				if (!bucket) return false;
+				for (let i = 0; i < bucket.length; i++) {
+					const r = bucket[i]!;
+					if (
+						candidate === r ||
+						(candidate.length > r.length && candidate.charCodeAt(r.length) === 47 && candidate.startsWith(r))
+					)
+						return true;
+				}
+				return false;
+			};
+		} else {
+			matcher = (candidate: string) => roots.some((root) => containsFilesystemPath(root, candidate));
+		}
+		posixPrefixMatchers.set(roots, matcher);
+	}
+	return matcher(target);
+}
 export function containsLogicalPath(root: string, target: string): boolean {
 	const relative = path.posix.relative(normalizeLogicalPath(root), normalizeLogicalPath(target));
 	return (

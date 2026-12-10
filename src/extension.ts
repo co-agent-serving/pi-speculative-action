@@ -128,8 +128,6 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
 	"selfSpeculation.apiKeyEnv": "Authentication token environment variable name (not the token)",
 	"patternAware.maxContextLength": "Previous actions used as context",
 	"patternAware.maxFutureGap": "Maximum skipped Actor decisions",
-	"patternAware.futureGapCoverage": "Early-prediction coverage (0-1)",
-	"patternAware.decayHalfLifeEvents": "History half-life (events)",
 	"patternAware.minOccurrences": "Uses required before learning a pattern",
 	"patternAware.maxPatterns": "Stored pattern limit",
 	"patternAware.beamWidth": "Alternatives retained per tool",
@@ -217,7 +215,7 @@ export function formatSpeculativeActionStatus(input: {
 		`Model Drafter policy: ${settings.drafterMaxDepth} out-of-order follow-up batches; ${settings.drafterDeterministicCandidates} temperature-0 candidates; sampling ${formatNumber(settings.drafterTemperatureMin)}-${formatNumber(settings.drafterTemperatureMax)}`,
 		`Speculative resource units per session: ${settings.maxConcurrentActions}`,
 		`Storage policy: ${settings.resourceCacheMaxEntries} live results/${formatBytes(settings.resourceCacheMaxBytes)}; ${settings.executionStoreMaxEntries} reusable commands/${formatBytes(settings.executionStoreMaxBytes)}`,
-		`Pattern predictions: ${onOff(settings.patternAware.enabled)}; learning active; follow-up steps: ${onOff(settings.patternAware.multiStepEnabled)} (alternatives/tool ${settings.patternAware.beamWidth}, depth ${settings.patternAware.maxPredictionDepth}, learn after ${settings.patternAware.minOccurrences}, gap ${settings.patternAware.maxFutureGap}, coverage ${formatPercent(settings.patternAware.futureGapCoverage)}, half-life ${settings.patternAware.decayHalfLifeEvents})`,
+		`Pattern predictions: ${onOff(settings.patternAware.enabled)}; learning active; follow-up steps: ${onOff(settings.patternAware.multiStepEnabled)} (alternatives/tool ${settings.patternAware.beamWidth}, depth ${settings.patternAware.maxPredictionDepth}, learn after ${settings.patternAware.minOccurrences}, gap ${settings.patternAware.maxFutureGap})`,
 
 		`Actor probe: ${self.enabled && self.forkEnabled ? `On (${self.forkTransport})` : "Off"}; target verification ${onOff(self.enabled)}; early tool execution ${self.enabled && self.forkTransport !== "provider" && self.forkEnabled && self.forkActionEnabled ? (self.forkTransport === "drafter" ? "On (Drafter)" : `On (tool-name confidence ≥${formatPercent(self.forkActionMinConfidence)})`) : "Off"}; ${self.maxCandidates} candidates × ${self.maxDraftTokens} draft tokens; Actor Profile=${self.actorProfile}; ${self.draftFormat} (${self.draftBoundary === "auto" ? "automatic" : self.draftBoundary} boundary); ${self.forkTransport === "sidecar" ? self.endpoint : FORK_TRANSPORT_LABELS[self.forkTransport]}`,
 		`Execution routing: admitted providers ${onOff(settings.executionRouting.primary)}; local routes ${onOff(settings.executionRouting.nativeFallback)}; Actor always available`,

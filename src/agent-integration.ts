@@ -1592,7 +1592,39 @@ function assembleAgentExecutionHost(
 					(knownActions || !turn || (previews.get(turn)?.size ?? 0) <= 1)
 				)
 					releaseUnmatchedUnbounded(knownActions?.length ? knownActions : [action], true);
-				const result = await measured(call, () => session.execute(call, { signal }));
+				const lookaheadDelayMs = speculativeConfig().drafter.drafterInflightLookaheadDelayMs;
+				let lookaheadTimer: ReturnType<typeof setTimeout> | undefined;
+				if (
+					turn &&
+					lookaheadDelayMs > 0 &&
+					currentSettings.enabled &&
+					(!knownActions || knownActions.length <= 1)
+				) {
+					lookaheadTimer = setTimeout(() => {
+						lookaheadTimer = undefined;
+						if (closed || signal?.aborted || (turn.continuationSignal ?? turn.signal).aborted) return;
+						for (const generator of generators)
+							if (generator.onLongAction)
+								void pending
+									.track(
+										Promise.resolve(
+											generator.onLongAction(turn, {
+												id: identity.id,
+												tool: call.tool,
+												input: call.input,
+											}),
+										),
+									)
+									.catch(() => {});
+					}, lookaheadDelayMs);
+					lookaheadTimer.unref?.();
+				}
+				let result: Awaited<ReturnType<typeof session.execute>>;
+				try {
+					result = await measured(call, () => session.execute(call, { signal }));
+				} finally {
+					if (lookaheadTimer !== undefined) clearTimeout(lookaheadTimer);
+				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());

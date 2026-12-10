@@ -113,6 +113,7 @@ import type {
 import { definedProcessEnvironment } from "./linux-process-world.ts";
 import type { Sha256Digest } from "./primitives.ts";
 import {
+	containsAnyFilesystemPath,
 	releaseOnce,
 	ignoreMissing,
 	digestObject,
@@ -2246,7 +2247,7 @@ export class LinuxProcessReuseBackend {
 								const relative = relativeFilesystemPath(session.sourceRoot, changed);
 								if (
 									relative === undefined ||
-									session.deniedPaths.some((denied) => pathContains(denied, changed))
+									containsAnyFilesystemPath(session.deniedPaths, changed)
 								)
 									continue;
 								inputs ??= new Set(
@@ -3561,13 +3562,16 @@ async function captureDependencies(
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
 	const hostReads = await (session.hostReads ??= FilesystemReadView.open());
+	const processReuseCfg = speculativeConfig().processReuse;
+	const volatilePaths = processReuseCfg.volatilePaths;
+	const hasContentAddressed = processReuseCfg.contentAddressedPaths.length > 0;
 	let hostWalk = session.hostWalk;
 	if (!hostWalk) {
 		const entry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, hostReads));
 		// The pathname walk resolves links once. Qualified prefixes are shared by every terminal input in this cut.
 		const input = sharedWalk(
 			async (target: string): Promise<Awaited<ReturnType<typeof entry>> | undefined> => {
-				if (speculativeConfig().processReuse.volatilePaths.some((root) => pathContains(root, target))) return;
+				if (containsAnyFilesystemPath(volatilePaths, target)) return;
 				const captured = await entry(target).catch(ignoreMissing);
 				if (
 					!captured ||
@@ -3812,7 +3816,7 @@ async function captureDependencies(
 					? session.projection.toPhysical(next)
 					: undefined;
 			const captured =
-				!physical && !speculativeConfig().processReuse.volatilePaths.some((root) => pathContains(root, next))
+				!physical && !containsAnyFilesystemPath(volatilePaths, next)
 					? await hostEntry(next).catch(ignoreMissing)
 					: undefined;
 			const entry = physical
@@ -3934,19 +3938,21 @@ async function captureDependencies(
 			)
 				return { ...entry, status: "walk_failed" as const };
 			const observedPath = item.role === "metadata" ? path.resolve(item.path) : walked.path;
-			if (session.deniedPaths.some((denied) => pathContains(denied, observedPath)))
+			if (containsAnyFilesystemPath(session.deniedPaths, observedPath))
 				return { ...entry, status: "denied" as const, observedPath };
 			const physical =
 				pathContains(session.sourceRoot, observedPath) &&
 				!(session.gitDirectory && pathContains(session.gitDirectory, observedPath))
 					? (session.projection.toPhysical(observedPath) ?? observedPath)
 					: observedPath;
-			const contentAddressed = await captureContentAddressedDependency(physical, item.role, hostReads);
+			const contentAddressed = hasContentAddressed
+				? await captureContentAddressedDependency(physical, item.role, hostReads)
+				: undefined;
 			if (contentAddressed) return { ...entry, status: "content_addressed" as const, contentAddressed };
 			// What it wrote outside the workspace, and the directories holding those names, rest on its effects' baselines.
 			if (own.has(physical) && (item.role !== "metadata" || !external.before.has(physical)))
 				return { ...entry, status: "skip" as const };
-			const special = classifyObservedSpecialPath(observedPath, undefined, item.role !== "metadata");
+			const special = classifyObservedSpecialPath(observedPath, processReuseCfg, item.role !== "metadata");
 			if (special) return { ...entry, status: "special" as const, special };
 			if (item.role === "metadata") {
 				const { role, path: _path, afterWrite, ...metadata } = item;
@@ -4383,16 +4389,26 @@ async function privateCommits(
 	owned: readonly SessionWriter[],
 	prestate?: PrivatePrestate,
 ) {
+	const stableDevices = speculativeConfig().processReuse.stableDevices;
+	const targets = new Set(
+		owned
+			.flatMap((writer) => writer.external ?? [])
+			.map((name) => path.posix.resolve(name))
+			.filter((target) => !stableDevices.includes(target)),
+	);
+	if (!targets.size) {
+		return {
+			changes: [] as SandboxWorkspaceChange[],
+			before: new Map<string, DynamicDependency | undefined>(),
+			proof: { kind: "complete" as const },
+		};
+	}
 	const { upper, deleted } = await privateBranch(path.join(session.processRoot, "private"));
 	const after = await session.privateStructure.captureVersions();
 	const entries = new Map(after.snapshot.entries);
 	const deltas: WorkspaceRegularDelta[] = [];
 	const before = new Map<string, DynamicDependency | undefined>();
-	const targets = new Set(
-		owned.flatMap((writer) => writer.external ?? []).map((name) => path.posix.resolve(name)),
-	);
 	for (const target of targets) {
-		if (speculativeConfig().processReuse.stableDevices.includes(target)) continue;
 		const relative = target.slice(1);
 		const own = after.entries.get(relative);
 		const prior = privateEntry(prestate, target);
@@ -4915,7 +4931,7 @@ async function captureActorDependencies(
 		for (const input of observation.paths) {
 			signal?.throwIfAborted();
 			const observedPath = path.resolve(input.path);
-			if (deniedPaths.some((denied) => pathContains(denied, observedPath)))
+			if (containsAnyFilesystemPath(deniedPaths, observedPath))
 				throw new Error(`actor_denied_input:${observedPath}`);
 			// These links are resolved in the tracee's filesystem context, which ends at exit.
 			if (/^\/proc\/(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root|fd|map_files)\//.test(input.path) ||
@@ -4987,7 +5003,7 @@ async function captureActorDependencies(
 				);
 			else if (info.isFile()) {
 				const target = resolvedPath ?? (await view.realpath(input.path));
-				if (deniedPaths.some((denied) => pathContains(denied, target)))
+				if (containsAnyFilesystemPath(deniedPaths, target))
 					throw new Error(`actor_denied_input:${target}`);
 				const file = files?.get(target);
 				if (file && sameFilesystemIdentity(info, file.stat)) {

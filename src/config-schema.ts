@@ -12,6 +12,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		drafterTemperatureMin: 0.25,
 		drafterTemperatureMax: 0.6,
 		drafterMaxOutputTokens: 384,
+		drafterInflightLookaheadDelayMs: 400,
 	},
 	nativeBuild: {
 		domainValues: 4096,
@@ -78,8 +79,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		beamWidth: 4,
 		maxPredictionDepth: 6,
 		maxFutureGap: 2,
-		futureGapCoverage: 0.25,
-		decayHalfLifeEvents: 2048,
 		minOccurrences: 2,
 		maxPatterns: 4096,
 	},
@@ -236,11 +235,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		actionEvidenceCapacity: 2,
 		actionEvidenceMinimum: 1,
 		actionModelEntries: 128,
-		bindingConstantMinimum: 2,
-		bindingSupportMultiplier: 1,
-		sampleMultiplier: 4,
-		maxBindingVariants: 32,
-		persistIntervalMs: 30000,
 		maxValueCharacters: 4096,
 		maxValueItems: 256,
 	},
@@ -331,7 +325,7 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 			)
 				return fail(field);
 			if (field.endsWith("Ms") && value > 2147483647) return fail(field);
-			if (/(?:Probability|hotFraction|futureGapCoverage|forkActionMinConfidence)$/.test(field) && value > 1)
+			if (/(?:Probability|hotFraction|forkActionMinConfidence)$/.test(field) && value > 1)
 				return fail(field);
 		} else if (Array.isArray(expected)) {
 			if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || item.includes("\0")))
@@ -679,6 +673,7 @@ const { defaults: DRAFTER_DEFAULTS, parse: parseDrafterSettings } = settingsPars
 		drafterDeterministicCandidates: nonNegativeInteger,
 		drafterTemperatureMin: nonNegativeNumber,
 		drafterTemperatureMax: nonNegativeNumber,
+		drafterInflightLookaheadDelayMs: milliseconds,
 	},
 );
 export const DEFAULTS = {
