@@ -12,7 +12,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		drafterTemperatureMin: 0.25,
 		drafterTemperatureMax: 0.6,
 		drafterMaxOutputTokens: 384,
-		drafterInflightLookaheadDelayMs: 250,
+		drafterInflightLookaheadDelayMs: 400,
 	},
 	nativeBuild: {
 		domainValues: 4096,

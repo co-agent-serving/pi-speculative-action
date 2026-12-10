@@ -423,6 +423,50 @@ type ActorImageRecorder = (
 	installed: { dev: bigint; ino: bigint },
 	clock: HeldExecClock,
 ) => void | Promise<void>;
+const MAX_PROCESS_ANCESTOR_DEPTH = 32;
+interface ObservedProcessLineage {
+	readonly pid: number;
+	readonly ancestors: readonly number[];
+}
+function readProcessAncestors(pid: number): readonly number[] {
+	const ancestors: number[] = [];
+	const seen = new Set<number>([pid]);
+	let current = pid;
+	for (let depth = 0; depth < MAX_PROCESS_ANCESTOR_DEPTH; depth++) {
+		let statText: string;
+		try {
+			statText = readFileSync(`/proc/${current}/stat`, "utf8");
+		} catch {
+			break;
+		}
+		const end = statText.lastIndexOf(")");
+		if (end < 0) break;
+		const ppid = Number.parseInt(statText.slice(end + 2).split(" ", 2)[1] ?? "", 10);
+		if (!Number.isSafeInteger(ppid) || ppid <= 1 || seen.has(ppid)) break;
+		seen.add(ppid);
+		ancestors.push(ppid);
+		current = ppid;
+	}
+	return ancestors;
+}
+/** Drop learned child launches whose ancestor process is already retained in the same native observation. */
+function dominantBindings(
+	bindings: ReadonlyMap<number, ProcessExecutionBinding>,
+	lineage: ReadonlyMap<number, ObservedProcessLineage>,
+): readonly ProcessExecutionBinding[] {
+	const learnedPids = new Set<number>();
+	for (const order of bindings.keys()) {
+		const info = lineage.get(order);
+		if (info) learnedPids.add(info.pid);
+	}
+	const filtered = new Map<number, ProcessExecutionBinding>();
+	for (const [order, binding] of bindings) {
+		const info = lineage.get(order);
+		if (info?.ancestors.some((ancestor) => learnedPids.has(ancestor))) continue;
+		filtered.set(order, binding);
+	}
+	return orderedBindings(filtered);
+}
 const orderedBindings = (bindings: ReadonlyMap<number, ProcessExecutionBinding>) =>
 	Object.freeze([...bindings].sort(([left], [right]) => left - right).map(([, binding]) => binding));
 interface NativeObservation {
@@ -435,6 +479,7 @@ interface NativeObservation {
 	readonly learned: Map<string, number>;
 	readonly inputs?: ExecutionResourceContext["inputs"];
 	readonly bindings: Map<number, ProcessExecutionBinding>;
+	readonly bindingLineage: Map<number, ObservedProcessLineage>;
 	readonly computations: TimelineDependency[];
 	readonly heldClock: ActorHeldClock;
 	readonly metrics: MutableLinuxProcessReuseMetrics;
@@ -470,6 +515,7 @@ export class LinuxProcessReuseBackend {
 			learned: new Map(),
 			inputs: reuseEnabled ? inputs : undefined,
 			bindings: new Map<number, ProcessExecutionBinding>(),
+			bindingLineage: new Map<number, ObservedProcessLineage>(),
 			computations: [] as TimelineDependency[],
 			heldClock: new ActorHeldClock(),
 			metrics: emptyWorldReuseMetrics(),
@@ -480,7 +526,7 @@ export class LinuxProcessReuseBackend {
 			observation.closed = true;
 			try {
 				observe(
-					orderedBindings(observation.bindings),
+					dominantBindings(observation.bindings, observation.bindingLineage),
 					Object.freeze([...observation.computations, ...observation.heldClock.dependencies()]),
 				);
 			} catch {
@@ -3170,6 +3216,10 @@ export class LinuxProcessReuseBackend {
 						: undefined,
 				});
 			}
+			const lineage: ObservedProcessLineage | undefined =
+				observation && !observation.closed
+					? { pid: process.pid, ancestors: readProcessAncestors(process.pid) }
+					: undefined;
 			const digest = (
 				await TimelineInterval.collect(() => hashExecutableFile(`/proc/${process.pid}/exe`, process.signal))
 			).output;
@@ -3197,11 +3247,14 @@ export class LinuxProcessReuseBackend {
 							const victim = observation!.learned.has(weakKey) ? weakKey :
 								observation!.bindings.size >= limit ? observation!.learned.keys().next().value : undefined;
 							if (victim !== undefined) {
-								observation!.bindings.delete(observation!.learned.get(victim)!);
+								const victimOrder = observation!.learned.get(victim)!;
+								observation!.bindings.delete(victimOrder);
+								observation!.bindingLineage.delete(victimOrder);
 								observation!.learned.delete(victim);
 							}
 							if (observation!.bindings.size < limit) {
 								observation!.bindings.set(order, binding);
+								if (lineage) observation!.bindingLineage.set(order, lineage);
 								observation!.learned.set(weakKey, order);
 							}
 						}
@@ -3261,8 +3314,10 @@ export class LinuxProcessReuseBackend {
 							binding &&
 							this.handoffs.resolveBinding(binding, scope) &&
 							observation.bindings.size < this.store.limits.maxCertificates
-						)
+						) {
 							observation.bindings.set(order, binding);
+							if (lineage) observation.bindingLineage.set(order, lineage);
+						}
 						// Native acknowledgement consumes borrowed inputs; lookup alone is validation.
 						observation.computations.push(computation);
 					}

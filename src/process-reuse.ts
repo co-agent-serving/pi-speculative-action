@@ -1060,13 +1060,6 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						},
 					};
 				}
-				if (producer)
-					return {
-						kind: "work",
-						work: this.reserve(request.key, producer.executablePath, producer.ownership, scope),
-						joined: waits.length > 0,
-					};
-				if (request.join === false) break;
 				// Each producer advances independently; cap cumulative join wait by each producer's head start.
 				const { exclusiveJoinWaitBaseMs, exclusiveJoinWaitMaxMs } = speculativeConfig().runtime;
 				const elapsedMs = performance.now() - acquireStartedAt;
@@ -1081,13 +1074,26 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						),
 					);
 				};
-				const eligible = records.filter((record) => {
-					if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
-					if (record.state.status !== "running" && !record.ownership.pendingWhole) return false;
-					const budget = budgetFor(record);
-					return budget === undefined || elapsedMs < budget;
-				});
-				if (!eligible.length) break;
+				const eligible =
+					request.join === false
+						? []
+						: records.filter((record) => {
+								if (producer && record.ownership === producer.ownership) return false;
+								if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
+								if (record.state.status !== "running" && (producer || !record.ownership.pendingWhole))
+									return false;
+								const budget = budgetFor(record);
+								return budget === undefined || elapsedMs < budget;
+							});
+				if (!eligible.length) {
+					if (producer)
+						return {
+							kind: "work",
+							work: this.reserve(request.key, producer.executablePath, producer.ownership, scope),
+							joined: waits.length > 0,
+						};
+					break;
+				}
 				await Promise.allSettled(
 					eligible.map(async (record) => {
 						const running = record.state.status === "running";

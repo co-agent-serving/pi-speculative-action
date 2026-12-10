@@ -97,10 +97,14 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<DrafterBatch | undefined>>();
-	const turnState = new WeakMap<GeneratorTurn, { rootContinuations: number; continued: Set<string> }>();
+	const turnState = new WeakMap<
+		GeneratorTurn,
+		{ rootContinuations: number; peerContinuations: number; continued: Set<string> }
+	>();
 	const stateFor = (turn: GeneratorTurn) => {
 		let state = turnState.get(turn);
-		if (!state) turnState.set(turn, (state = { rootContinuations: 0, continued: new Set() }));
+		if (!state)
+			turnState.set(turn, (state = { rootContinuations: 0, peerContinuations: 0, continued: new Set() }));
 		return state;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
@@ -377,10 +381,14 @@ export function createDrafterPlanSource(
 			);
 		},
 		async peers(turn, source, peers) {
-			// Only continue from confirmed streaming Actor tool calls (actor_preview), avoiding speculative d=1 fan-out off unconfirmed guesses.
+			// Only continue from confirmed streaming Actor tool calls (actor_preview), bounded by drafterMaxDepth per turn.
 			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
+			const tState = stateFor(turn);
+			const maxContinuations = normalizeDrafterRequestSettings(turn.settings.sourceConfig).drafterMaxDepth;
+			if (tState.peerContinuations >= maxContinuations) return;
 			const writers = peers.filter((p) => p.effect !== "observation");
 			if (writers.length > 1) return;
+			tState.peerContinuations++;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));

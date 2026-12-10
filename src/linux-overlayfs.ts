@@ -162,6 +162,7 @@ export class LinuxOverlayfsCapabilityRegistry {
 /** Mount a private copy-on-write view in the caller's mount namespace. */
 export async function mountLinuxOverlayfs(input: {
 	readonly lowerRoot: string;
+	readonly extraLowerDirs?: readonly string[];
 	readonly privateRoot: string;
 	readonly options?: LinuxOverlayfsOptions;
 	readonly capabilityRegistry: LinuxOverlayfsCapabilityRegistry;
@@ -295,14 +296,16 @@ async function startLinuxOverlayfs(
 	input: ResolvedOverlayfs & {
 		readonly privateRoot: string;
 		readonly lowerRoot: string;
+		readonly extraLowerDirs?: readonly string[];
 		readonly onDegraded?: (detail: string) => void;
 	},
 ): Promise<LinuxOverlayfsMount> {
-	const { privateRoot, lowerRoot, binary, fusermountBinary, onDegraded } = input;
+	const { privateRoot, lowerRoot, extraLowerDirs = [], binary, fusermountBinary, onDegraded } = input;
 	const root = path.join(privateRoot, "workspace");
 	const upperRoot = path.join(privateRoot, "upper");
 	const workRoot = path.join(privateRoot, "work");
-	for (const value of [lowerRoot, upperRoot, workRoot]) assertOverlayOptionPath(value);
+	const lowerDirs = [...extraLowerDirs, lowerRoot];
+	for (const value of [...lowerDirs, upperRoot, workRoot]) assertOverlayOptionPath(value);
 	await mapFilesystem([root, upperRoot, workRoot], (directory) => mkdir(directory, { recursive: true }));
 	const backing = await Promise.all([lowerRoot, upperRoot, workRoot].map((directory) => lstat(directory)));
 	if (!backing.every((directory) => directory.isDirectory() && directory.dev === backing[0]!.dev))
@@ -313,7 +316,7 @@ async function startLinuxOverlayfs(
 		[
 			"-f",
 			"-o",
-			`clone_fd,preserve_hardlinks,lowerdir=${lowerRoot},upperdir=${upperRoot},workdir=${workRoot}`,
+			`clone_fd,preserve_hardlinks,lowerdir=${lowerDirs.join(":")},upperdir=${upperRoot},workdir=${workRoot}`,
 			root,
 		],
 		{ stdio: ["ignore", "pipe", "pipe"] },
