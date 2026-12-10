@@ -29,8 +29,6 @@ const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settings
 export type PatternAwareSettings = Readonly<typeof patternAwareDefaults>;
 export const PATTERN_AWARE_DEFAULTS: PatternAwareSettings = patternAwareDefaults;
 
-type ResultCardinality = "empty" | "singleton" | "few" | "truncated";
-
 export type OutputLocation = {
 	readonly path: string;
 	readonly line: number;
@@ -44,7 +42,6 @@ export type PatternAwareEventInput = {
 	readonly input: Record<string, unknown>;
 	readonly outcome: "success" | "failure";
 	readonly output?: unknown;
-	readonly cardinality?: ResultCardinality;
 	readonly outputPaths?: ReadonlyArray<string>;
 	readonly outputLocations?: ReadonlyArray<OutputLocation>;
 	readonly errorClass?: string;
@@ -103,7 +100,7 @@ export type PatternAwareCandidate = {
 
 export type PatternAwareObservation = Pick<
 	PatternAwareEventInput,
-	"output" | "cardinality" | "outputPaths" | "outputLocations" | "errorClass"
+	"output" | "outputPaths" | "outputLocations" | "errorClass"
 >;
 
 export type PatternAwareStoreLease = {
@@ -697,42 +694,26 @@ export function projectPatternAwareObservation(
 	const structured = blocks ? record?.details : output;
 	const paths = new Set<string>();
 	const locations = new Map<string, OutputLocation>();
-	let truncated = false;
-	let report = false;
 
 	const add = (name: string, line?: number) => {
 		if (!name || name.length > maxValueCharacters || /[\x00-\x1f\x7f]/.test(name)) return;
-		if (paths.size >= maxValueItems && !paths.has(name)) {
-			truncated = true;
-			return;
-		}
+		if (paths.size >= maxValueItems && !paths.has(name)) return;
 		paths.add(name);
 		if (line === undefined || !isSafeCount(line, 1)) return;
 		const key = `${name}:${line}`;
 		if (locations.size < maxValueItems) locations.set(key, { path: name, line });
-		else if (!locations.has(key)) truncated = true;
 	};
 
 	if ("tool" in source) {
 		const { tool, input, failed } = source;
-		report = !!blocks && !!resourceRoot && ["grep", "find", "ls", "bash"].includes(tool);
-		if (report) {
-			const details = asRecord(structured);
-			truncated = Boolean(
-				asRecord(details?.truncation)?.truncated ||
-					details?.matchLimitReached ||
-					details?.entryLimitReached ||
-					details?.resultLimitReached ||
-					details?.linesTruncated,
-			);
-			const root = path.resolve(resourceRoot!);
+		if (blocks && resourceRoot && ["grep", "find", "ls", "bash"].includes(tool)) {
+			const root = path.resolve(resourceRoot);
 			const base = path.resolve(root, tool !== "bash" && typeof input.path === "string" ? input.path : ".");
 			let baseIsFile: boolean | undefined;
 			let remaining = maxValueCharacters;
-			for (const block of blocks!.slice(0, maxValueItems)) {
+			for (const block of blocks.slice(0, maxValueItems)) {
 				if (block?.type !== "text" || typeof block.text !== "string") continue;
 				const text = block.text.slice(0, remaining);
-				if (text.length < block.text.length) truncated = true;
 				remaining -= text.length;
 				for (const raw of text.split(/\r?\n/)) {
 					const row = raw.trim();
@@ -760,24 +741,17 @@ export function projectPatternAwareObservation(
 					if (relative) add(slash(relative), line);
 				}
 			}
-			truncated ||= blocks!.length > maxValueItems;
 		}
 	} else {
-		report = source.length > 0 || outputLocations.length > 0;
 		for (const name of source.slice(0, maxValueItems)) add(normalizeResourcePath(name, resourceRoot));
 		for (const { path: p, line } of outputLocations.slice(0, maxValueItems))
 			add(normalizeResourcePath(p, resourceRoot), line);
-		truncated = source.length > maxValueItems || outputLocations.length > maxValueItems;
 	}
 
-	const count = locations.size || paths.size;
 	return {
 		...(structured !== undefined ? { output: structured } : {}),
 		...(paths.size ? { outputPaths: [...paths] } : {}),
 		...(locations.size ? { outputLocations: [...locations.values()] } : {}),
-		...(report
-			? { cardinality: truncated ? "truncated" : count === 0 ? "empty" : count === 1 ? "singleton" : "few" }
-			: {}),
 	};
 }
 

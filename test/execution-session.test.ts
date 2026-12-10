@@ -957,13 +957,13 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 		["t2", "b.ts", { offset: 120, limit: 60 }],
 		["t3", "c.ts", { offset: 10, limit: 50 }],
 	] as const) {
-		store.observe({ sessionID: "s1", turnID: turn + "a", tool: "bash", input: { command: "grep " + file }, outcome: "success", cardinality: "few", outputPaths: [file], durationMs: 5 });
+		store.observe({ sessionID: "s1", turnID: turn + "a", tool: "bash", input: { command: "grep " + file }, outcome: "success", outputPaths: [file], durationMs: 5 });
 		store.observe({ sessionID: "s1", turnID: turn + "b", tool: "read", input: { path: file, ...extra }, outcome: "success", durationMs: 2 });
 	}
-	store.observe({ sessionID: "s1", turnID: "t4a", tool: "bash", input: { command: "grep d.ts" }, outcome: "success", cardinality: "few", outputPaths: ["d.ts"], durationMs: 5 });
+	store.observe({ sessionID: "s1", turnID: "t4a", tool: "bash", input: { command: "grep d.ts" }, outcome: "success", outputPaths: ["d.ts"], durationMs: 5 });
 	const [cand] = store.predict("s1");
 	expect(cand).toMatchObject({ tool: "read", input: { path: "d.ts" }, inputCoverage: true, horizon: 0 });
-	const [afterCand] = store.predictAfterBatch("s1", [{ sessionID: "s1", turnID: "t5a", tool: "bash", input: { command: "grep e.ts" }, outcome: "success", cardinality: "few", outputPaths: ["e.ts"], durationMs: 5 }]);
+	const [afterCand] = store.predictAfterBatch("s1", [{ sessionID: "s1", turnID: "t5a", tool: "bash", input: { command: "grep e.ts" }, outcome: "success", outputPaths: ["e.ts"], durationMs: 5 }]);
 	expect(afterCand).toMatchObject({ tool: "read", input: { path: "e.ts" }, horizon: 1, latestHorizon: 1, inputCoverage: true });
 	for (let i = 0; i < 3; i++)
 		store.settled(cand!.patternID, { prediction: { id: "p" + i, source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: i + 1, turnID: "t" }, match: { matched: false } }, true);

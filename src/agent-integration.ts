@@ -972,14 +972,6 @@ function assembleAgentExecutionHost(
 					const state = calls.get(call)!;
 					const observedIds = (state.observedBindingIds ??= new Set());
 					remember(key, state.tool, branch?.operations, observedIds);
-					const effect = actionSemantics.effect(key);
-					if (state.tools)
-						void prepareOperations(
-							state.turnID,
-							state.tools,
-							effect === "workspace_mutation",
-							observedIds,
-						);
 				},
 				rejection: (call, rejection) => calls.get(call)?.rejections.push(rejection),
 				event: (call, id, route, status, ms, branch, failure) => {
@@ -1398,7 +1390,7 @@ function assembleAgentExecutionHost(
 								(completion) => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
-									if (completion.status !== "completed" && !wasSuperseded && !closed) forgetRemembered(id);
+									if (completion.status === "rejected" && !wasSuperseded && !closed) forgetRemembered(id);
 								},
 								() => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
@@ -1562,7 +1554,7 @@ function assembleAgentExecutionHost(
 				} finally {
 					if (isUnboundedActor) activeActorUnbounded--;
 					let mutated = actorEffect === "workspace_mutation";
-					if (mutated) local?.evictExclusiveBefore(issued, true);
+					if (mutated) local?.evictExclusiveBefore(issued, false);
 					if (preActorCursor) {
 						const delta = preActorCursor.manager.changesSince(preActorCursor);
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
@@ -1577,6 +1569,9 @@ function assembleAgentExecutionHost(
 						local.evictExclusiveBefore(issued, true);
 					}
 					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
+					const callState = calls.get(call);
+					if (callState?.tools)
+						void prepareOperations(callState.turnID, callState.tools, mutated, callState.observedBindingIds);
 				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];

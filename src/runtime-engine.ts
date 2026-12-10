@@ -461,6 +461,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	>();
 	private readonly running = new Set<Entry<Output>>();
 	private readonly actorExecuting = new Map<string, number>();
+	private lastExclusiveInvalidatedAt = -Infinity;
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -679,18 +680,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			inputs.release();
 		}
 	}
+	private canKeepDetached(entry: Entry<Output>) {
+		return (
+			entry.phase === "running" &&
+			!entry.parent &&
+			this.limits().maxEntries > 0 &&
+			!entry.unadoptable &&
+			!entry.joinAborted &&
+			!(entry.route.reuse === "exclusive_branch" && (entry.startedAt ?? Infinity) < this.lastExclusiveInvalidatedAt)
+		);
+	}
 	private attach(handle: Handle<Output>, entry: Entry<Output>) {
 		handle.entry = entry;
 		if (handle.detached) {
 			this.handles.delete(handle.id);
-			if (
-				!entry.handles.size &&
-				entry.phase === "running" &&
-				!entry.parent &&
-				this.limits().maxEntries > 0 &&
-				!entry.unadoptable &&
-				!entry.joinAborted
-			) {
+			if (!entry.handles.size && this.canKeepDetached(entry)) {
 				entry.detached = true;
 			} else {
 				this.releaseUnreferenced(entry);
@@ -1346,7 +1350,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.handles.delete(id);
 		if (!keepRunning) handle.controller.abort();
 		entry.handles.delete(id);
-		if (keepRunning && entry.phase === "running" && !entry.parent && this.limits().maxEntries > 0 && !entry.unadoptable && !entry.joinAborted) {
+		if (keepRunning && this.canKeepDetached(entry)) {
 			entry.detached = true;
 			return;
 		}
@@ -1362,6 +1366,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.evictRunning((entry) => entry.id === id, 1);
 	}
 	evictExclusiveBefore(timestampMs: number, detachedOnly = false): void {
+		if (!detachedOnly) this.lastExclusiveInvalidatedAt = Math.max(this.lastExclusiveInvalidatedAt, timestampMs);
 		for (const handle of [...this.handles.values()]) {
 			if (!handle.entry && handle.detached && handle.startedAt < timestampMs) this.release(handle.id);
 		}
