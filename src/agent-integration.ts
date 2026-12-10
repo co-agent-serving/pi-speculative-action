@@ -1097,14 +1097,11 @@ function assembleAgentExecutionHost(
 			if (p.state.kind !== "running") {
 				if (ownerTurn) ownForTurn(ownerTurn, id);
 				else void releaseRun(id);
-			} else if (local && !p.after) {
+			} else if (local && !p.after && actionSemantics.effect(p.key) === "observation") {
 				unreleased.delete(id);
 				local.detach(id);
 			} else {
-				const done = () => {
-					if (!closed) void releaseRun(id);
-				};
-				void p.run.completion.then(done, done);
+				void releaseRun(id);
 			}
 		};
 		if (ownerTurn && !ownerTurn.signal.aborted)

@@ -78,59 +78,32 @@ export class ActorForkPlanSource {
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
 				let count = 0;
 				const deliveries: Promise<void>[] = [];
-				type TrackedForkRun = {
-					readonly promise: Promise<GeneratedCall | undefined>;
-					runID?: string;
-					done: boolean;
-					lastAttempt: number;
-				};
-				const issuedRuns = new Map<string, TrackedForkRun>();
-				let fallbackAttempt = 0;
+				const issuedBySig = new Map<string, Promise<GeneratedCall | undefined>>();
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
 					for (const batch of batches) {
-						const attempt = batch.probeAttempt ?? ++fallbackAttempt;
 						const callPromises: Promise<GeneratedCall | undefined>[] = [];
 						for (const call of batch.calls) {
 							const sig = stableStringify([call.tool, call.input]);
-							const existing = issuedRuns.get(sig);
+							const existing = issuedBySig.get(sig);
 							if (existing) {
-								existing.lastAttempt = Math.max(existing.lastAttempt, attempt);
-								callPromises.push(existing.promise);
+								callPromises.push(existing);
 								continue;
 							}
 							const promise = turn.issue(
 								{ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback },
 								{ signal },
 							);
-							const tracked: TrackedForkRun = { promise, done: false, lastAttempt: attempt };
-							issuedRuns.set(sig, tracked);
+							issuedBySig.set(sig, promise);
 							void promise.then(
 								(item) => {
-									if (!item) {
-										tracked.done = true;
-										if (issuedRuns.get(sig) === tracked) issuedRuns.delete(sig);
-										return;
-									}
-									count++;
-									tracked.runID = item.run.runID;
-									void item.run.completion.then(() => { tracked.done = true; }, () => { tracked.done = true; });
+									if (item) count++;
+									else if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
 								},
 								() => {
-									tracked.done = true;
-									if (issuedRuns.get(sig) === tracked) issuedRuns.delete(sig);
+									if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
 								},
 							);
 							callPromises.push(promise);
-						}
-						// When a probe completes, release still-running work from earlier probes not retained by this probe;
-						// already-settled results remain in the session cache for reuse.
-						if (!batch.streaming) {
-							for (const [sig, tracked] of issuedRuns) {
-								if (tracked.done || tracked.lastAttempt >= attempt) continue;
-								issuedRuns.delete(sig);
-								if (tracked.runID) void turn.session.release(tracked.runID);
-								else void tracked.promise.then((item) => { if (item) void turn.session.release(item.run.runID); });
-							}
 						}
 						deliveries.push((async () => {
 							const issued = await Promise.all(callPromises);

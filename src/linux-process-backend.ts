@@ -1224,8 +1224,8 @@ export class LinuxProcessReuseBackend {
 					for (const write of snapshotTrace.writes) {
 						if (write.pid === undefined) continue;
 						const realWrite =
-							!write.paths?.length ||
-							write.paths.some(
+							Boolean(write.paths?.length) &&
+							write.paths!.some(
 								(target) =>
 									!stableDevices.includes(target) &&
 									!/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target),

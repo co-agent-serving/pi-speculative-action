@@ -69,7 +69,7 @@ import {
 } from "./pi-tool-invocation.ts";
 import { asRecord, errorMessage } from "./primitives.ts";
 import type { SpeculativeActionEvent } from "./settlement.ts";
-import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
+import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import {
 	SelfSpeculationCoordinator,
 	type SelfSpeculationCoordinatorSnapshot,
@@ -334,6 +334,11 @@ async function installController(
 	let turnSequence = 0;
 	let turnTools: readonly AgentTool[] = [];
 	const recentEvents: string[] = [];
+	let actorDispatched: PromiseWithResolvers<void> | undefined;
+	const releaseActorDispatched = () => {
+		actorDispatched?.resolve();
+		actorDispatched = undefined;
+	};
 	const settingsStore =
 		dependencies.createSettingsStore?.(context.cwd) ?? new SpeculativeActionSettingsStore(context.cwd);
 	await settingsStore.load(context.isProjectTrusted());
@@ -373,6 +378,11 @@ async function installController(
 	// Registry completion takes raw per-API options; Drafter options are simple (reasoning levels) like the Actor's.
 	const completeDraft: CreateSpeculativeActionHostOptions["complete"] = (model, llmContext, options) =>
 		providerRequest.run("drafter", async () => {
+			const pendingDispatch = actorDispatched?.promise;
+			if (pendingDispatch) {
+				await waitForCompletion(pendingDispatch, options?.signal);
+				options?.signal?.throwIfAborted();
+			}
 			const registry = latestContext.modelRegistry;
 			const provider = registry.getProvider(model.provider);
 			const auth = await registry.getApiKeyAndHeaders(model);
@@ -775,6 +785,8 @@ async function installController(
 					messages: convertToLlm(messages),
 					tools: [...turnTools],
 				};
+				releaseActorDispatched();
+				actorDispatched = Promise.withResolvers<void>();
 				await host.startTurn(
 					{
 						turnID: currentTurnID,
@@ -794,6 +806,7 @@ async function installController(
 					});
 				}
 			} catch {
+				releaseActorDispatched();
 				// Speculation is optional; the actor request remains authoritative.
 			}
 		},
@@ -809,10 +822,20 @@ async function installController(
 				host.previewActorCall({ turnID, id: callID, tool, args: input, tools: turnTools }, signal),
 			);
 		},
-		decorateActorPayload: (payload: unknown) => selfSpeculation.decorateActorPayload(payload),
-		observeActorOutput: (event: Parameters<SelfSpeculationCoordinator["observeActorOutput"]>[0]) =>
-			selfSpeculation.observeActorOutput(event),
+		decorateActorPayload: (payload: unknown) => {
+			const pendingDispatch = actorDispatched;
+			if (pendingDispatch)
+				setImmediate(() => {
+					if (actorDispatched === pendingDispatch) releaseActorDispatched();
+				});
+			return selfSpeculation.decorateActorPayload(payload);
+		},
+		observeActorOutput: (event: Parameters<SelfSpeculationCoordinator["observeActorOutput"]>[0]) => {
+			releaseActorDispatched();
+			selfSpeculation.observeActorOutput(event);
+		},
 		finishActorOutput: (toolCalls?: readonly { readonly tool: string; readonly args: unknown }[]) => {
+			releaseActorDispatched();
 			selfSpeculation.finishActorOutput();
 			const turnID = currentTurnID;
 			const reconcile = host.reconcileActorOutput;
@@ -820,6 +843,7 @@ async function installController(
 				void recoverSpeculation(() => reconcile(turnID, toolCalls, turnTools));
 		},
 		finishTurn: async (terminal = false) => {
+			releaseActorDispatched();
 			const turnID = currentTurnID ?? (terminal ? lastTurnID : undefined);
 			if (!turnID) return;
 			if (currentTurnID) {
@@ -839,6 +863,7 @@ async function installController(
 				executionWorldSummary(toolCapabilities(), executionRoutes()),
 			].join("\n"),
 		dispose: () => {
+			releaseActorDispatched();
 			sdk.dispose();
 			ui?.setStatus(STATUS_KEY, undefined);
 			ui = undefined;
