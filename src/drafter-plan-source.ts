@@ -112,6 +112,7 @@ export function createDrafterPlanSource(
 		batch: DrafterBatch, context: Context, signal: AbortSignal,
 		report: ((tokens: number) => void) | undefined, force?: true | string,
 		onToolCall?: (call: AgentToolCall) => void,
+		continuation?: boolean,
 	) => {
 		signal.throwIfAborted();
 		const maxOutput = batch.budgetPolicy.drafterMaxOutputTokens;
@@ -122,6 +123,7 @@ export function createDrafterPlanSource(
 			sessionId: batch.options.sessionId ?? input.sessionID,
 			cacheRetention: batch.options.cacheRetention ?? ("short" as const),
 			...(onToolCall ? { onToolCall } : {}),
+			...(continuation ? { continuation: true } : {}),
 		};
 		const forced = !options.reasoning && force
 			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force) }
@@ -246,6 +248,7 @@ export function createDrafterPlanSource(
 				report,
 				true,
 				enqueueCall,
+				depth > 0,
 			);
 			if (!message) {
 				await issueChain;

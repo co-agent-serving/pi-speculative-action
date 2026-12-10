@@ -378,7 +378,7 @@ async function installController(
 	// Registry completion takes raw per-API options; Drafter options are simple (reasoning levels) like the Actor's.
 	const completeDraft: CreateSpeculativeActionHostOptions["complete"] = (model, llmContext, options) =>
 		providerRequest.run("drafter", async () => {
-			const pendingDispatch = actorDispatched?.promise;
+			const pendingDispatch = options?.continuation ? undefined : actorDispatched?.promise;
 			if (pendingDispatch) {
 				await waitForCompletion(pendingDispatch, options?.signal);
 				options?.signal?.throwIfAborted();
@@ -388,7 +388,7 @@ async function installController(
 			const auth = await registry.getApiKeyAndHeaders(model);
 			if (!provider || !auth.ok)
 				throw new Error(auth.ok ? `Unknown provider: ${model.provider}` : auth.error);
-			const { onToolCall, ...streamOptions } = options ?? {};
+			const { onToolCall, continuation: _continuation, ...streamOptions } = options ?? {};
 			let request: Parameters<NonNullable<SpeculativeActionExtensionDependencies["onDrafterResponse"]>>[2];
 			const stream = provider.streamSimple({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl }, llmContext, {
 				...streamOptions,
@@ -824,7 +824,9 @@ async function installController(
 		},
 		decorateActorPayload: (payload: unknown) => {
 			const pendingDispatch = actorDispatched;
-			if (pendingDispatch)
+			const sidecar = settings().selfSpeculation;
+			const waitForActorChunk = sidecar.enabled && sidecar.forkTransport !== "drafter";
+			if (pendingDispatch && !waitForActorChunk)
 				setImmediate(() => {
 					if (actorDispatched === pendingDispatch) releaseActorDispatched();
 				});

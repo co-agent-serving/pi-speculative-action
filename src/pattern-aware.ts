@@ -312,8 +312,8 @@ export class PatternAwareStore {
 				for (let len = 1; len <= Math.min(maxLen, end); len++) {
 					const ctx = history.slice(end - len, end);
 					const ctxKey = this.contextKey(ctx);
-					this.learnExact(ctxKey, len, gap, target, seenExact);
-					this.learnOutputPath(ctx, ctxKey, len, gap, target, seenPath);
+					if (!this.learnOutputPath(ctx, ctxKey, len, gap, target, seenPath))
+						this.learnExact(ctxKey, len, gap, target, seenExact);
 				}
 			}
 		}
@@ -466,9 +466,9 @@ export class PatternAwareStore {
 		gap: number,
 		target: PatternAwareEvent,
 		seen: Set<string>,
-	): void {
+	): boolean {
 		const rawTargetPath = typeof target.input.path === "string" ? target.input.path : undefined;
-		if (!rawTargetPath) return;
+		if (!rawTargetPath) return false;
 		const targetPath = this.actionSemantics?.normalizePath?.(rawTargetPath) ?? slash(rawTargetPath);
 		let matchedOffset: number | undefined;
 		for (let offset = 0; offset < ctx.length; offset++) {
@@ -478,13 +478,13 @@ export class PatternAwareStore {
 				break;
 			}
 		}
-		if (matchedOffset === undefined) return;
+		if (matchedOffset === undefined) return false;
 		const id = `path:${sha256Digest(`${ctxKey}\0${target.patternIdentity ?? target.tool}\0${matchedOffset}`).slice(7, 23)}`;
-		if (seen.has(id)) return;
+		if (seen.has(id)) return true;
 		seen.add(id);
 		const existing = this.rules.get(id);
 		const nonPathKeys = Object.fromEntries(Object.entries(target.input).filter(([k]) => k !== "path"));
-		if (Object.keys(nonPathKeys).length > 0 && this.actionSemantics?.isMutation?.(target.tool)) return;
+		if (Object.keys(nonPathKeys).length > 0 && this.actionSemantics?.isMutation?.(target.tool)) return false;
 		const bareCoverage =
 			Object.keys(nonPathKeys).length > 0 &&
 			this.canCoverBarePath(target.tool, targetPath, target.input, target.schemaHash);
@@ -496,7 +496,7 @@ export class PatternAwareStore {
 				existing.inputTemplate = {};
 				existing.inputCoverage = true;
 			}
-			return;
+			return true;
 		}
 		this.insertRule({
 			id,
@@ -516,6 +516,7 @@ export class PatternAwareStore {
 			hits: 0,
 			misses: 0,
 		});
+		return true;
 	}
 
 	private canCoverBarePath(
@@ -541,6 +542,13 @@ export class PatternAwareStore {
 		const maxLen = Math.max(1, settings.maxContextLength);
 		const byAction = new Map<string, PatternAwareCandidate>();
 		const visitedSet = new Set(visited);
+		const executedSinceLastMutation = new Set<string>();
+		for (let i = history.length - 1; i >= 0; i--) {
+			const item = history[i]!;
+			if (this.actionSemantics?.isMutation?.(item.tool)) break;
+			const key = this.actionSemantics?.actionKey(item.tool, item.input, item.schemaHash);
+			executedSinceLastMutation.add(key?.key ?? stableStringify({ tool: item.tool, input: item.input }));
+		}
 
 		for (let len = Math.min(maxLen, history.length); len >= 1; len--) {
 			const ctx = history.slice(history.length - len);
@@ -551,7 +559,6 @@ export class PatternAwareStore {
 
 			for (const rule of rules) {
 				if (visitedSet.has(rule.id)) continue;
-				if (rule.kind === "exact" && rule.occurrences < 2) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
 				if (identities && rule.patternIdentity && identities[rule.tool] && identities[rule.tool] !== rule.patternIdentity)
 					continue;
@@ -575,6 +582,7 @@ export class PatternAwareStore {
 				for (const input of inputs) {
 					const actionKey = this.actionSemantics?.actionKey(rule.tool, input, schemas?.[rule.tool]);
 					const actionIdentity = actionKey?.key ?? stableStringify({ tool: rule.tool, input });
+					if (rule.kind === "exact" && rule.occurrences < 2 && executedSinceLastMutation.has(actionIdentity)) continue;
 					const existing = byAction.get(actionIdentity);
 					if (existing && existing.score >= score) continue;
 					const horizon = baseHorizon + rule.minGap;

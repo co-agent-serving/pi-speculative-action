@@ -82,6 +82,8 @@ export type DraftModelSelection =
 export type DrafterCompleteOptions = SimpleStreamOptions & {
 	/** Optional streaming callback invoked as soon as each complete tool call finishes parsing. */
 	readonly onToolCall?: (call: AgentToolCall) => void;
+	/** Multi-step continuation (depth > 0); independent of the active turn's Actor prefix. */
+	readonly continuation?: boolean;
 };
 /** Model services supplied by the host; prediction hints remain private source wiring. */
 export interface DrafterModelOptions {
