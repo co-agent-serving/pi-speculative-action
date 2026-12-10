@@ -2816,9 +2816,10 @@ export class WorkspaceSandboxService {
 					this.invalidateStagedOverlays(watchKey);
 					if (!this.baselineWarmups.has(watchKey))
 						this.trackBackground(
-							this.warmLiveOverlayBaseline(sourceRoot, undefined, true).then(() =>
-								this.scheduleStageLiveOverlay(sourceRoot, watchKey),
-							),
+							this.warmLiveOverlayBaseline(sourceRoot, undefined, true).then(() => {
+								if (this.sourceBaselines.get(watchKey) !== cachedBaseline && !this.lifetime.sealed)
+									setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
+							}),
 						);
 					return;
 				}

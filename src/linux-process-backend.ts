@@ -349,6 +349,7 @@ interface SessionWriter {
 	readonly order: number;
 	readonly startedAt: number;
 	readonly replayed?: true;
+	readonly outputEndpoints?: readonly string[];
 	endedAt?: number;
 	trace: WriterTraceState;
 	readonly pid?: number;
@@ -2178,6 +2179,7 @@ export class LinuxProcessReuseBackend {
 							order: ++sessionWriterSequence,
 							startedAt,
 							replayed: true,
+							outputEndpoints: output.some((item) => item.data.length > 0) ? domain?.endpoints : [],
 							pid: domain?.pid,
 							evidence: certificate.dependencyCertificate,
 							external: paths.filter((target) => !pathContains(session.sourceRoot, target)),
@@ -2839,20 +2841,24 @@ export class LinuxProcessReuseBackend {
 								}
 								stage = "certificate_publication";
 								await channel?.validate();
-								// A nested domain process's traced output omits stdout/stderr written by held-exec for replayed descendants.
+								// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
 								const replayedDescendant =
-									Boolean(domain) && (own.descendants?.some((child) => child.replayed) ?? false);
-								if (!replayedDescendant) {
-									if (transferable) {
-										const sealed = sealProcessCertificate(input);
-										if (speculativeConfig().processReuse.persistCompletedCertificates)
-											await this.publishCompletedCertificate(input, true, sealed);
-										stage = "handoff_registration";
-										if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed))
-											this.add(session, outlet ? "wholeCommandPublished" : "published");
-									} else {
-										this.handoffs.complete(weakKey, work);
-									}
+									Boolean(domain) &&
+									(own.descendants?.some(
+										(child) =>
+											child.replayed &&
+											(child.outputEndpoints === undefined ||
+												child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain!.endpoints.includes(ep))),
+									) ?? false);
+								if (!replayedDescendant && transferable) {
+									const sealed = sealProcessCertificate(input);
+									if (speculativeConfig().processReuse.persistCompletedCertificates)
+										await this.publishCompletedCertificate(input, true, sealed);
+									stage = "handoff_registration";
+									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed))
+										this.add(session, outlet ? "wholeCommandPublished" : "published");
+								} else {
+									this.handoffs.complete(weakKey, work);
 								}
 								const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
 								const binding =

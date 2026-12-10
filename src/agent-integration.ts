@@ -975,16 +975,6 @@ function assembleAgentExecutionHost(
 					} catch (error) {
 						state.error = { value: error };
 						return piToolErrorSettlement(call.tool, error);
-					} finally {
-						if (
-							(binding.invocation?.semantics ?? actionSemantics.definition(action ?? call.tool))?.effect !==
-							"observation"
-						)
-							await TimelineInterval.outside(() =>
-								Promise.allSettled(
-									executionWorlds.filter(inClosure).map(async (w) => w.actorFallbackSettled?.()),
-								),
-							);
 					}
 				},
 				reject: (output) => output.isError && output.exitCode === undefined,

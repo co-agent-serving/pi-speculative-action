@@ -280,7 +280,7 @@ export function createDrafterPlanSource(
 				depth < batch.budgetPolicy.drafterMaxDepth &&
 				tState.rootContinuations < maxContinuations &&
 				members.length > 0 &&
-				members.every((m) => m.issued && m.issued.effect !== "unbounded")
+				members.every((m) => Boolean(m.issued))
 			) {
 				const nextPathProb = pathProbability * Math.max(...members.map((m) => m.stepProb));
 				const continueAfterActual = async () => {
@@ -381,8 +381,8 @@ export function createDrafterPlanSource(
 			);
 		},
 		async peers(turn, source, peers) {
-			// Only continue from confirmed streaming Actor tool calls (actor_preview), bounded by drafterMaxDepth per turn.
-			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
+			// Continue from confirmed streaming Actor calls (actor_preview) and thinking-conditioned self-speculation peers.
+			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
 			const tState = stateFor(turn);
 			const maxContinuations = normalizeDrafterRequestSettings(turn.settings.sourceConfig).drafterMaxDepth;
 			if (tState.peerContinuations >= maxContinuations) return;

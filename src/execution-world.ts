@@ -980,8 +980,6 @@ interface ExecutionWorldLifecycle<Context, Output, ObservationContext> {
 			computations?: readonly TimelineDependency[],
 		) => void,
 	) => Promise<Value>;
-	/** Retire preparation invalidated by an Actor mutation before its successors may launch. */
-	readonly actorFallbackSettled?: () => Promise<void>;
 	/** Release turn-owned preparation; independently retained branches keep their own leases. */
 	readonly finishTurn?: (turnID: string) => Promise<void>;
 	/** Abort and drain backend-owned forks and branch cleanup before resolving. */

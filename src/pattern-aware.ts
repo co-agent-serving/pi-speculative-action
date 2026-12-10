@@ -584,7 +584,11 @@ export class PatternAwareStore {
 			const total = Math.max(1, this.contextTotals.get(ctxKey) ?? 0);
 
 			for (const rule of rules) {
-				const requiredOccurrences = rule.kind === "output_path" && rule.contextLength === 1 ? 1 : minOcc;
+				const fastSingleStep =
+					rule.contextLength === 1 &&
+					(rule.kind === "output_path" ||
+						(rule.minGap === 0 && minOcc <= 2 && total === rule.occurrences));
+				const requiredOccurrences = fastSingleStep ? 1 : minOcc;
 				if (rule.occurrences < requiredOccurrences || visitedSet.has(rule.id)) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
 				if (identities && rule.patternIdentity && identities[rule.tool] && identities[rule.tool] !== rule.patternIdentity)
