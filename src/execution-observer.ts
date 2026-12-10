@@ -1284,7 +1284,7 @@ export async function observeExecution(
 		const cmd = Number(args[1] ?? 0n);
 		const lockCommand = name === "fcntl" && [5, 6, 7, 36, 37, 38].includes(cmd);
 		if (lockCommand || name === "flock") {
-			const query = cmd === 5 || cmd === 36;
+			const query = lockCommand && (cmd === 5 || cmd === 36);
 			const release = name === "flock" ? !!(cmd & 8) : !query && record.lock === 2;
 			if (!release && ((name === "flock" && cmd & 4) || (lockCommand && cmd !== 7 && cmd !== 38))) {
 				const target = paths?.[0];

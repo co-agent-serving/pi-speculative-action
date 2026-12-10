@@ -230,3 +230,83 @@ test("retries 422 on next delta, reuses cached context, and stops cleanly on 409
 		await roots.dispose();
 	}
 });
+
+test("streams NDJSON fork calls before completion and defers Probe #1 until Drafter hands off", async () => {
+	const forkBodies: Record<string, unknown>[] = [];
+	const openStream = Promise.withResolvers<ServerResponse>();
+	await using http = await sidecar((request, response) => {
+		if (request.path === defaults.capabilitiesPath) {
+			response.end(JSON.stringify({ capabilities: { fork: true, provider: true, fork_stream: true } }));
+			return;
+		}
+		if (request.path !== defaults.forkPath) { response.end("{}"); return; }
+		forkBodies.push(request.body);
+		response.writeHead(200, { "content-type": "application/x-ndjson" });
+		response.write(JSON.stringify({
+			event: "tool_call", index: 0,
+			call: { name: "read", arguments: { path: "first.txt" } },
+		}) + "\n");
+		openStream.resolve(response);
+	});
+	const roots = temporaryDirectories("pi-sidecar-stream-");
+	const cwd = await roots.create();
+	const settings = normalizeSelfSpeculationSettings({ enabled: true, endpoint: http.endpoint, forkTransport: "sidecar" });
+	const coordinator = new SelfSpeculationCoordinator({
+		settings: () => settings,
+		requestID: () => "req-stream",
+		hasDrafter: () => true,
+	});
+	const host = systemHost(cwd, [createReadTool(cwd)], { actorForkPlanSource: coordinator.actorForkPlanSource }, { selfSpeculation: settings });
+	try {
+		await writeFile(path.join(cwd, "first.txt"), "streamed-1");
+		await writeFile(path.join(cwd, "second.txt"), "streamed-2");
+		coordinator.startTurn("t-s", testModel("actor"), { messages: [] }, 1);
+		await host.start("t-s");
+		await expect.poll(() => forkBodies.length).toBe(0);
+		coordinator.decorateActorPayload({ model: "actor", messages: [] });
+		// Wait briefly for capabilities negotiation so fork_stream=true is observed.
+		await new Promise((r) => setTimeout(r, 30));
+		const think = (deltaText: string) =>
+			coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: deltaText, partial: undefined as never } as never);
+		think("Inspect ");
+		think("first.txt and second.txt");
+		// Probe #1 must remain held while Drafter has not delivered or settled.
+		await new Promise((r) => setTimeout(r, 20));
+		expect(forkBodies.length).toBe(0);
+		coordinator.observeSourceRequest("t-s", "drafter");
+		const streamRes = await openStream.promise;
+		expect(forkBodies[0]).toMatchObject({
+			snapshot: { reasoning: "Inspect first.txt and second.txt" },
+			options: { stream: true },
+		});
+		// First tool_call executes while the fork NDJSON stream is still open.
+		await host.ready(["first.txt"], "self-speculation");
+		streamRes.write(JSON.stringify({
+			event: "tool_call", index: 1,
+			call: { name: "read", arguments: { path: "second.txt" } },
+		}) + "\n");
+		streamRes.end(JSON.stringify({
+			event: "done",
+			receipt: {
+				registered: true, draft_token_count: 12,
+				details: { bundle: { candidate_count: 1, candidates: [{
+					candidate_ids: ["self:stream"], sources: ["self-speculation"],
+					tool_calls: [
+						{ name: "read", arguments: { path: "first.txt" }, index: 0 },
+						{ name: "read", arguments: { path: "second.txt" }, index: 1 },
+					],
+					fork: { total_ms: 9 },
+				}] } },
+			},
+		}) + "\n");
+		await host.ready(["second.txt"], "self-speculation");
+		expect(host.completed(undefined, "self-speculation").length).toBe(2);
+		expect(await host.execute("read", { path: "first.txt" })).toMatchObject({ content: [{ type: "text", text: "streamed-1" }] });
+		expect(await host.execute("read", { path: "second.txt" })).toMatchObject({ content: [{ type: "text", text: "streamed-2" }] });
+	} finally {
+		http.closeConnections();
+		coordinator.endTurn();
+		await Promise.all([host.dispose(), coordinator.dispose()]);
+		await roots.dispose();
+	}
+});

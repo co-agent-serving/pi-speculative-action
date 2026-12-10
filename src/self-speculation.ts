@@ -1,7 +1,7 @@
 import type { Api, AssistantMessageEvent, Context, Model } from "@earendil-works/pi-ai";
 import { hash, randomUUID } from "node:crypto";
 import type { ActionKey } from "./action-semantics.ts";
-import type { CallGenerator, CompletedCall } from "./call-generators.ts";
+import type { CallGenerator, CompletedCall, GeneratedCall } from "./call-generators.ts";
 import {
 	DEFAULT_SPECULATIVE_CONFIG,
 	speculativeConfig,
@@ -32,6 +32,8 @@ export interface ActorForkActionCall {
 }
 export interface ActorForkActionBatch {
 	readonly id: string;
+	readonly probeAttempt?: number;
+	readonly streaming?: boolean;
 	readonly calls: readonly ActorForkActionCall[];
 }
 export interface ActorProbeSnapshot extends Readonly<
@@ -76,38 +78,68 @@ export class ActorForkPlanSource {
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
 				let count = 0;
 				const deliveries: Promise<void>[] = [];
-				const activeRuns = new Map<string, { readonly runID: string; done: boolean }>();
+				type TrackedForkRun = {
+					readonly promise: Promise<GeneratedCall | undefined>;
+					runID?: string;
+					done: boolean;
+					lastAttempt: number;
+				};
+				const issuedRuns = new Map<string, TrackedForkRun>();
+				let fallbackAttempt = 0;
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
 					for (const batch of batches) {
+						const attempt = batch.probeAttempt ?? ++fallbackAttempt;
+						const callPromises: Promise<GeneratedCall | undefined>[] = [];
+						for (const call of batch.calls) {
+							const sig = stableStringify([call.tool, call.input]);
+							const existing = issuedRuns.get(sig);
+							if (existing) {
+								existing.lastAttempt = Math.max(existing.lastAttempt, attempt);
+								callPromises.push(existing.promise);
+								continue;
+							}
+							const promise = turn.issue(
+								{ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback },
+								{ signal },
+							);
+							const tracked: TrackedForkRun = { promise, done: false, lastAttempt: attempt };
+							issuedRuns.set(sig, tracked);
+							void promise.then(
+								(item) => {
+									if (!item) {
+										tracked.done = true;
+										if (issuedRuns.get(sig) === tracked) issuedRuns.delete(sig);
+										return;
+									}
+									count++;
+									tracked.runID = item.run.runID;
+									void item.run.completion.then(() => { tracked.done = true; }, () => { tracked.done = true; });
+								},
+								() => {
+									tracked.done = true;
+									if (issuedRuns.get(sig) === tracked) issuedRuns.delete(sig);
+								},
+							);
+							callPromises.push(promise);
+						}
+						// When a probe completes, release still-running work from earlier probes not retained by this probe;
+						// already-settled results remain in the session cache for reuse.
+						if (!batch.streaming) {
+							for (const [sig, tracked] of issuedRuns) {
+								if (tracked.done || tracked.lastAttempt >= attempt) continue;
+								issuedRuns.delete(sig);
+								if (tracked.runID) void turn.session.release(tracked.runID);
+								else void tracked.promise.then((item) => { if (item) void turn.session.release(item.run.runID); });
+							}
+						}
 						deliveries.push((async () => {
-							const priorKeys = new Set(activeRuns.keys());
-							const issued = await Promise.all(batch.calls.map(call => turn.issue({
-								...call, source:"self-speculation", group:"self-speculation:"+turnID+":"+batch.id, feedback,
-							},{signal})));
-							const currentKeys = new Set<string>();
-							for (const item of issued) {
-								if (!item) continue;
-								count++;
-								currentKeys.add(item.key.key);
-								const tracked = { runID: item.run.runID, done: false };
-								activeRuns.set(item.key.key, tracked);
-								void item.run.completion.then(() => { tracked.done = true; }, () => { tracked.done = true; });
-							}
-							// Release still-running speculative work from earlier probes superseded by a newer reasoning snapshot;
-							// already-settled results remain in the session cache for reuse.
-							for (const key of priorKeys) {
-								if (currentKeys.has(key)) continue;
-								const prior = activeRuns.get(key);
-								if (prior && !prior.done) {
-									activeRuns.delete(key);
-									void turn.session.release(prior.runID);
-								}
-							}
-							void Promise.all(issued.map(async p => {
+							const issued = await Promise.all(callPromises);
+							if (batch.streaming || !issued.length) return;
+							void Promise.all(issued.map(async (p) => {
 								const result = await p?.run.completion;
-								return p && result?.status === "completed" ? {...p,output:result.output} : undefined;
-							})).then(peers => {
-								if (peers.every((p): p is CompletedCall => !!p)) turn.peers("self-speculation",peers);
+								return p && result?.status === "completed" ? { ...p, output: result.output } : undefined;
+							})).then((peers) => {
+								if (peers.every((p): p is CompletedCall => !!p)) turn.peers("self-speculation", peers);
 							});
 						})());
 					}
@@ -160,7 +192,7 @@ export class ActorForkPlanSource {
 		const pending = this.pending.get(turnID);
 		if (pending?.phase === "unbound") pending.phase = "ready";
 	}
-	observeActorDelta(turnID: string, event: AssistantMessageEvent): ActorProbeSnapshot | undefined {
+	observeActorDelta(turnID: string, event: AssistantMessageEvent, claim = true): ActorProbeSnapshot | undefined {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled" || pending.phase === "unbound" || pending.stopped) return undefined;
 		if ((event.type !== "text_delta" && event.type !== "thinking_delta") || !event.delta)
@@ -169,7 +201,7 @@ export class ActorForkPlanSource {
 		else pending.reasoning += event.delta;
 		pending.generatedText += event.delta;
 		pending.outputChunks++;
-		return this.claimProbe(pending);
+		return claim ? this.claimProbe(pending) : undefined;
 	}
 	finishProbe(turnID: string): boolean {
 		const pending = this.pending.get(turnID);
@@ -219,8 +251,9 @@ export class ActorForkPlanSource {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return false;
 		const fresh = structuredClone(batches).filter((batch) => {
-			if (pending.emittedBatchIDs.has(batch.id)) return false;
-			pending.emittedBatchIDs.add(batch.id);
+			const dedupKey = `${batch.probeAttempt ?? ""}:${batch.streaming ? "s" : "f"}:${batch.id}`;
+			if (pending.emittedBatchIDs.has(dedupKey)) return false;
+			pending.emittedBatchIDs.add(dedupKey);
 			return true;
 		});
 		if (settle) pending.phase = "settled";
@@ -302,6 +335,7 @@ export interface SelfSpeculationCoordinatorOptions {
 	readonly fetch?: typeof globalThis.fetch;
 	readonly requestID?: () => string;
 	readonly actorForkPlanSource?: ActorForkPlanSource;
+	readonly hasDrafter?: () => boolean;
 	readonly draftFork?: (input: {
 		readonly model: Model<Api>;
 		readonly context: Context;
@@ -321,6 +355,7 @@ interface TurnState {
 	readonly candidates: Map<string, CandidateRecord>;
 	requestID?: string;
 	dirty: boolean;
+	drafterCovered: boolean;
 	flushTask?: Promise<void>;
 	forkTask?: Promise<void>;
 	providerPayload?: unknown;
@@ -334,7 +369,7 @@ interface TurnState {
 }
 /** Unknown until declared; a declaration serves only the kinds it lists as true. */
 type ControlPlaneCapabilities = Partial<
-	Record<"fork" | "candidates" | "provider" | "cachedContext" | "prewarmedContext", boolean>
+	Record<"fork" | "candidates" | "provider" | "cachedContext" | "prewarmedContext" | "forkStream", boolean>
 >;
 class ControlPlaneHttpError extends Error {
 	readonly status: number;
@@ -400,6 +435,7 @@ export class SelfSpeculationCoordinator {
 	private readonly fetch: typeof globalThis.fetch;
 	private readonly requestID: () => string;
 	readonly actorForkPlanSource: ActorForkPlanSource;
+	private readonly hasDrafter?: () => boolean;
 	private readonly draftFork: SelfSpeculationCoordinatorOptions["draftFork"];
 	/** Per service configuration; absent declarations keep the legacy request behavior. */
 	private readonly capabilities = new Map<string, ControlPlaneCapabilities>();
@@ -422,6 +458,7 @@ export class SelfSpeculationCoordinator {
 		this.fetch = options.fetch ?? globalThis.fetch;
 		this.requestID = options.requestID ?? randomUUID;
 		this.actorForkPlanSource = options.actorForkPlanSource ?? createActorForkPlanSource();
+		this.hasDrafter = options.hasDrafter;
 		this.draftFork = options.draftFork;
 	}
 	startTurn(turnID: string, model: Model<Api>, context: Context, decisionSequence: number): void {
@@ -447,6 +484,9 @@ export class SelfSpeculationCoordinator {
 			dirty: [...candidates.values()].some(
 				(candidate) => settings.forkTransport === "drafter" || hasExternalCandidateSource(candidate),
 			),
+			drafterCovered:
+				!this.hasDrafter?.() ||
+				[...candidates.values()].some((candidate) => candidate.sources.has("drafter")),
 			actorActionKeys: new Set(),
 			forkCandidateKeys: new Set(),
 			agreedForkKeys: new Set(),
@@ -501,10 +541,21 @@ export class SelfSpeculationCoordinator {
 			this.reconcileForkMatches(state);
 		}
 		if (candidates !== state?.candidates || !state) return;
+		if (!state.drafterCovered && candidate.source === "drafter") {
+			state.drafterCovered = true;
+			this.scheduleActorProbe(state);
+		}
 		if (state.settings.forkTransport === "drafter" || hasExternalCandidateSource(record)) {
 			state.dirty = true;
 			this.scheduleFlush(state);
 		}
+	}
+	/** Release Probe #1 once the Drafter has finished its initial proposal, even if it produced no candidates. */
+	observeSourceRequest(turnID: string, source: string): void {
+		const state = this.active;
+		if (!state || state.turnID !== turnID || source !== "drafter" || state.drafterCovered) return;
+		state.drafterCovered = true;
+		this.scheduleActorProbe(state);
 	}
 	private mergeCandidate(
 		candidates: Map<string, CandidateRecord>,
@@ -554,7 +605,8 @@ export class SelfSpeculationCoordinator {
 		if (!state || !state.settings.forkEnabled || state.settings.forkTransport === "provider") return;
 		if (event.type === "toolcall_start") return this.actorForkPlanSource.stopProbing(state.turnID);
 		if (event.type === "done" || event.type === "error") return this.finishActorOutput();
-		const snapshot = this.actorForkPlanSource.observeActorDelta(state.turnID, event);
+		if (event.type === "text_delta" && !state.drafterCovered) state.drafterCovered = true;
+		const snapshot = this.actorForkPlanSource.observeActorDelta(state.turnID, event, state.drafterCovered);
 		if (snapshot) this.scheduleActorProbe(state, snapshot);
 	}
 	/** Pi ends an Actor message with message_end, never a done update: a text-only answer leaves nothing to fork. */
@@ -594,6 +646,21 @@ export class SelfSpeculationCoordinator {
 			error instanceof ControlPlaneHttpError &&
 			error.status === 422 &&
 			!/no complete tool call/i.test(error.detail ?? "");
+		const streamFork = served?.forkStream === true && settings.forkActionEnabled;
+		let currentTask: Promise<void> | undefined;
+		const onStreamCall = streamFork
+			? (call: ActorForkActionCall) => {
+					if (this.active !== state || state.forkTask !== currentTask || !settings.forkActionEnabled) return;
+					this.actorForkPlanSource.emit(state.turnID, [
+						{
+							id: sidecarActionBatchID(stableStringify([call])),
+							probeAttempt: probe.attempt,
+							streaming: true,
+							calls: [call],
+						},
+					]);
+				}
+			: undefined;
 		const sendFork = (ctx: Record<string, unknown>, prewarmWait: boolean) =>
 			this.post(
 				settings.forkPath,
@@ -611,12 +678,14 @@ export class SelfSpeculationCoordinator {
 					},
 					options: {
 						...forkPayload(settings),
+						...(streamFork ? { stream: true } : {}),
 						...(prewarmWait ? { prewarm_wait_ms: Math.min(FORK_PROBING_POLICY.prewarmWaitMaxMs, settings.timeoutMs) } : {}),
 					},
 				},
 				settings,
 				signal,
 				prewarmWait ? isPrewarmMiss : undefined,
+				onStreamCall,
 			);
 		const prewarmFirst = reusePrewarmed && !state.forkContextCached;
 		const task = (
@@ -630,7 +699,7 @@ export class SelfSpeculationCoordinator {
 						})
 						.then((receipt) => {
 							state.forkContextCached = true;
-							return this.recordReceipt(receipt, state, true);
+							return this.recordReceipt(receipt, state, true, probe.attempt);
 						})
 		)
 			.then((outcome) => {
@@ -675,6 +744,7 @@ export class SelfSpeculationCoordinator {
 					this.scheduleActorProbe(state);
 				}
 			});
+		currentTask = task;
 		state.forkTask = task;
 		this.background.track(task);
 	}
@@ -698,6 +768,7 @@ export class SelfSpeculationCoordinator {
 			? [
 					{
 						id: sidecarActionBatchID(stableStringify(calls)),
+						probeAttempt: probe.attempt,
 						calls: calls.map((call, index) => ({
 							id: `${index}:fork`,
 							index,
@@ -838,7 +909,12 @@ export class SelfSpeculationCoordinator {
 			this.counters.candidateSubmissions++;
 		}
 	}
-	private recordReceipt(receipt: unknown, state: TurnState, fork: boolean): ForkReceiptOutcome | undefined {
+	private recordReceipt(
+		receipt: unknown,
+		state: TurnState,
+		fork: boolean,
+		probeAttempt?: number,
+	): ForkReceiptOutcome | undefined {
 		if (!isRecord(receipt)) return fork ? { committed: false, batches: [] } : undefined;
 		this.counters.candidateReceipts++;
 		this.counters.submittedDraftTokens += nonNegativeCount(receipt.draft_token_count);
@@ -881,6 +957,7 @@ export class SelfSpeculationCoordinator {
 			const batchID = sidecarActionBatchID(fingerprint);
 			actionBatches.set(fingerprint, {
 				id: batchID,
+				...(probeAttempt !== undefined ? { probeAttempt } : {}),
 				calls: calls.map((call, index) => ({ id: `${index}:fork`, ...call })),
 			});
 		}
@@ -917,6 +994,7 @@ export class SelfSpeculationCoordinator {
 						),
 						cachedContext: body?.cached_context === true,
 						prewarmedContext: body?.prewarmed_context === true,
+						forkStream: declared.fork_stream === true,
 					});
 				}
 			})
@@ -929,6 +1007,7 @@ export class SelfSpeculationCoordinator {
 		settings: SelfSpeculationSettings = this.settings(),
 		externalSignal?: AbortSignal,
 		ignoreFailure?: (error: unknown) => boolean,
+		onStreamCall?: (call: ActorForkActionCall) => void,
 	): Promise<unknown> {
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), settings.timeoutMs);
@@ -949,7 +1028,12 @@ export class SelfSpeculationCoordinator {
 				const detail = nonEmptyString(errBody?.detail) ?? nonEmptyString(errBody?.error);
 				throw new ControlPlaneHttpError(response.status, detail);
 			}
-			return response.status === 204 ? undefined : await response.json().catch(() => undefined);
+			if (response.status === 204) return undefined;
+			const contentType = response.headers?.get("content-type") ?? "";
+			if (onStreamCall && response.body && contentType.includes("application/x-ndjson")) {
+				return await readForkNdjsonStream(response.body, onStreamCall);
+			}
+			return await response.json().catch(() => undefined);
 		} catch (error) {
 			if (
 				!externalSignal?.aborted &&
@@ -1171,3 +1255,55 @@ const sidecarActionBatchID = (fingerprint: string): string =>
 const uniqueStrings = (value: unknown): string[] => [
 	...new Set(array(value).map(nonEmptyString).filter((item): item is string => item !== undefined)),
 ];
+async function readForkNdjsonStream(
+	body: ReadableStream<Uint8Array>,
+	onCall: (call: ActorForkActionCall) => void,
+): Promise<unknown> {
+	const reader = body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	let receipt: unknown;
+	const handleLine = (line: string) => {
+		const trimmed = line.trim();
+		if (!trimmed) return;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			return;
+		}
+		const event = record(parsed);
+		if (!event) return;
+		if (event.event === "tool_call") {
+			const fallbackIndex = isSafeCount(event.index) ? event.index : 0;
+			const call = parsedSidecarActionCall(event.call, fallbackIndex);
+			if (call) onCall({ id: `${call.index}:fork`, ...call });
+		} else if (event.event === "done") {
+			receipt = event.receipt;
+		} else if (event.event === "error") {
+			const status = isSafeCount(event.status) ? event.status : 503;
+			throw new ControlPlaneHttpError(status, nonEmptyString(event.detail) ?? nonEmptyString(event.error));
+		}
+	};
+	let finished = false;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) {
+				finished = true;
+				break;
+			}
+			buffer += decoder.decode(value, { stream: true });
+			for (let nl = buffer.indexOf("\n"); nl !== -1; nl = buffer.indexOf("\n")) {
+				handleLine(buffer.slice(0, nl));
+				buffer = buffer.slice(nl + 1);
+			}
+		}
+		buffer += decoder.decode();
+		if (buffer) handleLine(buffer);
+		return receipt;
+	} finally {
+		if (!finished) void reader.cancel().catch(() => undefined);
+		reader.releaseLock();
+	}
+}

@@ -524,17 +524,19 @@ function summarizeWholeCommand(
 ): WholeCommandObservation | undefined {
 	const accepted = acceptedReplayTaints();
 	if (observation.taints.some((taint) => !accepted.includes(taint))) return undefined;
+	const root = path.resolve(sourceRoot);
 	const readPaths = new Set<string>();
 	for (const input of observation.paths) {
-		if ("lookupFailure" in input && input.lookupFailure) continue;
+		if (input.role === "metadata" || ("lookupFailure" in input && input.lookupFailure) || ("listed" in input && input.listed))
+			continue;
 		const resolved = path.resolve(project ? project(input.path) : input.path);
-		if (pathContains(sourceRoot, resolved)) readPaths.add(resolved);
+		if (resolved !== root && pathContains(root, resolved)) readPaths.add(resolved);
 	}
 	if (!readPaths.size) return undefined;
 	const writtenPaths = new Set<string>();
 	for (const target of observation.written ?? []) {
-		const resolved = path.resolve(project ? project(target) : target);
-		if (pathContains(sourceRoot, resolved)) writtenPaths.add(resolved);
+		const resolved = path.resolve(root, project ? project(target) : target);
+		if (pathContains(root, resolved)) writtenPaths.add(resolved);
 	}
 	return { readPaths, writtenPaths, durationMs: Math.max(0, durationMs) };
 }

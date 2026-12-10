@@ -1327,11 +1327,10 @@ function assembleAgentExecutionHost(
 				}
 				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
 				const isWholeStale = (binding: ExecutionOperationBinding) => {
-					if (!binding.readPaths?.size) return false;
-					if (!dirtyPaths.size) return Boolean(changed?.uncertain && write);
+					if (!binding.readPaths?.size || !dirtyPaths.size) return false;
 					for (const dirty of dirtyPaths) {
 						if (binding.writtenPaths?.has(dirty)) continue;
-						if (binding.readPaths.has(dirty) || binding.readPaths.has(path.dirname(dirty))) return true;
+						if (binding.readPaths.has(dirty)) return true;
 					}
 					return false;
 				};
