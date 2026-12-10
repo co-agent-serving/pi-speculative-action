@@ -86,7 +86,6 @@ export type DynamicDependencyValidation = (
 type ValidatedProcessInputs = Extract<DynamicDependencyValidation, { status: "valid" }> & {
 	readonly strongKey: Sha256Digest;
 };
-export type ProvenanceValidation = ValidatedProcessInputs | Exclude<DynamicDependencyValidation, { status: "valid" }>;
 /** One lookup, one projection: share current observations, never a previous certificate's validity or a previous lookup's inputs. */
 export function observeProcessInputs(
 	weakKey: Sha256Digest,

@@ -72,8 +72,9 @@ import { SubcomputeService, type TrustedSubcomputeStep } from "./subcompute.ts";
 import { PythonImportStep } from "./python-compilation.ts";
 import { TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
 const PREPARED_OPERATION_POLICY = Object.freeze({
-	maxSlotsPerMutation: 1,
+	maxSlotsPerMutation: 2,
 	minPreferredExecutionMs: 50,
+	maxUnadoptedPasses: 2,
 });
 export interface DraftOptionsContext {
 	readonly actorModel: Model<Api>;
@@ -812,11 +813,11 @@ function assembleAgentExecutionHost(
 	const activePreparedRuns = new Map<string, string>();
 	const supersededPreparedRuns = new Set<string>();
 	const pendingPreparedAdoption = new Set<string>();
-	const preparedUnadopted = new Set<string>();
+	const unadoptedPasses = new Map<string, number>();
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
 		pendingPreparedAdoption.delete(id);
-		preparedUnadopted.delete(id);
+		unadoptedPasses.delete(id);
 	};
 	const remember = (
 		key: ActionKey | undefined,
@@ -830,7 +831,7 @@ function assembleAgentExecutionHost(
 			const id = JSON.stringify([key.hash, binding.identity]);
 			recordIds?.add(id);
 			pendingPreparedAdoption.delete(id);
-			preparedUnadopted.delete(id);
+			unadoptedPasses.delete(id);
 			remembered.delete(id);
 			remembered.set(id, { key, binding });
 			if (
@@ -999,7 +1000,7 @@ function assembleAgentExecutionHost(
 						for (const id of [...pendingPreparedAdoption]) {
 							if (!observedIds.has(id)) {
 								pendingPreparedAdoption.delete(id);
-								preparedUnadopted.add(id);
+								unadoptedPasses.set(id, (unadoptedPasses.get(id) ?? 0) + 1);
 							}
 						}
 					}
@@ -1384,7 +1385,11 @@ function assembleAgentExecutionHost(
 						return rightHeavy - leftHeavy;
 					})
 					.filter(([id, { key, binding }]) => {
-						if (excludeIds?.has(id) || preparedUnadopted.has(id)) return false;
+						if (
+							excludeIds?.has(id) ||
+							(unadoptedPasses.get(id) ?? 0) >= PREPARED_OPERATION_POLICY.maxUnadoptedPasses
+						)
+							return false;
 						const tool = tools.find((t) => t.name === key.tool);
 						return Boolean(
 							tool &&

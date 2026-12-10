@@ -19,7 +19,7 @@ import {
 	stableStringify,
 	stableValueHash,
 } from "./primitives.ts";
-import { type PredictionSettlement, type ResolutionStage } from "./settlement.ts";
+import { type PredictionSettlement } from "./settlement.ts";
 
 const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settingsParser(
 	DEFAULT_SPECULATIVE_CONFIG.pattern,
@@ -30,14 +30,6 @@ export type PatternAwareSettings = Readonly<typeof patternAwareDefaults>;
 export const PATTERN_AWARE_DEFAULTS: PatternAwareSettings = patternAwareDefaults;
 
 type ResultCardinality = "empty" | "singleton" | "few" | "truncated";
-
-export type PatternAwareEventSignature = {
-	readonly cardinality?: ResultCardinality;
-	readonly tool: string;
-	readonly outcome: "success" | "failure";
-	readonly operation?: string;
-	readonly outputShape?: string;
-};
 
 export type OutputLocation = {
 	readonly path: string;
@@ -90,18 +82,6 @@ export type PatternAwareDependencySource = {
 export type PatternAwareDependency = {
 	readonly targetPath: PatternAwarePath;
 	readonly sources: ReadonlyArray<PatternAwareDependencySource>;
-};
-export type PatternAwareBinding =
-	| (Omit<PatternAwareDependencySource, "itemPath"> & { readonly type: "event" })
-	| (Required<PatternAwareDependencySource> & { readonly type: "each" })
-	| { readonly type: "constant"; readonly value: unknown };
-
-export type PatternAwareFeedback = {
-	readonly issued: number;
-	readonly hits: number;
-	readonly misses: number;
-	readonly rejectedAfterMatch: Readonly<Partial<Record<ResolutionStage, number>>>;
-	readonly unobserved: Readonly<Record<string, number>>;
 };
 
 export type PatternAwareContinuation = {

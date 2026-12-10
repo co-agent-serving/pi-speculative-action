@@ -2733,6 +2733,7 @@ export class WorkspaceSandboxService {
 		if (!(await canSynthesizeLiveOverlay(overlay.root, input.original, overlayRootStat, atimeShield?.paths)))
 			return undefined;
 		const preseeded = await collectPreseededOverlayStats(
+			sourceRoot,
 			overlay.root,
 			overlay.upperRoot,
 			input.original,
@@ -2751,6 +2752,7 @@ export class WorkspaceSandboxService {
 			overlayRootStat,
 			input.liveOverlayCache,
 			preseeded?.stats,
+			preseeded?.sources,
 			pinObject,
 			pinObjectSync,
 			signal,
@@ -4258,8 +4260,14 @@ async function prepareLiveOverlayAtimeShield(
 	for (const [resource, stat] of selected) {
 		signal?.throwIfAborted();
 		let bytes: Uint8Array | undefined;
+		let effectiveStat = stat;
 		const cached = capturedFiles.get(resource);
 		if (cached) {
+			const liveStat = await lstat(path.join(sourceRoot, resource), { bigint: true }).catch(() => undefined);
+			if (liveStat && sameFilesystemIdentity(stat, liveStat)) {
+				if (liveStat.atimeNs > liveStat.mtimeNs && liveStat.atimeNs > liveStat.ctimeNs) continue;
+				effectiveStat = liveStat;
+			}
 			bytes = await readContent(cached.content).catch(() => undefined);
 		} else {
 			let handle: FileHandle | undefined;
@@ -4270,6 +4278,8 @@ async function prepareLiveOverlayAtimeShield(
 				);
 				const openedStat = await handle.stat({ bigint: true });
 				if (sameFilesystemIdentity(stat, openedStat)) {
+					if (openedStat.atimeNs > openedStat.mtimeNs && openedStat.atimeNs > openedStat.ctimeNs) continue;
+					effectiveStat = openedStat;
 					bytes = await handle.readFile();
 				}
 			} catch {
@@ -4282,9 +4292,9 @@ async function prepareLiveOverlayAtimeShield(
 		const parent = path.dirname(resource);
 		await ensureDir(parent === "." ? "" : parent);
 		const target = path.join(shieldRoot, resource);
-		await writeFile(target, bytes, { mode: Number(stat.mode & POSIX_MODE_MASK) });
-		await chmod(target, Number(stat.mode & POSIX_MODE_MASK));
-		await utimes(target, Number(stat.atimeNs) / NS_PER_SECOND, Number(stat.mtimeNs) / NS_PER_SECOND);
+		await writeFile(target, bytes, { mode: Number(effectiveStat.mode & POSIX_MODE_MASK) });
+		await chmod(target, Number(effectiveStat.mode & POSIX_MODE_MASK));
+		await utimes(target, Number(effectiveStat.atimeNs) / NS_PER_SECOND, Number(effectiveStat.mtimeNs) / NS_PER_SECOND);
 		shieldedPaths.add(resource);
 	}
 	if (!shieldedPaths.size) {
@@ -4296,9 +4306,11 @@ async function prepareLiveOverlayAtimeShield(
 		shieldedPaths.add(relDir);
 		const dirStat = original.get(relDir);
 		if (!dirStat) continue;
+		const liveDirStat = await lstat(path.join(sourceRoot, relDir), { bigint: true }).catch(() => undefined);
+		const effectiveDir = liveDirStat && sameFilesystemIdentity(dirStat, liveDirStat) ? liveDirStat : dirStat;
 		const target = path.join(shieldRoot, relDir);
-		await utimes(target, Number(dirStat.atimeNs) / NS_PER_SECOND, Number(dirStat.mtimeNs) / NS_PER_SECOND);
-		await chmod(target, Number(dirStat.mode & POSIX_MODE_MASK));
+		await utimes(target, Number(effectiveDir.atimeNs) / NS_PER_SECOND, Number(effectiveDir.mtimeNs) / NS_PER_SECOND);
+		await chmod(target, Number(effectiveDir.mode & POSIX_MODE_MASK));
 	}
 	return { root: shieldRoot, paths: shieldedPaths };
 }
@@ -4418,16 +4430,25 @@ function buildLiveOverlayCache(
 	return { modes, nonRootRows, byIno, digestTemplates };
 }
 async function collectPreseededOverlayStats(
+	sourceRoot: string,
 	sandboxRoot: string,
 	upperRoot: string,
 	original: ReadonlyMap<string, BigIntStats>,
 	signal?: AbortSignal,
 	shieldRoot?: string,
-): Promise<{ readonly stats: ReadonlyMap<bigint, BigIntStats>; readonly hasUpper: boolean } | undefined> {
+): Promise<
+	| {
+			readonly stats: ReadonlyMap<bigint, BigIntStats>;
+			readonly sources: ReadonlyMap<bigint, BigIntStats>;
+			readonly hasUpper: boolean;
+	  }
+	| undefined
+> {
 	const topUpper = await readdir(upperRoot);
 	const topShield = shieldRoot ? await readdir(shieldRoot).catch(() => [] as string[]) : [];
 	if (!topUpper.length && !topShield.length) return undefined;
 	const bySourceIno = new Map<bigint, BigIntStats>();
+	const liveSourcesByIno = new Map<bigint, BigIntStats>();
 	const collectRoot = async (layerRoot: string, initial: readonly string[]) => {
 		const queue = initial.slice();
 		while (queue.length) {
@@ -4438,8 +4459,14 @@ async function collectPreseededOverlayStats(
 			if (!info) continue;
 			const src = original.get(rel);
 			if (src && !bySourceIno.has(src.ino)) {
-				const ovl = await lstat(path.join(sandboxRoot, rel), { bigint: true }).catch(() => undefined);
-				if (ovl) bySourceIno.set(src.ino, ovl);
+				const [ovl, curSrc] = await Promise.all([
+					lstat(path.join(sandboxRoot, rel), { bigint: true }).catch(() => undefined),
+					lstat(path.join(sourceRoot, rel), { bigint: true }).catch(() => undefined),
+				]);
+				if (ovl) {
+					bySourceIno.set(src.ino, ovl);
+					if (curSrc && sameFilesystemIdentity(src, curSrc)) liveSourcesByIno.set(src.ino, curSrc);
+				}
 			}
 			if (info.isDirectory()) {
 				for (const child of await readdir(layerPath).catch(() => [] as string[]))
@@ -4449,7 +4476,7 @@ async function collectPreseededOverlayStats(
 	};
 	if (topUpper.length) await collectRoot(upperRoot, topUpper);
 	if (shieldRoot && topShield.length) await collectRoot(shieldRoot, topShield);
-	return { stats: bySourceIno, hasUpper: topUpper.length > 0 };
+	return { stats: bySourceIno, sources: liveSourcesByIno, hasUpper: topUpper.length > 0 };
 }
 async function preserveLiveOverlayMetadata(
 	sourceRoot: string,
@@ -4461,6 +4488,7 @@ async function preserveLiveOverlayMetadata(
 	overlayRootStat: BigIntStats,
 	cache: LiveOverlayBaselineCache,
 	preseededBySourceIno?: ReadonlyMap<bigint, BigIntStats>,
+	liveSourcesByIno?: ReadonlyMap<bigint, BigIntStats>,
 	pin?: (target: string) => Promise<BigIntStats>,
 	pinSync?: (target: string) => BigIntStats,
 	signal?: AbortSignal,
@@ -4496,10 +4524,11 @@ async function preserveLiveOverlayMetadata(
 			const physKey = `${preseeded.dev}:${preseeded.ino}`;
 			if (physKey === `${overlayDevStr}:${overlayRootStat.ino}`) continue;
 			const policy = row.isDir ? dirAtimePolicy : fileAtimePolicy;
+			const effectiveSource = liveSourcesByIno?.get(row.ino) ?? row.source;
 			objects.set(physKey, row.srcDevIno);
 			if (native) {
-				extraMappings.set(physKey, [preseeded, row.source, policy]);
-				jsonParts.push(serializeMetadataRow(preseeded, row.source, policy));
+				extraMappings.set(physKey, [preseeded, effectiveSource, policy]);
+				jsonParts.push(serializeMetadataRow(preseeded, effectiveSource, policy));
 			}
 			continue;
 		}
