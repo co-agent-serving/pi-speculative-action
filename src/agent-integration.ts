@@ -1554,7 +1554,7 @@ function assembleAgentExecutionHost(
 				const isUnboundedActor = actorEffect === "unbounded";
 				if (isUnboundedActor) activeActorUnbounded++;
 				const preActorCursor =
-					isUnboundedActor && local
+					isUnboundedActor && local?.hasRunningExclusive()
 						? await observeResourceChanges(options.cwd).catch(() => undefined)
 						: undefined;
 				let result: Awaited<ReturnType<typeof session.execute>>;
@@ -1562,7 +1562,8 @@ function assembleAgentExecutionHost(
 					result = await measured(call, () => session.execute(call, { signal }));
 				} finally {
 					if (isUnboundedActor) activeActorUnbounded--;
-					if (actorEffect === "workspace_mutation") local?.evictExclusiveBefore(issued, true);
+					let mutated = actorEffect === "workspace_mutation";
+					if (mutated) local?.evictExclusiveBefore(issued, true);
 					if (preActorCursor) {
 						const delta = preActorCursor.manager.changesSince(preActorCursor);
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
@@ -1570,9 +1571,11 @@ function assembleAgentExecutionHost(
 							delta.uncertain ||
 							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
 						) {
+							mutated = true;
 							local?.evictExclusiveBefore(issued, false);
 						}
 					}
+					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
 				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];

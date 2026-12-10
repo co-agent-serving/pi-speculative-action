@@ -1345,6 +1345,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.releaseUnreferenced(entry);
 	}
 	detach(id: string): void { this.release(id, true); }
+	hasRunningExclusive(): boolean {
+		for (const entry of this.running) if (!entry.parent && entry.route.reuse === "exclusive_branch") return true;
+		return false;
+	}
 	evictRun(id: string): void {
 		this.release(id);
 		this.evictRunning((entry) => entry.id === id, 1);

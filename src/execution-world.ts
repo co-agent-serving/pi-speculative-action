@@ -939,6 +939,8 @@ export interface ExecutionWorldOperation {
 	readonly fingerprint?: (request: ExecutionWorldRequest) => string | Promise<string>;
 	/** Idempotent and concurrency-safe; reject while unavailable so resolution can try the next world. */
 	readonly prepare?: (input: ExecutionWorldPreparation) => Promise<void>;
+	/** Lightweight background refresh triggered after workspace writes or on subsequent turns. */
+	readonly refresh?: (cwd: string) => void;
 	/** Read-only health and diagnostics. It must not weaken or bypass route preparation. */
 	readonly diagnostics?: (
 		input: ExecutionWorldDiagnosticsContext,
@@ -1290,6 +1292,8 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 						if (this.prewarmed.get(key) === task) this.prewarmed.delete(key);
 					});
 				this.prewarmed.set(key, task);
+			} else {
+				world.speculation!.refresh?.(resolvedCwd);
 			}
 			tasks.push(task);
 		}

@@ -2801,6 +2801,21 @@ export class WorkspaceSandboxService {
 			!cachedBaseline.baselineCursor?.watching
 		)
 			return;
+		const refreshIfStale = (versions: ResourceVersionManager | undefined): boolean => {
+			if (!versions || cachedBaseline.baselineCursor?.manager !== versions) return false;
+			const delta = versions.changesSince(cachedBaseline.baselineCursor);
+			if (!delta.uncertain && delta.paths.length === 0) return false;
+			this.invalidateStagedOverlays(watchKey);
+			if (!this.baselineWarmups.has(watchKey))
+				this.trackBackground(
+					this.warmLiveOverlayBaseline(sourceRoot, undefined, true).then(() => {
+						if (this.sourceBaselines.get(watchKey) !== cachedBaseline && !this.lifetime.sealed)
+							setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
+					}),
+				);
+			return true;
+		};
+		if (refreshIfStale(this.watchers.get(watchKey))) return;
 		const ready = this.stagedOverlays.get(watchKey)?.length ?? 0;
 		const active = this.stagingInFlight.get(watchKey) ?? 0;
 		const needed = WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays - ready - active;
@@ -2820,19 +2835,7 @@ export class WorkspaceSandboxService {
 				try {
 					if (signal.aborted || this.lifetime.sealed || this.sourceBaselines.get(watchKey) !== cachedBaseline) return;
 					const versions = this.getWatcher(sourceRoot);
-					if (cachedBaseline.baselineCursor?.manager !== versions) return;
-					const priorDelta = versions.changesSince(cachedBaseline.baselineCursor);
-					if (priorDelta.uncertain || priorDelta.paths.length > 0) {
-						this.invalidateStagedOverlays(watchKey);
-						if (!this.baselineWarmups.has(watchKey))
-							this.trackBackground(
-								this.warmLiveOverlayBaseline(sourceRoot, undefined, true).then(() => {
-									if (this.sourceBaselines.get(watchKey) !== cachedBaseline && !this.lifetime.sealed)
-										setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
-								}),
-							);
-						return;
-					}
+					if (cachedBaseline.baselineCursor?.manager !== versions || refreshIfStale(versions)) return;
 					const cursor = await versions.observeChanges();
 					stagedLeases.adopt(cursor, (item) => item.release());
 					if (!cursor.watching || signal.aborted || this.lifetime.sealed) return;
@@ -3038,6 +3041,8 @@ export class WorkspaceSandboxService {
 				else if (token) await Promise.resolve(token.release()).catch(() => {});
 			}
 			let captured: WorkspaceCapturedVersions | undefined;
+			let original: ReadonlyMap<string, BigIntStats> | undefined;
+			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
 			let capturedAtMs = Date.now();
 			if (matchesConfig && typeof scan === "object") {
 				const refreshed = await withFilesystemReadView(undefined, (view) =>
@@ -3059,6 +3064,15 @@ export class WorkspaceSandboxService {
 				if (refreshed) {
 					captured = refreshed.captured;
 					capturedAtMs = refreshed.capturedAtMs;
+					const patched = patchLiveOverlayCache(
+						cached.original,
+						cached.liveOverlayCache,
+						refreshed.captured,
+						refreshed.changed,
+						refreshed.removed,
+					);
+					original = patched.original;
+					liveOverlayCache = patched.cache;
 				}
 			}
 			if (!captured) {
@@ -3074,7 +3088,8 @@ export class WorkspaceSandboxService {
 				if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
 				return;
 			}
-			const original = new Map([...captured.entries].map(([name, item]) => [name, item.captured.info]));
+			original ??= new Map([...captured.entries].map(([name, item]) => [name, item.captured.info]));
+			liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot);
 			this.storeSourceBaseline(watchKey, {
 				capturedAtMs,
 				maxTreeBytes: configured.maxTreeBytes,
@@ -3082,7 +3097,7 @@ export class WorkspaceSandboxService {
 				hasContent: false,
 				captured,
 				original,
-				liveOverlayCache: buildLiveOverlayCache(original, captured.snapshot),
+				liveOverlayCache,
 				baselineCursor,
 				pools: [],
 			});
@@ -3742,6 +3757,15 @@ export class WorkspaceSandboxService {
 					captured = refreshed.captured;
 					baselineCapturedAtMs = refreshed.capturedAtMs;
 					baselineHasContent = captureContent && cachedBaseline.hasContent;
+					const patched = patchLiveOverlayCache(
+						cachedBaseline.original,
+						live ? cachedBaseline.liveOverlayCache : undefined,
+						refreshed.captured,
+						refreshed.changed,
+						refreshed.removed,
+					);
+					original = patched.original;
+					if (live) liveOverlayCache = patched.cache;
 					const retainedSet = new Set<ContentChunkPool>(cachedBaseline.pools);
 					if (refreshed.usedContents && contents && !contents.closed) retainedSet.add(contents);
 					if (settledBaseline && !settledBaseline.cache.pool.closed) retainedSet.add(settledBaseline.cache.pool);
@@ -4388,8 +4412,7 @@ interface LiveOverlayDigestTemplate {
 }
 interface LiveOverlayBaselineCache {
 	readonly modes: ReadonlyMap<string, number>;
-	readonly nonRootRows: readonly LiveOverlayMetaTemplate[];
-	readonly byIno: ReadonlyMap<bigint, { readonly source: BigIntStats; readonly isDir: boolean }>;
+	readonly rowsByIno: ReadonlyMap<bigint, LiveOverlayMetaTemplate>;
 	readonly digestTemplates: ReadonlyMap<string, LiveOverlayDigestTemplate>;
 }
 const META_DEV_INDEX = SNAPSHOT_METADATA_FIELDS.indexOf("dev");
@@ -4401,43 +4424,96 @@ function serializeMetadataRow(physical: BigIntStats, source: BigIntStats, policy
 		policy,
 	]);
 }
+function liveOverlayMetaTemplate(source: BigIntStats): LiveOverlayMetaTemplate {
+	const fields = SNAPSHOT_METADATA_FIELDS.map((field) => JSON.stringify(String(source[field])));
+	return {
+		ino: source.ino,
+		source,
+		isDir: source.isDirectory(),
+		srcDevIno: `${source.dev}:${source.ino}`,
+		midJson: fields.slice(META_DEV_INDEX + 1, META_BLKSIZE_INDEX).join(","),
+		endJson: fields.slice(META_BLKSIZE_INDEX + 1).join(","),
+		srcJson: `[${fields.join(",")}]`,
+	};
+}
+function liveOverlayDigestTemplate(source: BigIntStats): LiveOverlayDigestTemplate {
+	const ctimeMs = statMilliseconds(source, "ctime");
+	const mtimeMs = statMilliseconds(source, "mtime");
+	return {
+		suffix: `:${source.ino}:${ctimeMs}:${mtimeMs}:${source.mode}:${source.size}:${source.nlink}:${filesystemModeType(source.mode)}`,
+		changeTimeMs: ctimeMs,
+	};
+}
 function buildLiveOverlayCache(
 	original: ReadonlyMap<string, BigIntStats>,
 	baseline: WorkspaceStructureSnapshot,
 ): LiveOverlayBaselineCache {
 	const modes = new Map<string, number>();
-	const nonRootRows: LiveOverlayMetaTemplate[] = [];
-	const byIno = new Map<bigint, { readonly source: BigIntStats; readonly isDir: boolean }>();
+	const rowsByIno = new Map<bigint, LiveOverlayMetaTemplate>();
 	for (const [resource, source] of original) {
 		modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
-		if (resource === "" || byIno.has(source.ino)) continue;
-		const isDir = source.isDirectory();
-		byIno.set(source.ino, { source, isDir });
-		const fields = SNAPSHOT_METADATA_FIELDS.map((field) => JSON.stringify(String(source[field])));
-		nonRootRows.push({
-			ino: source.ino,
-			source,
-			isDir,
-			srcDevIno: `${source.dev}:${source.ino}`,
-			midJson: fields.slice(META_DEV_INDEX + 1, META_BLKSIZE_INDEX).join(","),
-			endJson: fields.slice(META_BLKSIZE_INDEX + 1).join(","),
-			srcJson: `[${fields.join(",")}]`,
-		});
+		if (resource === "" || rowsByIno.has(source.ino)) continue;
+		rowsByIno.set(source.ino, liveOverlayMetaTemplate(source));
 	}
 	const digestTemplates = new Map<string, LiveOverlayDigestTemplate>();
 	for (const relative of baseline.entries.keys()) {
 		if (relative === "") continue;
 		const source = original.get(relative);
-		if (!source) continue;
-		const ctimeMs = statMilliseconds(source, "ctime");
-		const mtimeMs = statMilliseconds(source, "mtime");
-		const type = filesystemModeType(source.mode);
-		digestTemplates.set(relative, {
-			suffix: `:${source.ino}:${ctimeMs}:${mtimeMs}:${source.mode}:${source.size}:${source.nlink}:${type}`,
-			changeTimeMs: ctimeMs,
-		});
+		if (source) digestTemplates.set(relative, liveOverlayDigestTemplate(source));
 	}
-	return { modes, nonRootRows, byIno, digestTemplates };
+	return { modes, rowsByIno, digestTemplates };
+}
+function patchLiveOverlayCache(
+	priorOriginal: ReadonlyMap<string, BigIntStats>,
+	priorCache: LiveOverlayBaselineCache | undefined,
+	captured: WorkspaceCapturedVersions,
+	changed: ReadonlySet<string>,
+	removed: ReadonlySet<string>,
+): { readonly original: Map<string, BigIntStats>; readonly cache?: LiveOverlayBaselineCache } {
+	const original = new Map(priorOriginal);
+	for (const rel of removed) original.delete(rel);
+	for (const rel of changed) {
+		const entry = captured.entries.get(rel);
+		if (entry) original.set(rel, entry.captured.info);
+		else original.delete(rel);
+	}
+	if (!priorCache) return { original };
+	for (const rel of removed) {
+		const prev = rel ? priorOriginal.get(rel) : undefined;
+		if (prev && prev.nlink > 1n) return { original, cache: buildLiveOverlayCache(original, captured.snapshot) };
+	}
+	for (const rel of changed) {
+		const prev = rel ? priorOriginal.get(rel) : undefined;
+		if (prev && prev.nlink > 1n) return { original, cache: buildLiveOverlayCache(original, captured.snapshot) };
+	}
+	const modes = new Map(priorCache.modes);
+	const rowsByIno = new Map(priorCache.rowsByIno);
+	const digestTemplates = new Map(priorCache.digestTemplates);
+	for (const rel of removed) {
+		modes.delete(slash(rel));
+		digestTemplates.delete(rel);
+		const prev = rel ? priorOriginal.get(rel) : undefined;
+		if (prev) rowsByIno.delete(prev.ino);
+	}
+	for (const rel of changed) {
+		const prev = rel ? priorOriginal.get(rel) : undefined;
+		const next = captured.entries.get(rel)?.captured.info;
+		if (prev && (!next || prev.ino !== next.ino)) rowsByIno.delete(prev.ino);
+	}
+	for (const rel of changed) {
+		const source = captured.entries.get(rel)?.captured.info;
+		if (!source) {
+			modes.delete(slash(rel));
+			digestTemplates.delete(rel);
+			continue;
+		}
+		modes.set(slash(rel), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
+		if (rel !== "") {
+			rowsByIno.set(source.ino, liveOverlayMetaTemplate(source));
+			digestTemplates.set(rel, liveOverlayDigestTemplate(source));
+		}
+	}
+	return { original, cache: { modes, rowsByIno, digestTemplates } };
 }
 async function collectPreseededOverlayStats(
 	sourceRoot: string,
@@ -4525,10 +4601,10 @@ async function preserveLiveOverlayMetadata(
 	if (native) extraMappings.set(`${overlayDevStr}:${overlayRootStat.ino}`, [overlayRootStat, rootSource, dirAtimePolicy]);
 	const jsonParts: string[] = [];
 	if (native) jsonParts.push(serializeMetadataRow(overlayRootStat, rootSource, dirAtimePolicy));
-	for (let i = 0; i < cache.nonRootRows.length; i++) {
+	let i = 0;
+	for (const row of cache.rowsByIno.values()) {
 		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-		if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
-		const row = cache.nonRootRows[i]!;
+		if ((i++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 		const preseeded = preseededBySourceIno?.get(row.ino);
 		if (preseeded) {
 			const physKey = `${preseeded.dev}:${preseeded.ino}`;
@@ -4571,7 +4647,7 @@ async function preserveLiveOverlayMetadata(
 		const exact = extraMappings.get(`${stat.dev}:${stat.ino}`);
 		if (exact) return exact;
 		if (!native || stat.dev !== overlayDev) return undefined;
-		const hit = cache.byIno.get(stat.ino);
+		const hit = cache.rowsByIno.get(stat.ino);
 		if (!hit) return undefined;
 		return [
 			{ ...hit.source, dev: overlayDev, blksize: overlayBlksize } as BigIntStats,
@@ -4934,12 +5010,22 @@ async function refreshSourceBaseline(
 	inputs: ResourceObjectInputs | undefined,
 	signal?: AbortSignal,
 	captureContent = true,
-): Promise<{ readonly captured: WorkspaceCapturedVersions; readonly capturedAtMs: number; readonly usedContents: boolean } | undefined> {
+): Promise<
+	| {
+			readonly captured: WorkspaceCapturedVersions;
+			readonly capturedAtMs: number;
+			readonly usedContents: boolean;
+			readonly changed: ReadonlySet<string>;
+			readonly removed: ReadonlySet<string>;
+	  }
+	| undefined
+> {
 	const capturedAtMs = Date.now();
 	const nextEntries = new Map(prior.entries);
 	const nextFiles = new Map(prior.files);
 	const excludeSet = new Set(excludes);
 	const removed = new Set<string>();
+	const changed = new Set<string>();
 	const bfsQueue: string[] = [];
 	let usedContents = false;
 	const removeSubtree = (prefix: string) => {
@@ -4966,6 +5052,7 @@ async function refreshSourceBaseline(
 		if (!capturedDir?.info.isDirectory() || capturedDir.info.dev !== priorDir.captured.info.dev || capturedDir.info.ino !== priorDir.captured.info.ino)
 			return undefined;
 		nextEntries.set(dir, { captured: capturedDir, entry: captureWorkspaceStructureEntry(capturedDir, excludes) });
+		changed.add(dir);
 		const newChildren = new Set((capturedDir.entries ?? []).filter((c) => !excludeSet.has(c.name)).map((c) => c.name));
 		for (const oldChild of priorDir.captured.entries ?? []) {
 			if (excludeSet.has(oldChild.name) || newChildren.has(oldChild.name)) continue;
@@ -4986,6 +5073,8 @@ async function refreshSourceBaseline(
 		const entry = captureWorkspaceStructureEntry(capturedEntry, excludes);
 		if (entry.kind === "unsupported") return undefined;
 		nextEntries.set(rel, { captured: capturedEntry, entry });
+		removed.delete(rel);
+		changed.add(rel);
 		if (nextEntries.size - 1 > maxFiles) return undefined;
 		if (entry.kind === "file" && captureContent) {
 			const file = await readFile(rel, capturedEntry);
@@ -5007,22 +5096,34 @@ async function refreshSourceBaseline(
 			nextFiles.set(rel, file);
 		}
 		nextEntries.set(rel, { captured: capturedEntry, entry });
+		changed.add(rel);
 	}
 	if (nextEntries.size - 1 > maxFiles) return undefined;
-	let totalBytes = 0;
-	const seenInodes = captureContent ? new Set<string>() : undefined;
-	const structureEntries = new Map<string, WorkspaceStructureEntry>();
-	for (const [rel, { entry }] of nextEntries) {
-		if (captureContent && entry.kind === "file") {
-			const uniqueInode = !entry.object || !seenInodes!.has(entry.object);
-			if (entry.object) seenInodes!.add(entry.object);
-			if (!nextFiles.get(rel) || (uniqueInode && (totalBytes += entry.size) > maxTreeBytes)) return undefined;
+	let structureEntries: Map<string, WorkspaceStructureEntry>;
+	if (captureContent) {
+		let totalBytes = 0;
+		const seenInodes = new Set<string>();
+		structureEntries = new Map<string, WorkspaceStructureEntry>();
+		for (const [rel, { entry }] of nextEntries) {
+			if (entry.kind === "file") {
+				const uniqueInode = !entry.object || !seenInodes.has(entry.object);
+				if (entry.object) seenInodes.add(entry.object);
+				if (!nextFiles.get(rel) || (uniqueInode && (totalBytes += entry.size) > maxTreeBytes)) return undefined;
+			}
+			structureEntries.set(rel, entry);
 		}
-		structureEntries.set(rel, entry);
+	} else {
+		structureEntries = new Map(prior.snapshot.entries);
+		for (const rel of removed) structureEntries.delete(rel);
+		for (const rel of changed) {
+			const item = nextEntries.get(rel);
+			if (item) structureEntries.set(rel, item.entry);
+			else structureEntries.delete(rel);
+		}
 	}
 	await view.verify();
 	const snapshot = workspaceStructureSnapshot(sourceRoot, structureEntries, true);
-	return snapshot.complete ? { captured: { snapshot, files: nextFiles, entries: nextEntries }, capturedAtMs, usedContents } : undefined;
+	return snapshot.complete ? { captured: { snapshot, files: nextFiles, entries: nextEntries }, capturedAtMs, usedContents, changed, removed } : undefined;
 }
 function synthesizeInitialSandboxStructure(
 	sandboxRoot: string,

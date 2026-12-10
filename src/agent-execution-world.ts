@@ -531,7 +531,7 @@ export async function evaluateResourceQuery<Output>(
 									execute,
 									(dependencies, commit) => observeOwner(versions, dependencies, commit),
 									root,
-									async function* (target, preparation, cold: boolean | "content" = true) {
+									async function* (target, preparation, cold: boolean | "content" = true, scope) {
 										const owners = [
 											versions,
 											...[...(lookup?.(target) ?? [])].map(
@@ -544,7 +544,16 @@ export async function evaluateResourceQuery<Output>(
 												const candidate = token.view;
 												if (!candidate || seenViews.has(candidate)) continue;
 												seenViews.add(candidate);
-												if (preparation && !candidate.hasPreparedInputs) continue;
+												if (preparation) {
+													if (
+														preparation.binding
+															? !candidate.hasPreparedKey(preparation.binding, preparation.key)
+															: !candidate.hasPreparedInputs
+													)
+														continue;
+												} else if (scope && target && !candidate.covers(target, scope)) {
+													continue;
+												}
 												yield {
 													view: candidate.readOnly(),
 													observed: (dependencies, commit) =>

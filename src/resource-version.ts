@@ -658,6 +658,7 @@ type ResourceInputLookup = (
 	target?: string,
 	preparation?: PreparationLookup,
 	cold?: boolean | "content",
+	scope?: ResourceDependency["scope"],
 ) => Iterable<ResourceInputSource> | AsyncIterable<ResourceInputSource>;
 type PreparedSharingState =
 	| { readonly kind: "building"; requiresProofs: boolean; readonly waiters: Set<() => void> }
@@ -832,9 +833,16 @@ export class ResourceReadView {
 		);
 	}
 	get hasPreparedInputs(): boolean {
-		return [...(this.prepared?.bindings.values() ?? [])].some((entries) =>
-			[...entries.values()].some((entry) => entry.phase === "retained" && entry.destination.retained),
-		);
+		for (const entries of this.prepared?.bindings.values() ?? [])
+			for (const entry of entries.values())
+				if (entry.phase === "retained" && entry.destination.retained) return true;
+		return false;
+	}
+	hasPreparedKey(binding: object | string, key: string): boolean {
+		if (!this.retained || !this.sealed) return false;
+		const identity = typeof binding === "string" ? (binding as Sha256Digest) : (preparationBindings.get(binding)?.id ?? binding);
+		const entry = this.prepared?.bindings.get(identity)?.get(key);
+		return Boolean(entry && entry.phase !== "revoked" && entry.destination.retained);
 	}
 	hasPrepared(binding: object, predicate?: (key: string) => boolean): boolean {
 		const identity = preparationBindings.get(binding)?.id ?? binding;
@@ -1909,6 +1917,7 @@ export class ResourceReadView {
 				query,
 				undefined,
 				scope === "content" ? "content" : !evaluation.missing,
+				scope,
 			) ?? []) {
 				if (source.view.entries === this.entries || !source.view.retained) continue;
 				if (!source.view.covers(query, scope)) continue;
@@ -2146,7 +2155,12 @@ async function watchReadonlyFilesystem(
 		if (stopped) return stopped === "closed" ? Promise.resolve() : Promise.reject(stopped);
 		return (pending ??= (async () => {
 			while (dirty.size && !stopped) {
-				const roots = [...dirty];
+				const roots = [...dirty]
+					.sort((a, b) => a.length - b.length)
+					.reduce<string[]>((acc, dir) => {
+						if (!acc.some((parent) => containsFilesystemPath(parent, dir))) acc.push(dir);
+						return acc;
+					}, []);
 				dirty.clear();
 				await using filesystem = await openFilesystemReadView();
 				const sourceRoot = await filesystem.realpath(root);

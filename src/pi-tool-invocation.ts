@@ -873,10 +873,21 @@ async function runCapturedGrep(
 		run: <T>(fn: () => T) => T;
 	}[] = [];
 	let batch: Promise<GrepMatch[][]> | undefined;
-	const enqueue = (source: string, inputs: ToolFilesystemOperations, signal: AbortSignal) => {
+	let pendingLookups = 0;
+	let flushWaiters: (() => void)[] = [];
+	const finishLookup = () => {
+		if (--pendingLookups <= 0) {
+			pendingLookups = 0;
+			for (const wake of flushWaiters.splice(0)) wake();
+		}
+	};
+	const enqueue = (source: string, inputs: ToolFilesystemOperations, signal: AbortSignal, onQueued?: () => void) => {
 		const run = AsyncLocalStorage.snapshot();
 		const index = pending.push({ source, inputs, signal, run }) - 1;
-		batch ??= new Promise<void>(setImmediate).then(() =>
+		batch ??= (pendingLookups > 1
+			? new Promise<void>((resolve) => flushWaiters.push(resolve))
+			: new Promise<void>(setImmediate)
+		).then(() =>
 			TimelineInterval.collect(async () => {
 				const inputs = pending;
 				pending = [];
@@ -926,14 +937,22 @@ async function runCapturedGrep(
 				}
 			}).then((evaluation) => evaluation.output),
 		);
+		onQueued?.();
 		return batch.then((results) => {
 			signal.throwIfAborted();
 			return results[index]!;
 		});
 	};
 	const matchesFor = (source: string) => {
+		let lookupDone = false;
+		const markLookupDone = () => {
+			if (!lookupDone) {
+				lookupDone = true;
+				finishLookup();
+			}
+		};
 		const build = async (inputs: ToolFilesystemOperations, signal: AbortSignal) => {
-			const value = await enqueue(source, inputs, signal);
+			const value = await enqueue(source, inputs, signal, markLookupDone);
 			return { value, bytes: estimateStructuredBytes(value), dispose: () => {} };
 		};
 		const key = JSON.stringify([source, query.pattern, !!query.ignoreCase, !!query.literal]);
@@ -945,9 +964,10 @@ async function runCapturedGrep(
 			}
 			return rows;
 		};
-		return source && view.prepare
+		const job = source && view.prepare
 			? view.prepare(engine.matchesBinding, key, build, consume, source, active)
 			: build(view, active).then((result) => consume(result.value));
+		return job.finally(markLookupDone);
 	};
 	const limit = Math.max(1, query.limit ?? limits.grepLimit);
 	const matches: GrepMatch[][] = [];
@@ -957,7 +977,9 @@ async function runCapturedGrep(
 	while (matches.length < names.length && found < limit) {
 		active.throwIfAborted();
 		const size = Math.min(128, Math.max(batchFloor, limit - found));
-		const jobs = names.slice(matches.length, matches.length + size).map(matchesFor);
+		const slice = names.slice(matches.length, matches.length + size);
+		pendingLookups += slice.length;
+		const jobs = slice.map(matchesFor);
 		try {
 			for (const rows of await Promise.all(jobs)) {
 				matches.push(rows);
