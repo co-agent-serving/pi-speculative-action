@@ -196,6 +196,11 @@ export class ActorForkPlanSource {
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
 		if (pending.phase !== "ready" || pending.stopped || pending.outputChunks <= pending.lastProbedChunks)
 			return undefined;
+		if (
+			pending.content.length <= pending.lastProbedContentLength &&
+			!pending.reasoning.includes("\n", pending.lastProbedReasoningLength)
+		)
+			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
 		pending.lastProbedChunks = pending.outputChunks;

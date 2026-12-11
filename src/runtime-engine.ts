@@ -434,7 +434,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly running = new Set<Entry<Output>>();
 	private readonly actorExecuting = new Map<string, number>();
 	private readonly adoptedHandles = new Set<string>();
-	private lastExclusiveInvalidatedAt = -Infinity;
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -664,8 +663,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			!entry.parent &&
 			this.limits().maxEntries > 0 &&
 			!entry.unadoptable &&
-			!entry.joinAborted &&
-			!(entry.route.reuse === "exclusive_branch" && (entry.startedAt ?? Infinity) < this.lastExclusiveInvalidatedAt)
+			!entry.joinAborted
 		);
 	}
 	private attach(handle: Handle<Output>, entry: Entry<Output>) {
@@ -1374,8 +1372,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.release(id);
 		this.evictRunning((entry) => entry.id === id, 1);
 	}
-	evictExclusiveBefore(timestampMs: number, detachedOnly = false): void {
-		if (!detachedOnly) this.lastExclusiveInvalidatedAt = Math.max(this.lastExclusiveInvalidatedAt, timestampMs);
+	evictExclusiveBefore(timestampMs: number): void {
 		for (const handle of [...this.handles.values()]) {
 			if (!handle.entry && handle.detached && handle.startedAt < timestampMs) this.release(handle.id);
 		}
@@ -1384,7 +1381,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				!entry.parent &&
 				entry.route.reuse === "exclusive_branch" &&
 				(entry.startedAt ?? Infinity) < timestampMs &&
-				(!detachedOnly || Boolean(entry.detached)),
+				Boolean(entry.detached),
 		);
 	}
 	snapshot(): SpeculativeCacheSnapshot {

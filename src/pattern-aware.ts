@@ -65,6 +65,7 @@ export type PatternAwareEvent = PatternAwareEventInput & { readonly sequence: nu
 export type PatternAwareContinuation = {
 	readonly history: ReadonlyArray<PatternAwareEvent>;
 	readonly visitedPatternIDs: ReadonlyArray<string>;
+	readonly visitedActions?: ReadonlyArray<string>;
 	readonly baseHorizon?: number;
 };
 export type PatternAwareCandidate = {
@@ -273,7 +274,7 @@ export class PatternAwareStore {
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
 		const history = this.sessions.get(sessionID);
-		return history?.length ? this.predictFromHistory(history, [], 0, schemas, settings, identities) : [];
+		return history?.length ? this.predictFromHistory(history, [], [], 0, schemas, settings, identities) : [];
 	}
 
 	predictAfterBatch(
@@ -281,7 +282,11 @@ export class PatternAwareStore {
 		events: readonly PatternAwareEventInput[],
 		schemas?: Readonly<Record<string, string>>,
 		settings: PatternAwareSettings = this.settings,
-		continuation?: { readonly visitedPatternIDs?: ReadonlyArray<string>; readonly baseHorizon?: number },
+		continuation?: {
+			readonly visitedPatternIDs?: ReadonlyArray<string>;
+			readonly visitedActions?: ReadonlyArray<string>;
+			readonly baseHorizon?: number;
+		},
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
 		const history = [
@@ -291,6 +296,7 @@ export class PatternAwareStore {
 		return this.predictFromHistory(
 			history,
 			continuation?.visitedPatternIDs ?? [],
+			continuation?.visitedActions ?? [],
 			continuation?.baseHorizon ?? 1,
 			schemas,
 			settings,
@@ -309,6 +315,7 @@ export class PatternAwareStore {
 		return this.predictFromHistory(
 			[...continuation.history, { ...event, sequence: this.sequence + 1 }],
 			continuation.visitedPatternIDs,
+			continuation.visitedActions ?? [],
 			(continuation.baseHorizon ?? 0) + 1,
 			schemas,
 			settings,
@@ -439,6 +446,7 @@ export class PatternAwareStore {
 	private predictFromHistory(
 		history: readonly PatternAwareEvent[],
 		visited: readonly string[],
+		visitedActions: readonly string[],
 		baseHorizon: number,
 		schemas?: Readonly<Record<string, string>>,
 		settings: PatternAwareSettings = this.settings,
@@ -447,6 +455,7 @@ export class PatternAwareStore {
 		const maxLen = Math.max(1, settings.maxContextLength);
 		const byAction = new Map<string, PatternAwareCandidate>();
 		const visitedSet = new Set(visited);
+		const visitedActionSet = new Set(visitedActions);
 
 		for (let len = Math.min(maxLen, history.length); len >= 1; len--) {
 			const ctx = history.slice(history.length - len);
@@ -457,6 +466,7 @@ export class PatternAwareStore {
 
 			for (const rule of rules) {
 				if (visitedSet.has(rule.id)) continue;
+				if (rule.kind === "exact" && rule.occurrences < 2) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
 				if (identities && rule.patternIdentity && identities[rule.tool] && identities[rule.tool] !== rule.patternIdentity)
 					continue;
@@ -479,6 +489,7 @@ export class PatternAwareStore {
 				for (const input of inputs) {
 					const actionKey = this.actionSemantics?.actionKey(rule.tool, input, schemas?.[rule.tool]);
 					const actionIdentity = actionKey?.key ?? stableStringify({ tool: rule.tool, input });
+					if (visitedActionSet.has(actionIdentity)) continue;
 					const existing = byAction.get(actionIdentity);
 					if (existing && existing.score >= score) continue;
 					const horizon = baseHorizon + rule.minGap;
@@ -494,7 +505,12 @@ export class PatternAwareStore {
 						latestHorizon: baseHorizon + rule.maxGap,
 						score,
 						...(rule.inputCoverage ? { inputCoverage: true } : {}),
-						continuation: { history: history.slice(-maxLen), visitedPatternIDs: [...visited, rule.id], baseHorizon: horizon },
+						continuation: {
+							history: history.slice(-maxLen),
+							visitedPatternIDs: [...visited, rule.id],
+							visitedActions: [...visitedActions, actionIdentity],
+							baseHorizon: horizon,
+						},
 						depth: visited.length + 1,
 					});
 				}

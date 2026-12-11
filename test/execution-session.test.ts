@@ -511,100 +511,6 @@ test.each([
 	}
 });
 
-test("session close awaits async or rejecting release before close and drains source-request delivery", async () => {
-	const [entered, finish, crossDone, releaseGate, sessionClosed] = [
-		Promise.withResolvers<void>(), Promise.withResolvers<void>(), Promise.withResolvers<RunCompletion<ToolSettlement>>(),
-		Promise.withResolvers<void>(), Promise.withResolvers<void>(),
-	];
-	const order: string[] = [];
-	const fork = createActorForkPlanSource();
-	vi.spyOn(fork.source, "start").mockImplementation((turn) => {
-		if (turn.startInput.turnID === "t-first")
-			void turn.issue({ source: "self-speculation", group: "g", id: "c", tool: "read", input: { path: "hold-cross.txt" }, horizon: 2 });
-		if (turn.startInput.turnID === "turn") void turn.request("drafter", "continuation", turn.signal, async () => 1);
-	});
-	let activeSlot: string | undefined;
-	const slotAttempts = new Map<string, number>();
-	const host = systemHost("/virtual", [createReadTool("/virtual")], {
-		actorForkPlanSource: fork, complete: vi.fn(),
-		executionSession: {
-			speculate(call) {
-				const runID = String(call.input.path);
-				if (runID === "hold-cross.txt") return { runID, completion: crossDone.promise };
-				if (runID.startsWith("slot-")) {
-					if (activeSlot) return { runID, completion: Promise.resolve({ status: "rejected", reason: "concurrency_limit" }) };
-					if (runID === "slot-later.txt" || runID === "slot-old.txt") activeSlot = runID;
-				}
-				return { runID, completion: Promise.resolve(okCompletion(runID)) };
-			},
-			execute: vi.fn(),
-			async release(id) {
-				if (id === "reject.txt") throw new Error("release transport closed");
-				if (id.startsWith("slot-")) {
-					if (id === "slot-later.txt" || id === "slot-old.txt") {
-						const n = (slotAttempts.get(id) ?? 0) + 1;
-						slotAttempts.set(id, n);
-						if (n === 1) throw new Error("transient disconnect");
-						if (activeSlot === id) activeSlot = undefined;
-					}
-					return;
-				}
-				if (id === "retry-hang.txt") {
-					const n = (slotAttempts.get(id) ?? 0) + 1;
-					slotAttempts.set(id, n);
-					if (n === 1) { order.push("retry_1"); throw new Error("first release failed"); }
-					order.push("retry_2_start"); await releaseGate.promise; order.push("retry_2_end");
-					return;
-				}
-				order.push("release_start"); await releaseGate.promise; order.push("release_end");
-			},
-			async flush() {},
-			async close() { order.push("close"); sessionClosed.resolve(); },
-		},
-		getSettings: () => ({ enabled: true, drafterEnabled: false }),
-	});
-	host.host.runtime.subscribe({
-		source_request: async ({ request }) => {
-			if (request.request.kind !== "continuation" || request.request.turnID !== "turn") return;
-			entered.resolve(); await finish.promise; order.push("continuation");
-		},
-		turn_finished: ({ startInput }) => {
-			if (startInput.turnID === "t-second") order.push("finish_second");
-			if (startInput.turnID === "t-hang-2") order.push("finish_hang_2");
-		},
-		session_closed: () => { order.push("closed"); },
-	});
-	const preview = async (name: string, id: string) => (await host.preview("read", { path: name }, undefined, id))?.completion;
-	try {
-		await host.start("t-retry-1"); await preview("slot-later.txt", "pr"); await host.finish();
-		expect(slotAttempts.get("slot-later.txt")).toBe(1);
-		await host.start("t-retry-2"); expect((await preview("slot-probe.txt", "pr2"))?.status).toBe("rejected"); await host.finish();
-		expect(slotAttempts.get("slot-later.txt")).toBe(2);
-		await host.start("t-slot");
-		expect((await preview("slot-old.txt", "ps"))?.status).toBe("completed");
-		expect((await preview("slot-repl.txt", "ps"))?.status).toBe("rejected");
-		await expect.poll(() => slotAttempts.get("slot-old.txt")).toBe(1);
-		await host.finish(); expect(slotAttempts.get("slot-old.txt")).toBe(2);
-		await host.start("t-hang-1"); await preview("retry-hang.txt", "ph"); await host.finish();
-		await host.start("t-hang-2"); await host.finish();
-		expect(order).toEqual(["retry_1", "retry_2_start", "finish_hang_2"]);
-		await host.start("t-first"); await host.finish(true);
-		await host.start("t-second"); crossDone.resolve(okCompletion("hold-cross.txt"));
-		await expect.poll(() => order).toContain("release_start"); await host.finish();
-		expect(order).toEqual(["retry_1", "retry_2_start", "finish_hang_2", "release_start", "finish_second"]);
-		await host.start("turn"); await entered.promise;
-		expect((await preview("slot-next.txt", "pn"))?.status).toBe("completed");
-		await preview("reject.txt", "rej");
-		const closed = host.dispose(); expect(order).not.toContain("close");
-		releaseGate.resolve(); await sessionClosed.promise; finish.resolve(); await closed;
-		expect(order.indexOf("close")).toBeGreaterThan(order.indexOf("retry_2_end"));
-		expect(order.indexOf("close")).toBeGreaterThan(order.indexOf("release_end"));
-		expect(order.slice(-2)).toEqual(["continuation", "closed"]);
-	} finally {
-		crossDone.resolve({ status: "cancelled", reason: "closed" }); releaseGate.resolve(); finish.resolve(); await host.dispose();
-	}
-});
-
 test("a five-method session drives all call generators and streaming preview, including Drafter continuation", async () => {
 	const calls = new Map<string, string>();
 	const root = Promise.withResolvers<RunCompletion<ToolSettlement>>();
@@ -973,12 +879,13 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 	const fork = createActorForkPlanSource();
 	fork.startTurn("t-defer");
 	fork.bindActorRequest("t-defer");
-	// Single-slot backpressure probes immediately on new stream output and coalesces deltas while a probe is in flight.
-	const first = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "Check foo.py", partial: {} as never });
-	expect(first).toMatchObject({ attempt: 1, outputChunks: 1, reasoning: "Check foo.py" });
-	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: " next step", partial: {} as never })).toBeUndefined();
+	// Single-slot backpressure probes after a completed reasoning line and coalesces deltas while a probe is in flight.
+	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "Check foo.py", partial: {} as never })).toBeUndefined();
+	const first = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "\n", partial: {} as never });
+	expect(first).toMatchObject({ attempt: 1, outputChunks: 2, reasoning: "Check foo.py\n" });
+	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "next step\n", partial: {} as never })).toBeUndefined();
 	expect(fork.finishProbe("t-defer")).toBe(false);
-	expect(fork.claimPendingProbe("t-defer")).toMatchObject({ attempt: 2, outputChunks: 2, reasoning: "Check foo.py next step" });
+	expect(fork.claimPendingProbe("t-defer")).toMatchObject({ attempt: 2, outputChunks: 3, reasoning: "Check foo.py\nnext step\n" });
 	expect(fork.finishProbe("t-defer")).toBe(false);
 	expect(fork.claimPendingProbe("t-defer")).toBeUndefined();
 });

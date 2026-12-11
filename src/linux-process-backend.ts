@@ -2780,14 +2780,14 @@ export class LinuxProcessReuseBackend {
 							stopLiveHandoffWatch = undefined;
 							if (session.invocation) markSessionUnadoptable(session, reason);
 							this.handoffs.complete(weakKey, work);
-							if (!domain && reason.startsWith("trace:")) session.controller.abort();
+							if (!domain && (reason.startsWith("trace:") || reason === "input_changed")) session.controller.abort();
 						};
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
 								const reason = await probeLiveUnadoptable();
 								if (reason) return failRunningHandoff(reason), false;
 								const stale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-								if (stale) return false;
+								if (stale) return failRunningHandoff("input_changed"), false;
 								stopLiveHandoffWatch ??= watchLiveAdoptability(
 									() => !session.signal.aborted && !work.signal.aborted,
 									async () => {
@@ -2796,7 +2796,7 @@ export class LinuxProcessReuseBackend {
 										const hostDelta = session.workspace.sourceChanges?.();
 										if (hostDelta && (hostDelta.uncertain || hostDelta.paths.length > 0)) {
 											const becameStale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-											if (becameStale) return this.handoffs.complete(weakKey, work), true;
+											if (becameStale) return failRunningHandoff("input_changed"), true;
 										}
 										return false;
 									},
@@ -3821,7 +3821,6 @@ export class LinuxProcessReuseBackend {
 				aliasKey,
 				silentStderrKey,
 				scope,
-				join: false,
 				signal: process.signal,
 				lookup: (live, excludedCertificates, artifacts) =>
 					this.planPrototype(prototype, projection, accepted, {

@@ -1491,7 +1491,7 @@ function assembleAgentExecutionHost(
 				supersededPreparedRuns.add(runningId);
 				void releaseRun(runningId);
 			}
-			local?.evictExclusiveBefore(Infinity, true);
+			local?.evictExclusiveBefore(Infinity);
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
 		}
@@ -1596,19 +1596,16 @@ function assembleAgentExecutionHost(
 					result = await measured(call, () => session.execute(call, { signal }));
 				} finally {
 					let mutated = actorEffect === "workspace_mutation";
-					if (mutated) local?.evictExclusiveBefore(performance.now(), false);
 					if (preActorCursor) {
 						const delta = preActorCursor.manager.changesSince(preActorCursor);
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
 						if (
 							delta.uncertain ||
 							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
-						) {
+						)
 							mutated = true;
-							local?.evictExclusiveBefore(performance.now(), false);
-						}
 					} else if (isUnboundedActor && local?.hasRunningExclusive()) {
-						local.evictExclusiveBefore(performance.now(), true);
+						local.evictExclusiveBefore(performance.now());
 					}
 					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);

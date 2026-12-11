@@ -178,10 +178,8 @@ export function createPatternPlanSource({
 		let emitted = emittedByTurn.get(turn);
 		if (!emitted) emittedByTurn.set(turn, (emitted = new Set()));
 		const foreground = candidates.filter((c) => {
-			const obs = actionSemantics.definition(c.tool)?.effect === "observation";
-			const dedupKey = `${c.actionIdentity}\0${obs ? "" : (after ?? "")}`;
-			if (emitted.has(dedupKey)) return false;
-			emitted.add(dedupKey);
+			if (emitted.has(c.actionIdentity)) return false;
+			emitted.add(c.actionIdentity);
 			return true;
 		});
 		if (!foreground.length) return;
@@ -283,12 +281,13 @@ export function createPatternPlanSource({
 				policy,
 				{
 					visitedPatternIDs: [group],
+					visitedActions: calls.map((p) => p.key.key),
 					baseHorizon: 1,
 				},
 				turn.data.patternIdentities,
 			);
 			const writers = calls.filter((p) => p.effect !== "observation");
-			if (writers.length <= 1) await emit(turn, store, next, group, writers[0]?.run.runID);
+			await emit(turn, store, next, group, writers.at(-1)?.run.runID);
 		},
 	};
 	const observe = async (event: AgentRuntimeEvents["actor_observed"]) => {
@@ -311,7 +310,7 @@ export function createPatternPlanSource({
 			learnTarget: data.tools.has(tool),
 		});
 		const turn = generators.get(event.startInput);
-		if (turn && actionSemantics.definition(tool)?.effect !== "observation") emittedByTurn.delete(turn);
+		if (turn && actionSemantics.definition(tool)?.effect === "workspace_mutation") emittedByTurn.delete(turn);
 		const policy = sourceSettings(settings);
 		const contSignal = turn ? (turn.continuationSignal ?? turn.signal) : undefined;
 		if (!turn || contSignal?.aborted || !settings.enabled || !policy.enabled || !policy.multiStepEnabled)
