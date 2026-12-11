@@ -56,7 +56,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		draftBoundary: "auto",
 		forkEnabled: true,
 		forkActionEnabled: true,
-		forkTransport: "provider" as "provider" | "sidecar" | "drafter",
+		forkTransport: "provider" as "provider" | "sidecar",
 		forkTemperature: 0,
 		forkMaxCalls: 1,
 		forkMaxTokens: 512,
@@ -257,7 +257,7 @@ export const PROVENANCE_TAINTS = Object.freeze([
 const choices: Readonly<Record<string, readonly string[]>> = {
 	"processReuse.actorObservationMode": ["none", "provenance"],
 	"processReuse.environmentMode": ["exact", "allowlist", "denylist", "isolated"],
-	"selfSpeculation.forkTransport": ["provider", "sidecar", "drafter"],
+	"selfSpeculation.forkTransport": ["provider", "sidecar"],
 	"filesystem.sandboxDriver": ["in_memory", "overlayfs"],
 };
 const positiveFields = new Set([

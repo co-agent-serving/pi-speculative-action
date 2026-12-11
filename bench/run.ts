@@ -149,7 +149,7 @@ const options = {
 	patternAware: values["pattern-aware"] ?? false,
 	selfSpeculation: values["self-speculation"] ?? false,
 	selfSpeculationTransport:
-		values["self-speculation-transport"] ?? (values["self-speculation-endpoint"] ? "sidecar" : "drafter"),
+		values["self-speculation-transport"] ?? (values["self-speculation-endpoint"] ? "sidecar" : "provider"),
 	...(values["self-speculation-endpoint"] ? { selfSpeculationEndpoint: values["self-speculation-endpoint"] } : {}),
 	...(values["self-speculation-profile"] ? { selfSpeculationProfile: values["self-speculation-profile"] } : {}),
 	...(values["self-speculation-timeout-ms"]
@@ -351,7 +351,7 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 	await resourceLoader.reload();
 	if (
 		input.speculationEnabled &&
-		(input.drafterEnabled || (input.selfSpeculation && input.selfSpeculationTransport === "drafter")) &&
+		input.drafterEnabled &&
 		!modelRuntime
 			.getAvailableSnapshot()
 			.some((model) => model.provider === input.drafter.provider && model.id === input.drafter.id)

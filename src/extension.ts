@@ -36,7 +36,7 @@ import {
 	withSpeculativeConfig,
 	type SpeculativeActionPackageSettings,
 } from "./config-schema.ts";
-import { DrafterTaskBudget, forceToolChoice } from "./drafter-plan-source.ts";
+import { DrafterTaskBudget } from "./drafter-plan-source.ts";
 import type { ExecutionWorldDiagnosticSnapshot, WorldReuseMetrics } from "./execution-world.ts";
 import { LinuxProcessReuseBackend } from "./linux-process-backend.ts";
 import {
@@ -342,30 +342,6 @@ async function installController(
 			return settings().enabled ? configured : { ...configured, enabled: false };
 		},
 		fetch: dependencies.selfSpeculationFetch,
-		// Without reasoning, the Drafter must answer with the calls the Actor's own reasoning is heading for.
-		draftFork: async ({ model, context: actorContext, reasoning, content, signal, temperature }) => {
-			const message = await drafterBudget.run({
-				model: draftModelFor(model),
-				context: {
-					...actorContext,
-					messages: [
-						...actorContext.messages,
-						{
-							role: "user",
-							timestamp: Date.now(),
-							content: `The assistant has begun its next reply. Its reasoning so far:\n<reasoning>\n${reasoning}\n</reasoning>${content ? `\nIts reply so far:\n${content}` : ""}\nCall exactly the tool or tools it is about to call next, with the arguments it will use.`,
-						},
-					],
-				},
-				options: { signal, temperature, onPayload: forceToolChoice(undefined) },
-				complete: completeDraft,
-			});
-			return (
-				message?.content.flatMap((item) =>
-					item.type === "toolCall" ? [{ tool: item.name, input: item.arguments }] : [],
-				) ?? []
-			);
-		},
 	});
 	const piToolSettings = loadPiToolSettings(context);
 	const patternWorkspaceIdentity = await resolvePatternWorkspaceIdentity(context.cwd);

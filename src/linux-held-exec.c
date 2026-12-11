@@ -862,30 +862,76 @@ static FILE *process_file(pid_t pid, const char *name) {
   return fopen(path, "re");
 }
 
-static int extra_descriptors(pid_t pid) {
+/* Check /proc/<pid>/fd; when check_stdio is set, also mirror checkReplayableDescriptors() before taking the global barrier. */
+static int scan_descriptors(pid_t pid, int check_stdio) {
   char path[64];
   snprintf(path, sizeof(path), "/proc/%ld/fd", (long)pid);
   DIR *directory = opendir(path);
   if (!directory)
     return -1;
-  int found;
+  int seen0 = 0, seen1 = 0, seen2 = 0, unmodeled = 0;
   int scanner = pid == getpid() ? dirfd(directory) : -1;
   for (;;) {
     errno = 0;
     struct dirent *entry = readdir(directory);
     if (!entry) {
-      found = errno ? -1 : 0;
+      if (errno)
+        unmodeled = -1;
       break;
     }
+    if (entry->d_name[0] == '.')
+      continue;
     char *end;
     long fd = strtol(entry->d_name, &end, 10);
-    if (!*end && fd >= 3 && fd <= INT_MAX && fd != scanner) {
-      found = 1;
+    if (*end || fd < 0 || fd > INT_MAX) {
+      if (check_stdio) {
+        unmodeled = 1;
+        break;
+      }
+      continue;
+    }
+    if (fd == scanner)
+      continue;
+    if (fd >= 3) {
+      unmodeled = 1;
       break;
     }
+    if (fd == 0)
+      seen0 = 1;
+    else if (fd == 1)
+      seen1 = 1;
+    else if (fd == 2)
+      seen2 = 1;
   }
   closedir(directory);
-  return found;
+  if (!check_stdio)
+    return unmodeled;
+  if (unmodeled != 0 || !seen1 || !seen2)
+    return unmodeled < 0 ? -1 : 1;
+  for (int fd = 0; fd <= 2; fd++) {
+    if (fd == 0 && !seen0)
+      continue;
+    snprintf(path, sizeof(path), "/proc/%ld/fd/%d", (long)pid, fd);
+    struct stat st;
+    if (stat(path, &st) < 0)
+      return -1;
+    mode_t kind = st.st_mode & S_IFMT;
+    if (fd == 0) {
+      if (kind != S_IFCHR)
+        return 1;
+      continue;
+    }
+    if (kind == S_IFIFO || kind == S_IFSOCK)
+      continue;
+    if (kind == S_IFCHR) {
+      char target[32];
+      ssize_t len = readlink(path, target, sizeof(target) - 1);
+      if (len == 9 && !memcmp(target, "/dev/null", 9))
+        continue;
+    }
+    return 1;
+  }
+  return 0;
 }
 
 /* Read credentials only for the held child of this observer. */
@@ -977,7 +1023,7 @@ static int has_unmodeled_descriptors(void) {
     if (fcntl(fd, F_GETFD) < 0)
       return errno == EBADF ? 1 : -1;
   }
-  return extra_descriptors(getpid());
+  return scan_descriptors(getpid(), 0);
 }
 
 static int reset_signals(void) {
@@ -1049,7 +1095,7 @@ static int request_tracer(struct decision_job *job, unsigned code) {
  */
 
 static int actor_decision(struct decision_job *job) {
-  if (extra_descriptors(job->pid) != 0)
+  if (scan_descriptors(job->pid, 1) != 0)
     return -1;
   int connection = job->connection = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (connection < 0)
@@ -1621,6 +1667,8 @@ static int trace(const char *socket_path, const char *token, const char *executi
             item = processes;
             item->stop = TRACE_STOPPED;
           }
+          if (scan_descriptors(pid, 1) != 0)
+            break;
           if (descriptors) {
             item->pending = 1;
             goto held;

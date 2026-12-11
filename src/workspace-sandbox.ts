@@ -1430,6 +1430,8 @@ function createWorkspaceObservation(
 			const links = source.nlink + stat.nlink - physical.nlink;
 			const unchanged =
 				stat.size === physical.size && stat.mtimeNs === physical.mtimeNs && stat.ctimeNs === physical.ctimeNs;
+			const NS_PER_SECOND = 1_000_000_000n;
+			const SECONDS_PER_DAY = 86_400n;
 			// Copying gives an object a new ctime, which can spuriously trigger relatime on its first read.
 			const copiedAccess =
 				unchanged &&
@@ -1438,7 +1440,7 @@ function createWorkspaceObservation(
 					(atimePolicy === 2 &&
 						source.atimeNs > source.mtimeNs &&
 						source.atimeNs > source.ctimeNs &&
-						stat.atimeNs / 1000000000n - source.atimeNs / 1000000000n < 86400n));
+						stat.atimeNs / NS_PER_SECOND - source.atimeNs / NS_PER_SECOND < SECONDS_PER_DAY));
 			return {
 				dev: data.sourceDevice,
 				ino: source.ino,

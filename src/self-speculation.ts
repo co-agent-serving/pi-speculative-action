@@ -44,6 +44,7 @@ export interface ActorProbeSnapshot extends Readonly<
 const FORK_PROBING_POLICY = Object.freeze({
 	batchIdHashLength: 32,
 	prewarmWaitMaxMs: 3500,
+	reasoningBoundary: /[.!?。！？]\s|\n/,
 });
 interface PendingFork {
 	readonly reuseFeedback?: unknown;
@@ -199,10 +200,11 @@ export class ActorForkPlanSource {
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
 		if (pending.phase !== "ready" || pending.stopped || pending.outputChunks <= pending.lastProbedChunks)
 			return undefined;
-		// Probe only on new text or a completed reasoning paragraph so retries never fire mid-step.
+		// Probe on new text or any completed reasoning sentence/line so single-paragraph turns also fork without duplicating t=0 drafter guesses.
+		const newReasoning = pending.reasoning.slice(Math.max(0, pending.lastProbedReasoningLength - 1));
 		if (
 			pending.content.length <= pending.lastProbedContentLength &&
-			pending.reasoning.indexOf("\n\n", Math.max(0, pending.lastProbedReasoningLength - 1)) < 0
+			!FORK_PROBING_POLICY.reasoningBoundary.test(newReasoning)
 		)
 			return undefined;
 		pending.phase = "probing";
@@ -302,7 +304,7 @@ const { defaults: selfSpeculationDefaults, parse: parseSettings } = settingsPars
 		forkPath: httpPath,
 		clearPath: httpPath,
 		capabilitiesPath: httpPath,
-		forkTransport: (value) => (value === "sidecar" || value === "drafter" ? value : "provider"),
+		forkTransport: (value) => (value === "sidecar" ? "sidecar" : "provider"),
 	},
 );
 export function normalizeSelfSpeculationSettings(value: unknown): SelfSpeculationSettings {
@@ -320,14 +322,6 @@ export interface SelfSpeculationCoordinatorOptions {
 	readonly fetch?: typeof globalThis.fetch;
 	readonly requestID?: () => string;
 	readonly actorForkPlanSource?: ActorForkPlanSource;
-	readonly draftFork?: (input: {
-		readonly model: Model<Api>;
-		readonly context: Context;
-		readonly reasoning: string;
-		readonly content: string;
-		readonly signal: AbortSignal;
-		readonly temperature: number;
-	}) => Promise<readonly Pick<ActorForkActionCall, "tool" | "input">[]>;
 }
 interface TurnState {
 	readonly turnID: string;
@@ -418,7 +412,6 @@ export class SelfSpeculationCoordinator {
 	private readonly fetch: typeof globalThis.fetch;
 	private readonly requestID: () => string;
 	readonly actorForkPlanSource: ActorForkPlanSource;
-	private readonly draftFork: SelfSpeculationCoordinatorOptions["draftFork"];
 	/** Per service configuration; absent declarations keep the legacy request behavior. */
 	private readonly capabilities = new Map<string, ControlPlaneCapabilities>();
 	private readonly background = new PendingTasks();
@@ -440,7 +433,6 @@ export class SelfSpeculationCoordinator {
 		this.fetch = options.fetch ?? globalThis.fetch;
 		this.requestID = options.requestID ?? randomUUID;
 		this.actorForkPlanSource = options.actorForkPlanSource ?? createActorForkPlanSource();
-		this.draftFork = options.draftFork;
 	}
 	startTurn(turnID: string, model: Model<Api>, context: Context, decisionSequence: number): void {
 		this.closeActive(true);
@@ -462,9 +454,7 @@ export class SelfSpeculationCoordinator {
 			actorContext: context,
 			settings,
 			candidates,
-			dirty: [...candidates.values()].some(
-				(candidate) => settings.forkTransport === "drafter" || hasExternalCandidateSource(candidate),
-			),
+			dirty: [...candidates.values()].some(hasExternalCandidateSource),
 			actorActionKeys: new Set(),
 			forkCandidateKeys: new Set(),
 			agreedForkKeys: new Set(),
@@ -472,8 +462,7 @@ export class SelfSpeculationCoordinator {
 			reportedCandidates: new Map(),
 		};
 		this.actorForkPlanSource.startTurn(turnID);
-		if (settings.forkTransport !== "drafter" && !this.capabilities.has(controlPlaneKey(settings)))
-			this.negotiate(settings);
+		if (!this.capabilities.has(controlPlaneKey(settings))) this.negotiate(settings);
 	}
 	/** Bind exactly one authoritative Actor provider request to the current speculative turn. */
 	decorateActorPayload(payload: unknown): unknown {
@@ -486,8 +475,7 @@ export class SelfSpeculationCoordinator {
 		this.actorForkPlanSource.bindActorRequest(state.turnID);
 		this.scheduleFlush(state);
 		// Only the runtime exposing the control plane accepts these fields; hosted APIs reject unknown ones.
-		return settings.forkTransport !== "drafter" &&
-			this.capabilities.get(controlPlaneKey(settings))?.provider !== false &&
+		return this.capabilities.get(controlPlaneKey(settings))?.provider !== false &&
 			originOf(state.model.baseUrl) === originOf(settings.endpoint)
 			? providerPayload(payload, settings, state.requestID)
 			: payload;
@@ -519,7 +507,7 @@ export class SelfSpeculationCoordinator {
 			this.reconcileForkMatches(state);
 		}
 		if (candidates !== state?.candidates || !state) return;
-		if (state.settings.forkTransport === "drafter" || hasExternalCandidateSource(record)) {
+		if (hasExternalCandidateSource(record)) {
 			state.dirty = true;
 			this.scheduleFlush(state);
 		}
@@ -580,17 +568,11 @@ export class SelfSpeculationCoordinator {
 		if (this.active) this.actorForkPlanSource.finishActorStream(this.active.turnID);
 	}
 	private scheduleActorProbe(state: TurnState, snapshot?: ActorProbeSnapshot): void {
-		if (
-			this.active !== state ||
-			(!snapshot && state.forkTask) ||
-			(!state.requestID && state.settings.forkTransport !== "drafter")
-		)
-			return;
+		if (this.active !== state || (!snapshot && state.forkTask) || !state.requestID) return;
 		const probe = snapshot ?? this.actorForkPlanSource.claimPendingProbe(state.turnID);
 		if (!probe) return;
 		const settings = state.settings;
-		const served =
-			settings.forkTransport === "drafter" ? undefined : this.capabilities.get(controlPlaneKey(settings));
+		const served = this.capabilities.get(controlPlaneKey(settings));
 		if (served?.fork === false) {
 			this.actorForkPlanSource.publish(state.turnID, []);
 			return;
@@ -654,20 +636,16 @@ export class SelfSpeculationCoordinator {
 				onStreamCall,
 			);
 		const prewarmFirst = reusePrewarmed && !state.forkContextCached;
-		const task = (
-			settings.forkTransport === "drafter"
-				? this.draftedFork(state, probe, signal)
-				: sendFork(reuseCachedContext ? {} : fullContext(), prewarmFirst)
-						.catch((error: unknown) => {
-							if (!prewarmFirst || !isPrewarmMiss(error) || signal?.aborted) throw error;
-							state.forkContextPrewarmFallback = true;
-							return sendFork(fullContext(), false);
-						})
-						.then((receipt) => {
-							state.forkContextCached = true;
-							return this.recordReceipt(receipt, state, true, probe.attempt);
-						})
-		)
+		const task = sendFork(reuseCachedContext ? {} : fullContext(), prewarmFirst)
+			.catch((error: unknown) => {
+				if (!prewarmFirst || !isPrewarmMiss(error) || signal?.aborted) throw error;
+				state.forkContextPrewarmFallback = true;
+				return sendFork(fullContext(), false);
+			})
+			.then((receipt) => {
+				state.forkContextCached = true;
+				return this.recordReceipt(receipt, state, true, probe.attempt);
+			})
 			.then((outcome) => {
 				if (this.active !== state || state.forkTask !== task) return;
 				const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
@@ -714,37 +692,6 @@ export class SelfSpeculationCoordinator {
 		state.forkTask = task;
 		this.background.track(task);
 	}
-	/** The Drafter reads the Actor's reasoning so far and names the calls it expects next; no logprobs gate them. */
-	private async draftedFork(
-		state: TurnState,
-		probe: ActorProbeSnapshot,
-		signal?: AbortSignal,
-	): Promise<ForkReceiptOutcome> {
-		if (!this.draftFork) throw new Error("self-speculation Drafter fork is not configured");
-		const calls = await this.draftFork({
-			model: state.model,
-			context: state.actorContext,
-			reasoning: probe.reasoning,
-			content: probe.content,
-			temperature: state.settings.forkTemperature,
-			signal: signal ?? AbortSignal.any([]),
-		});
-		this.counters.forkCompletions++;
-		const batches = calls.length
-			? [
-					{
-						id: sidecarActionBatchID(stableStringify(calls)),
-						probeAttempt: probe.attempt,
-						calls: calls.map((call, index) => ({
-							id: `${index}:fork`,
-							index,
-							...call,
-						})),
-					},
-				]
-			: [];
-		return { committed: batches.length > 0, batches };
-	}
 	/** Observe the authoritative Actor action regardless of fork completion order. */
 	observeActorAction(action: ActionKey): void {
 		const state = this.active;
@@ -779,7 +726,7 @@ export class SelfSpeculationCoordinator {
 			// The active decision owns its bundle exclusively; outstanding submissions keep the old snapshot.
 			this.pendingCandidates.set(state.decisionSequence, structuredClone(state.candidates));
 		}
-		if (!state?.requestID || state.settings.forkTransport === "drafter") return;
+		if (!state?.requestID) return;
 		const pending = [state.flushTask, state.forkTask].filter(
 			(task): task is Promise<void> => task !== undefined,
 		);
@@ -838,7 +785,6 @@ export class SelfSpeculationCoordinator {
 		if (
 			!state.requestID ||
 			state.flushTask ||
-			state.settings.forkTransport === "drafter" ||
 			this.capabilities.get(controlPlaneKey(state.settings))?.candidates === false
 		)
 			return;
@@ -852,11 +798,7 @@ export class SelfSpeculationCoordinator {
 		while (state.dirty && state.requestID) {
 			state.dirty = false;
 			const settings = state.settings;
-			const eligible =
-				settings.forkTransport === "drafter"
-					? state.candidates.values()
-					: [...state.candidates.values()].filter(hasExternalCandidateSource);
-			const candidates = rankedCandidates(eligible).slice(0, settings.maxCandidates);
+			const candidates = rankedCandidates([...state.candidates.values()].filter(hasExternalCandidateSource)).slice(0, settings.maxCandidates);
 			if (!candidates.length) continue;
 			const receipt = await this.post(
 				settings.candidatePath,

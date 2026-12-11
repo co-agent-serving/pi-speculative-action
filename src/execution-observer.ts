@@ -254,7 +254,23 @@ type TraceFile = { pid: number; lines: BinaryRecord[] };
 type StatObservation = {
 	readonly digest: Sha256Digest;
 	readonly fields?: readonly FilesystemObservationField[];
+	readonly atimeNs?: bigint;
+	readonly nonAtimeDigest?: Sha256Digest;
 };
+function isSelfRelatimeAdvance(
+	before: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
+	after: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
+	selfOpened: boolean,
+): boolean {
+	return (
+		selfOpened &&
+		before.nonAtimeDigest !== undefined &&
+		before.nonAtimeDigest === after.nonAtimeDigest &&
+		before.atimeNs !== undefined &&
+		after.atimeNs !== undefined &&
+		after.atimeNs > before.atimeNs
+	);
+}
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function pathname(bytes: Buffer) {
 	const value = decoder.decode(bytes.at(-1) === 0 ? bytes.subarray(0, -1) : bytes);
@@ -647,9 +663,13 @@ function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservatio
 		mask & ~0x3ffff || (mask & 0x7ff) === 0x7ff
 			? FILESYSTEM_OBSERVATION_FIELDS
 			: FILESYSTEM_OBSERVATION_FIELDS.filter((name) => mask & (masks[name] ?? 0));
+	const nonAtimeFields = fields.includes("atimeNs") ? fields.filter((name) => name !== "atimeNs") : undefined;
 	return {
 		digest: filesystemObservationDigest(values, fields),
 		...(fields.length < FILESYSTEM_OBSERVATION_FIELDS.length ? { fields } : {}),
+		...(nonAtimeFields?.length
+			? { atimeNs: values.atimeNs, nonAtimeDigest: filesystemObservationDigest(values, nonAtimeFields) }
+			: {}),
 	};
 }
 function linuxDevice(major: bigint, minor: bigint): bigint {
@@ -754,7 +774,7 @@ export function traceTail(
 	const blockingTaints = new Set<ProvenanceTaint>();
 	const writtenPaths = new Set<string>();
 	const readPaths = new Set<string>();
-	const liveStats = new Map<string, Sha256Digest>();
+	const liveStats = new Map<string, StatObservation>();
 	const metadataChangedPaths = new Set<string>();
 	let targetStarted = Boolean(options.execution || options.launchPath);
 	let offset = 0;
@@ -879,8 +899,13 @@ export function traceTail(
 					const follow = record.name !== "lstat" && !(Number(record.args[record.name === "statx" ? 2 : 3] ?? 0n) & 0x100);
 					const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
 					const prev = liveStats.get(statKey);
-					if (prev !== undefined && prev !== record.stat.digest) metadataChangedPaths.add(target);
-					liveStats.set(statKey, record.stat.digest);
+					if (
+						prev !== undefined &&
+						prev.digest !== record.stat.digest &&
+						!isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target))
+					)
+						metadataChangedPaths.add(target);
+					liveStats.set(statKey, record.stat);
 				}
 			}
 		}
@@ -1203,10 +1228,14 @@ export async function observeExecution(
 	const failures = new Map<string, "ENOENT" | "ENOTDIR" | undefined>();
 	const listed = new Set<string>();
 	const changed = new Set<string>();
-	const metadata = new Map<string, Extract<ObservedProcessPath, { role: "metadata" }>>();
+	const metadata = new Map<
+		string,
+		Extract<ObservedProcessPath, { role: "metadata" }> & Pick<StatObservation, "atimeNs" | "nonAtimeDigest">
+	>();
 	const locks = new Map<string, boolean>();
 	const privateChannels = new Set<string>();
 	const opened = new Map<string, string | undefined>();
+	const openedPaths = new Set<string>();
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
 	let outputBytes = 0;
 	let lastOutputEnd = -Infinity;
@@ -1324,7 +1353,9 @@ export async function observeExecution(
 		if (isOpen(name) && ok) {
 			const key = objectKey(record.file);
 			if (key) opened.set(key, paths?.[0]);
+			for (const target of paths ?? []) openedPaths.add(target);
 		}
+		if (isExec(name) && ok) for (const target of paths ?? []) openedPaths.add(target);
 		if ((name === "pipe" || name === "pipe2" || name === "socketpair") && ok)
 			for (const file of [record.file, record.second]) {
 				const key = endpoint(file);
@@ -1506,7 +1537,24 @@ export async function observeExecution(
 				const afterWrite = external.has(path) || written.has(relative(path) ?? "\0");
 				const before = metadata.get(key);
 				if (afterWrite && before) continue;
-				if (before && before.digest !== record.stat.digest) changed.add(path);
+				if (before && before.digest !== record.stat.digest) {
+					if (isSelfRelatimeAdvance(before, record.stat, openedPaths.has(path))) {
+						taints.add("clock");
+						const nonAtimeFields = (before.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs");
+						metadata.set(key, {
+							path,
+							role: "metadata",
+							followSymlinks,
+							digest: before.nonAtimeDigest!,
+							fields: nonAtimeFields,
+							atimeNs: record.stat.atimeNs,
+							nonAtimeDigest: before.nonAtimeDigest,
+							...(afterWrite ? { afterWrite: true } : {}),
+						});
+						continue;
+					}
+					changed.add(path);
+				}
 				metadata.set(key, {
 					path,
 					role: "metadata",
@@ -1583,7 +1631,7 @@ export async function observeExecution(
 				...(listed.has(name) ? { listed: true as const } : {}),
 				...(failures.get(name) ? { lookupFailure: failures.get(name)! } : {}),
 			})),
-			...metadata.values(),
+			...[...metadata.values()].map(({ atimeNs: _a, nonAtimeDigest: _n, ...entry }) => entry),
 		].sort((a, b) => a.path.localeCompare(b.path)),
 		taints: [...taints].sort(),
 		pids: [...selected.keys()],

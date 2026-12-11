@@ -1458,14 +1458,21 @@ export class LinuxProcessReuseBackend {
 					? await this.captureActorFiles(
 							observation, options.sourceRoot, files!, proof!,
 							willAttemptPublish && canPublishActorObservation(observation), view, actorWorkspaceFiles,
-						)
+						).catch((error) => {
+							this.setError(undefined, `actor_whole:${errorMessage(error)}`);
+							return undefined;
+						})
 					: undefined;
-				if (willAttemptPublish) {
-					const preparedWhole = await this.prepareActorProcess(
-						prototype!, observation, exitOutcome(output!), new TimelineInterval(began, ended),
-						proof!, publishSignal, workspaceFiles, true, view, cache, wholeEphemeral, wholeReplayed,
-					);
-					if (preparedWhole) preparedCertificates.push(preparedWhole);
+				if (willAttemptPublish && (!hasWorkspaceInputs || workspaceFiles !== undefined)) {
+					try {
+						const preparedWhole = await this.prepareActorProcess(
+							prototype!, observation, exitOutcome(output!), new TimelineInterval(began, ended),
+							proof!, publishSignal, workspaceFiles, true, view, cache, wholeEphemeral, wholeReplayed,
+						);
+						if (preparedWhole) preparedCertificates.push(preparedWhole);
+					} catch (error) {
+						this.setError(undefined, `actor_whole:${errorMessage(error)}`);
+					}
 				}
 				if (preparedCertificates.length || (hasWorkspaceInputs && files)) {
 					await this.store.withPublication(async () => {
