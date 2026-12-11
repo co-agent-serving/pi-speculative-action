@@ -174,6 +174,10 @@ export class ActorForkPlanSource {
 		else pending.reasoning += event.delta;
 		pending.generatedText += event.delta;
 		pending.outputChunks++;
+		// Wait for the first structural line boundary in thinking so Probe #1 conditions on an actual reasoning step
+		// rather than firing blindly on token 1 (already covered at t=0 by the KV-shared Drafter).
+		if (pending.attempts === 0 && event.type === "thinking_delta" && !pending.reasoning.includes("\n"))
+			return undefined;
 		return this.claimProbe(pending);
 	}
 	finishProbe(turnID: string): boolean {

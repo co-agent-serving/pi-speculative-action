@@ -120,3 +120,45 @@ it("closing the driver during mount admission leaves the private directory empty
 	expect(await readdir(privateRoot)).toEqual([]);
 	expect(await readText(lowerRoot, "original")).toBe("private input");
 });
+
+it("keeps live overlay metadata projection exact across staged overlays, shield reads, and host atime advances", async ({ skip }) => {
+	const { lstatSync, readFileSync, utimesSync } = await import("node:fs");
+	const { WorkspaceSandboxService } = await import("../src/workspace-sandbox.ts");
+	const { filesystemObservationDigest } = await import("../src/filesystem-evidence.ts");
+	const capabilityRegistry = new LinuxOverlayfsCapabilityRegistry();
+	await using _registry = onExit(async () => capabilityRegistry.dispose());
+	const capability = await capabilityRegistry.capability();
+	if (!capability.available) return skip(capability.detail);
+	const wsDir = await mkdtemp(path.join(os.tmpdir(), "pi-overlay-atime-"));
+	await using _cleanup = onExit(() => rm(wsDir, { recursive: true, force: true }));
+	const f1 = path.join(wsDir, "a_untouched.c");
+	const f2 = path.join(wsDir, "z_target.c");
+	await Promise.all([writeFile(f1, "int a;\n"), writeFile(f2, "int z;\n")]);
+	const past = (Date.now() - 60_000) / 1000;
+	utimesSync(f1, past, past);
+	utimesSync(f2, past, past);
+	const svc = new WorkspaceSandboxService();
+	await using _svc = onExit(() => svc.dispose());
+	// Run 1 reads z_target.c inside the shared shield overlay (bumping shield atime) and triggers background overlay staging.
+	await svc.capture({
+		cwd: wsDir, driver: "overlayfs", liveLower: true,
+		execute: async (ws) => {
+			readFileSync(path.join(ws.sandboxRoot, "z_target.c"));
+			return { output: { result: {}, isError: false } as never, changes: [] };
+		},
+	});
+	// Wait briefly so background staged overlays finish, then read host file to advance host atime past shield atime.
+	await new Promise((r) => setTimeout(r, 1100));
+	readFileSync(f2);
+	const hostDigest = filesystemObservationDigest(lstatSync(f2, { bigint: true }));
+	for (let run = 0; run < 4; run++) {
+		await svc.capture({
+			cwd: wsDir, driver: "overlayfs", liveLower: true,
+			execute: async (ws) => {
+				const ovlStat = lstatSync(path.join(ws.sandboxRoot, "z_target.c"), { bigint: true });
+				expect(filesystemObservationDigest(ws.projectMetadata!(ovlStat))).toBe(hostDigest);
+				return { output: { result: {}, isError: false } as never, changes: [] };
+			},
+		});
+	}
+});

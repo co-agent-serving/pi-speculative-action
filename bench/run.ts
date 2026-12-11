@@ -58,9 +58,7 @@ interface CommandResult {
 const numericSettings = {
 	drafterMaxDepth: "non-negative integer",
 	candidateLimit: "positive integer",
-	drafterDeterministicCandidates: "non-negative integer",
-	drafterTemperatureMin: "non-negative number",
-	drafterTemperatureMax: "non-negative number",
+	drafterTemperature: "non-negative number",
 	maxConcurrentActions: "positive integer",
 } as const;
 type NumericSetting = keyof typeof numericSettings;
@@ -172,9 +170,6 @@ const options = {
 	prepareOnly: values["prepare-only"] ?? false,
 	keepSession: values["keep-session"] ?? false,
 } as const;
-if (options.drafterTemperatureMin > options.drafterTemperatureMax) {
-	throw new Error("--drafter-temperature-min must not exceed --drafter-temperature-max");
-}
 
 const prepared = await prepareTask(options);
 if (options.prepareOnly) {

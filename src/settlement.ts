@@ -324,8 +324,7 @@ export interface ActualToolCall {
 export interface SpeculativeCacheSnapshot {
 	readonly cacheCapacity: number;
 	readonly cacheByteCapacity?: number;
-	readonly cacheCold: number;
-	readonly cacheHot: number;
+	readonly cacheEntries: number;
 	readonly inFlightJobs: number;
 	readonly resultEntries: number;
 	readonly resultBytes: number;

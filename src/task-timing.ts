@@ -1067,8 +1067,7 @@ type ModesBySource = Readonly<Record<string, Readonly<Record<string, ModeTraceSu
 const EMPTY_CACHE: SpeculativeCacheSnapshot = {
 	cacheCapacity: 0,
 	cacheByteCapacity: 0,
-	cacheCold: 0,
-	cacheHot: 0,
+	cacheEntries: 0,
 	inFlightJobs: 0,
 	resultEntries: 0,
 	resultBytes: 0,

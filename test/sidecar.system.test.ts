@@ -213,7 +213,7 @@ test("retries 422 on next delta, reuses cached context, and stops cleanly on 409
 		coordinator.decorateActorPayload({ model: "actor", messages: [] });
 		const emit = (deltaText: string) =>
 			coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: deltaText, partial: undefined as never } as never);
-		emit("plan");
+		emit("plan\n");
 		await expect.poll(() => calls).toBe(1);
 		await expect.poll(() => coordinator.snapshot().failures).toBe(1);
 		emit(" step1");
@@ -267,10 +267,10 @@ test("streams NDJSON fork calls before completion and deduplicates across final 
 		await new Promise((r) => setTimeout(r, 30));
 		const think = (deltaText: string) =>
 			coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: deltaText, partial: undefined as never } as never);
-		think("Inspect first.txt and second.txt");
+		think("Inspect first.txt and second.txt\n");
 		const streamRes = await openStream.promise;
 		expect(forkBodies[0]).toMatchObject({
-			snapshot: { reasoning: "Inspect first.txt and second.txt" },
+			snapshot: { reasoning: "Inspect first.txt and second.txt\n" },
 			options: { stream: true },
 		});
 		// First tool_call executes while the fork NDJSON stream is still open.

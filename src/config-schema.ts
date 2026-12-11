@@ -8,9 +8,7 @@ export type SpeculativeConfig = ReadonlyConfig<typeof DEFAULT_SPECULATIVE_CONFIG
 export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	drafter: {
 		drafterMaxDepth: 1,
-		drafterDeterministicCandidates: 1,
-		drafterTemperatureMin: 0.25,
-		drafterTemperatureMax: 0.6,
+		drafterTemperature: 0.4,
 		drafterMaxOutputTokens: 512,
 	},
 	nativeBuild: {
@@ -86,12 +84,11 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		maxPendingRequests: 64,
 	},
 	processReuse: {
-		maxObservedInputs: 8192,
+		maxObservedInputs: 32768,
 		maxTraceRecords: 1048576,
 		invocationPathBytes: 8192,
 		startupTimeoutMs: 10000,
 		terminateGraceMs: 1000,
-		diagnosticTimeoutMs: 2000,
 		hostOutputBytes: 16 * 1024 * 1024,
 		tracePreviewBytes: 1024 * 1024,
 		diagnosticCharacters: 4096,
@@ -205,7 +202,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		maxInputBytes: 8 * 1024 * 1024,
 		maxEntries: 65536,
 		maxResultBytes: 1024 * 1024,
-		maxDirectoryEntries: 1024,
 		imageSniffBytes: 4100,
 		displayBytes: 50 * 1024,
 		lineCharacters: 500,
@@ -233,7 +229,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		inputDistanceRange: 1024,
 		resourceCacheMaxEntries: 512,
 		resourceCacheMaxBytes: 268435456,
-		hotFraction: 0.8,
 		preparedOperations: 128,
 		preparedCommands: 16,
 		sourceFailureCharacters: 200,
@@ -301,8 +296,6 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 			)
 				return fail(field);
 			if (field.endsWith("Ms") && value > 2147483647) return fail(field);
-			if (field.endsWith("hotFraction") && value > 1)
-				return fail(field);
 		} else if (Array.isArray(expected)) {
 			if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || item.includes("\0")))
 				return fail(field);
@@ -638,9 +631,7 @@ const { defaults: DRAFTER_DEFAULTS, parse: parseDrafterSettings } = settingsPars
 	DEFAULT_SPECULATIVE_CONFIG.drafter,
 	{
 		drafterMaxDepth: nonNegativeInteger,
-		drafterDeterministicCandidates: nonNegativeInteger,
-		drafterTemperatureMin: nonNegativeNumber,
-		drafterTemperatureMax: nonNegativeNumber,
+		drafterTemperature: nonNegativeNumber,
 	},
 );
 export const DEFAULTS = {
@@ -649,16 +640,9 @@ export const DEFAULTS = {
 };
 export const clampCandidateLimit = positiveCount;
 export function normalizeDrafterRequestSettings(value: unknown): DrafterRequestSettings {
-	const result = parseDrafterSettings(asRecord(value), speculativeConfig().drafter);
-	const lower = result.drafterTemperatureMin;
-	const upper = result.drafterTemperatureMax;
-	return {
-		...result,
-		drafterTemperatureMin: Math.min(lower, upper),
-		drafterTemperatureMax: Math.max(lower, upper),
-	};
+	return parseDrafterSettings(asRecord(value), speculativeConfig().drafter);
 }
-/** Stratify non-deterministic requests across the configured range for any proposal count. */
+/** Greedy primary proposal (index 0); stochastic siblings sample at the configured temperature. */
 export function drafterRequestTemperature(
 	proposalIndex: number,
 	proposalCount: number,
@@ -666,13 +650,5 @@ export function drafterRequestTemperature(
 ): number {
 	const count = clampCandidateLimit(proposalCount);
 	const index = Math.max(0, Math.min(count - 1, Math.floor(proposalIndex)));
-	const deterministic = Math.min(count, settings.drafterDeterministicCandidates);
-	if (index < deterministic) return 0;
-	const stochasticCount = count - deterministic;
-	if (stochasticCount === 1) return (settings.drafterTemperatureMin + settings.drafterTemperatureMax) / 2;
-	return (
-		settings.drafterTemperatureMin +
-		((settings.drafterTemperatureMax - settings.drafterTemperatureMin) * (index - deterministic)) /
-			(stochasticCount - 1)
-	);
+	return index === 0 ? 0 : settings.drafterTemperature;
 }

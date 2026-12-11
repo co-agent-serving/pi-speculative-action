@@ -52,7 +52,7 @@ interface IndexedEntry<Entry> {
 	readonly memberships: Set<string>;
 	inputs?: boolean;
 	recency: number;
-	segment?: "cold" | "hot";
+	cached?: boolean;
 }
 interface ResultCacheLimits {
 	readonly maxEntries: number;
@@ -74,13 +74,13 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		return !!this.record(entry);
 	}
 	isCached(entry: Entry) {
-		return Boolean(this.record(entry)?.segment);
+		return Boolean(this.record(entry)?.cached);
 	}
 	values() {
 		return [...this.entries.values()].map(({ entry }) => entry);
 	}
 	cached() {
-		return [...this.entries.values()].filter((row) => row.segment).map(({ entry }) => entry);
+		return [...this.entries.values()].filter((row) => row.cached).map(({ entry }) => entry);
 	}
 	private index(row: IndexedEntry<Entry>, name: string) {
 		if (row.memberships.has(name)) return;
@@ -112,7 +112,7 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 	}
 	settle(entry: Entry, branch: WorldBranch<unknown>, shared: boolean) {
 		const row = this.insert(entry);
-		row.segment ??= "cold";
+		row.cached = true;
 		if (shared && (branch.inputSource || branch.reconstruct)) {
 			row.inputs = true;
 			if (!branch.inputResources) this.index(row, "inputs:unindexed");
@@ -188,58 +188,27 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		}
 		return result.sort((a, b) => a.match.distance - b.match.distance || b.recency - a.recency);
 	}
-	recordHit(entry: Entry, limits: ResultCacheLimits) {
+	recordHit(entry: Entry, _limits: ResultCacheLimits) {
 		const row = this.record(entry);
-		if (!row?.segment) return;
-		row.segment = "hot";
+		if (!row?.cached) return;
 		row.recency = ++this.recency;
-		const fraction = speculativeConfig().runtime.hotFraction;
-		this.retireExcess(
-			[...this.entries.values()].filter((item) => item.segment === "hot"),
-			{
-				maxEntries: limits.maxEntries && fraction ? Math.max(1, Math.floor(limits.maxEntries * fraction)) : 0,
-				maxBytes: Math.floor(limits.maxBytes * fraction),
-			},
-			(item) => {
-				item.segment = "cold";
-			},
-		);
-	}
-	hotEntries() {
-		let count = 0;
-		for (const row of this.entries.values()) if (row.segment === "hot") count++;
-		return count;
 	}
 	trim(limits: ResultCacheLimits, canEvict: (entry: Entry) => boolean) {
 		const retired: Entry[] = [];
-		this.retireExcess(
-			[...this.entries.values()].filter((row) => row.segment),
-			limits,
-			(row) => {
-				this.delete(row.entry);
-				retired.push(row.entry);
-			},
-			canEvict,
-		);
-		return retired;
-	}
-	private retireExcess(
-		rows: IndexedEntry<Entry>[],
-		limits: ResultCacheLimits,
-		retire: (row: IndexedEntry<Entry>) => void,
-		canEvict?: (entry: Entry) => boolean,
-	) {
+		const rows = [...this.entries.values()].filter((row) => row.cached);
 		let count = rows.length;
 		let bytes = rows.reduce((sum, row) => sum + finiteValue(row.entry.estimatedBytes), 0);
-		if (count <= limits.maxEntries && bytes <= limits.maxBytes) return;
-		rows.sort((a, b) => Number(a.segment === "hot") - Number(b.segment === "hot") || a.recency - b.recency);
+		if (count <= limits.maxEntries && bytes <= limits.maxBytes) return retired;
+		rows.sort((a, b) => a.recency - b.recency);
 		for (const row of rows) {
 			if (count <= limits.maxEntries && bytes <= limits.maxBytes) break;
-			if (canEvict && !canEvict(row.entry)) continue;
+			if (!canEvict(row.entry)) continue;
 			count--;
 			bytes -= finiteValue(row.entry.estimatedBytes);
-			retire(row);
+			this.delete(row.entry);
+			retired.push(row.entry);
 		}
+		return retired;
 	}
 }
 function inputIndexBytes(branch: WorldBranch<unknown>): number {
@@ -1417,14 +1386,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		);
 	}
 	snapshot(): SpeculativeCacheSnapshot {
-		const hot = this.pool.hotEntries();
 		const entries = this.pool.cached();
 		const exclusive = entries.filter((entry) => entry.route.reuse === "exclusive_branch");
 		return {
 			cacheCapacity: this.limits().maxEntries,
 			cacheByteCapacity: this.limits().maxBytes,
-			cacheCold: entries.length - hot,
-			cacheHot: hot,
+			cacheEntries: entries.length,
 			inFlightJobs: this.running.size,
 			resultEntries: entries.length - exclusive.length,
 			resultBytes: entries

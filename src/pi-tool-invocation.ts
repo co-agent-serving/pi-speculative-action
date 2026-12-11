@@ -372,7 +372,7 @@ async function walkSearchInputs(
 	const layers = new Map<string, Rule[]>();
 	const selected: string[] = [];
 	let entries = 1;
-	const entryLimit = grep ? Math.min(limits.maxEntries, limits.maxDirectoryEntries) : limits.maxEntries;
+	const entryLimit = limits.maxEntries;
 	if (entries > entryLimit) return { kind: "entry_limit" };
 	let bytes = 0;
 	let nameBytes = 0;
@@ -712,8 +712,7 @@ async function prepareGrepEngine() {
 			signal.throwIfAborted();
 			const target = resolvePiToolPath(query.path || ".", cwd);
 			if (!await fs.stat(target).then((stat) => stat.isDirectory(), () => false)) return;
-			const { maxDirectoryEntries, maxEntries } = speculativeConfig().search;
-			const limit = Math.min(maxDirectoryEntries, maxEntries);
+			const limit = speculativeConfig().search.maxEntries;
 			if (!limit) throw resourceBudgetError("search entry budget");
 			if (withinRawEntryBudget(target, limit)) return;
 			// Count both files and their unique unseen parent directories to match walkSearchInputs' entryLimit.
@@ -855,7 +854,7 @@ async function runCapturedGrep(
 	const selection = view.prepare && directory
 		? await view.prepare(
 			engine.selectionBinding,
-			JSON.stringify([cwd, target, query.glob ?? null, limits.maxEntries, limits.maxDirectoryEntries,
+			JSON.stringify([cwd, target, query.glob ?? null, limits.maxEntries,
 				limits.maxInputBytes, limits.maxResultBytes, limits.braceExpandMax]),
 			async (inputs, signal) => {
 				const value = await select(inputs, signal);

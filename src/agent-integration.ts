@@ -570,9 +570,7 @@ function assembleAgentExecutionHost(
 			patternAware,
 			selfSpeculation,
 			drafterMaxDepth,
-			drafterDeterministicCandidates,
-			drafterTemperatureMin,
-			drafterTemperatureMax,
+			drafterTemperature,
 			drafterMaxOutputTokens,
 			...policy
 		} = normalizeSpeculativeAgentSettings(await options.getSettings?.());
@@ -584,9 +582,7 @@ function assembleAgentExecutionHost(
 			resourceCacheMaxBytes: inputMaxBytes,
 			sourceConfig: {
 				drafterMaxDepth,
-				drafterDeterministicCandidates,
-				drafterTemperatureMin,
-				drafterTemperatureMax,
+				drafterTemperature,
 				drafterMaxOutputTokens,
 				patternAware,
 				actorForkActionEnabled:
@@ -757,8 +753,7 @@ function assembleAgentExecutionHost(
 	const lastActor = new Map<string, AgentRuntimeEvents["actor_materialized"]["identity"]>();
 	const emptyCache = (): SpeculativeCacheSnapshot => ({
 		cacheCapacity: currentSettings.resourceCacheMaxEntries,
-		cacheCold: 0,
-		cacheHot: 0,
+		cacheEntries: 0,
 		inFlightJobs: 0,
 		resultEntries: 0,
 		resultBytes: 0,
