@@ -1755,11 +1755,13 @@ function assembleAgentExecutionHost(
 			const hasWorkspaceMutation = finalizedActions.some(
 				(action) => actionSemantics.effect(action) === "workspace_mutation",
 			);
+			const hasUnboundedAction = finalizedActions.some(
+				(action) => actionSemantics.effect(action) === "unbounded",
+			);
 			if (hasWorkspaceMutation) finalizedHasWorkspaceMutation.add(turn);
 			const turnSeq = turnSequences.get(turn);
 			for (const [id, p] of [...predictions]) {
 				if (
-					!p.after &&
 					turnSeq !== undefined &&
 					p.lastDecision <= turnSeq &&
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
@@ -1767,7 +1769,8 @@ function assembleAgentExecutionHost(
 					p.prediction.onRefuted?.();
 					if (
 						p.state.kind === "running" &&
-						(hasWorkspaceMutation || actionSemantics.effect(p.key) !== "observation")
+						(hasWorkspaceMutation ||
+							(!hasUnboundedAction && actionSemantics.effect(p.key) !== "observation"))
 					)
 						void releaseRun(id);
 				}

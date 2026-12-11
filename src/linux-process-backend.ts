@@ -2716,6 +2716,7 @@ export class LinuxProcessReuseBackend {
 							if (session.signal.aborted || work.signal.aborted) return undefined;
 							try {
 								const snap = await tail.read();
+								if (snap.unsafe) return "taint:trace_incomplete";
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
 								if (blocking.length) return `taint:${blocking.join(",")}`;
@@ -3071,11 +3072,11 @@ export class LinuxProcessReuseBackend {
 							);
 							own.external = observation.external ?? [];
 							ownershipSettled.resolve();
-							const structuralIncomplete = domain
-								? observation.incompleteReasons.filter((reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason))
-								: observation.incompleteReasons;
+							const structuralIncomplete = observation.incompleteReasons.filter(
+								(reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason),
+							);
 							const outputOnlyIncomplete =
-								Boolean(domain) && observation.incompleteReasons.length > 0 && structuralIncomplete.length === 0;
+								observation.incompleteReasons.length > 0 && structuralIncomplete.length === 0;
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
 								for (const reason of structuralIncomplete)
@@ -4343,6 +4344,13 @@ async function captureDependencies(
 	};
 	// Rebase owned inputs; metadata survives unless its private object vanished within this transaction.
 	const changed = new Set(effects.effects.map((effect) => effect.logicalPath));
+	const checkpointWritten = new Set<string>();
+	for (const rel of session.workspace.checkpointModified?.() ?? []) {
+		const target = path.resolve(session.sourceRoot, rel);
+		checkpointWritten.add(target);
+		const parentDir = path.dirname(target);
+		if (pathContains(session.sourceRoot, parentDir)) checkpointWritten.add(parentDir);
+	}
 	const retainedExternal = new Set(
 		external.changes.filter((change) => change.after).map((change) => change.target),
 	);
@@ -4425,7 +4433,7 @@ async function captureDependencies(
 			};
 		switch (dependency.kind) {
 			case "metadata":
-				if (changed.has(dependency.path)) {
+				if (changed.has(dependency.path) || checkpointWritten?.has(dependency.path)) {
 					const accepted = acceptedReplayTaints();
 					if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
 						taints.add("clock");

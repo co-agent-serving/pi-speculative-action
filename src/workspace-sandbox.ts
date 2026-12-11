@@ -1271,6 +1271,7 @@ export interface SandboxWorkspaceContext {
 	readonly sandboxRoot: string;
 	readonly processRoot: string;
 	readonly baselineFile?: (relative: string) => FileContentVersion | undefined;
+	readonly checkpointModified?: () => Iterable<string>;
 	/** A traced private read may discover a directory needed by a fresh isolated attempt. */
 	readonly processCoverage?: {
 		readonly covers: (relative: string, listed: boolean) => boolean;
@@ -1402,6 +1403,7 @@ function createWorkspaceObservation(
 		contents,
 		structure,
 		baselineFile: (relative) => data.baseline.files.get(relative),
+		checkpointModified: () => data.baselineFrontier.keys(),
 		transactions: {
 			begin: async () => {
 				if (!disposal) {

@@ -261,10 +261,6 @@ export async function createClosedSearchProfile(cwd: string) {
 				effect: "observation",
 				requirements: RESOURCE_OBSERVATION_EFFECTS,
 				resourceScope: "captured_inputs",
-				canonicalize: (input) => {
-					const action = semantics.canonicalize(input, cwd);
-					return action && { ...action, input: asRecord(input)! };
-				},
 			},
 			...(tool === "grep"
 				? {

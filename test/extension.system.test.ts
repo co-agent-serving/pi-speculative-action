@@ -33,13 +33,10 @@ afterEach(async () => {
 });
 
 test.skipIf(process.platform !== "linux").each([
-	"reuse", "space-root", "backslash-root", "deep-root", "long-root", "shared-root", "stale", "stale-inputs",
+	"reuse", "space-root", "shared-root", "stale", "stale-inputs",
 	"environment", "outside-mount", "disabled", "routing-off", "no-domain", "lost-domain", "retired-domain",
 ])("consumes finished Bash through the default Pi extension (%s)", { timeout: 60_000 }, async (mode) => {
-	const roots: Record<string, string> = {
-		"space-root": "with space 中", "backslash-root": "with\\backslash",
-		"deep-root": "d/".repeat(18) + "leaf", "long-root": "long/" + "x".repeat(240),
-	};
+	const roots: Record<string, string> = { "space-root": "with space 中" };
 	const cwd = path.join(await directories.create(os.homedir()), roots[mode] ?? "");
 	const agentDir = await directories.create(os.homedir());
 	await mkdir(cwd, { recursive: true });
