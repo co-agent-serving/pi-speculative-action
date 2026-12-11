@@ -100,12 +100,12 @@ export function createDrafterPlanSource(
 	const batches = new WeakMap<GeneratorTurn, Promise<DrafterBatch | undefined>>();
 	const turnState = new WeakMap<
 		GeneratorTurn,
-		{ rootContinuations: number; peerContinuations: number; continued: Set<string> }
+		{ rootContinuations: number; continued: Set<string> }
 	>();
 	const stateFor = (turn: GeneratorTurn) => {
 		let state = turnState.get(turn);
 		if (!state)
-			turnState.set(turn, (state = { rootContinuations: 0, peerContinuations: 0, continued: new Set() }));
+			turnState.set(turn, (state = { rootContinuations: 0, continued: new Set() }));
 		return state;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
@@ -391,13 +391,9 @@ export function createDrafterPlanSource(
 			);
 		},
 		async peers(turn, source, peers) {
-			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
-			const tState = stateFor(turn);
-			const maxContinuations = normalizeDrafterRequestSettings(turn.settings.sourceConfig).drafterMaxDepth;
-			if (tState.peerContinuations >= maxContinuations) return;
+			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
 			const writers = peers.filter((p) => p.effect !== "observation");
 			if (writers.length > 1) return;
-			tState.peerContinuations++;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
@@ -409,6 +405,9 @@ export function createDrafterPlanSource(
 				stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key])),
 				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
 				writers[0]?.run.runID,
+				undefined,
+				undefined,
+				true,
 			);
 		},
 		async onActorExecuting(turn, action, signal) {

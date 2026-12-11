@@ -53,45 +53,28 @@ const INPUT_FLAGS = ["owned", "reused", "overhead", "computeUncertain"] as const
 /** Validate complete telemetry and order dependencies before consumers; invalid evidence does not invalidate replay. */
 export function normalizeTimelineComputation(value: unknown): SerializedTimelineComputation | undefined {
 	try {
-		if (
-			!record(value) ||
-			Object.keys(value).some((key) => key !== "root" && key !== "nodes") ||
-			!identity(value.root) ||
-			!Array.isArray(value.nodes) ||
-			!value.nodes.length
-		)
+		if (!record(value) || Object.keys(value).some((k) => k !== "root" && k !== "nodes") || !identity(value.root) || !Array.isArray(value.nodes) || !value.nodes.length)
 			return undefined;
 		const byID = new Map<string, SerializedTimelineNode>();
 		const origins = new Map<string, number>();
 		for (const raw of value.nodes) {
-			if (
-				!record(raw) ||
-				!identity(raw.id) ||
-				!identity(raw.clock) ||
-				byID.has(raw.id) ||
-				!endpoints(raw) ||
-				(raw.priorMs !== undefined && !duration(raw.priorMs)) ||
-				(raw.timeOrigin !== undefined && !duration(raw.timeOrigin)) ||
-				(raw.incomplete !== undefined && typeof raw.incomplete !== "boolean")
-			)
+			if (!record(raw) || !identity(raw.id) || !identity(raw.clock) || byID.has(raw.id) || !endpoints(raw) ||
+				(raw.priorMs !== undefined && !duration(raw.priorMs)) || (raw.timeOrigin !== undefined && !duration(raw.timeOrigin)) ||
+				(raw.incomplete !== undefined && typeof raw.incomplete !== "boolean"))
 				return undefined;
 			if (raw.timeOrigin !== undefined) {
 				if (origins.has(raw.clock) && origins.get(raw.clock) !== raw.timeOrigin) return undefined;
 				origins.set(raw.clock, raw.timeOrigin as number);
 			}
-			let producer: SerializedTimelineNode["producer"];
-			const calculation = records(raw.spans, (part) => {
-				if (!endpoints(part) || part.startedAt < raw.startedAt || part.completedAt > raw.completedAt)
-					throw new Error();
-				return { startedAt: part.startedAt, completedAt: part.completedAt };
+			const spans = records(raw.spans, (p) => {
+				if (!endpoints(p) || p.startedAt < raw.startedAt || p.completedAt > raw.completedAt) throw new Error();
+				return { startedAt: p.startedAt, completedAt: p.completedAt };
 			});
+			let producer: SerializedTimelineNode["producer"];
 			if (raw.producer !== undefined) {
-				if (
-					!record(raw.producer) ||
-					!identity(raw.producer.source) ||
+				if (!record(raw.producer) || !identity(raw.producer.source) ||
 					(raw.producer.mode !== undefined && !identity(raw.producer.mode)) ||
-					(raw.producer.id !== undefined && !identity(raw.producer.id))
-				)
+					(raw.producer.id !== undefined && !identity(raw.producer.id)))
 					return undefined;
 				producer = Object.freeze({
 					source: raw.producer.source,
@@ -99,65 +82,44 @@ export function normalizeTimelineComputation(value: unknown): SerializedTimeline
 					...(raw.producer.id !== undefined ? { id: raw.producer.id as string } : {}),
 				});
 			}
-			let aliases: readonly string[] | undefined;
+			let groups: readonly string[] | undefined;
 			if (raw.groups !== undefined) {
 				if (!Array.isArray(raw.groups)) return undefined;
-				aliases = Object.freeze([...new Set<string>(raw.groups)]);
-				if (!aliases.every(identity)) return undefined;
+				groups = Object.freeze([...new Set<string>(raw.groups)]);
+				if (!groups.every(identity)) return undefined;
 			}
-			const inputs = records(raw.inputs, (input) => {
-				if (
-					!identity(input.id) ||
-					INPUT_FLAGS.some((key) => input[key] !== undefined && typeof input[key] !== "boolean")
-				)
-					throw new Error();
-				const shared = records(input.shared, (span) => {
-					if (!identity(span.clock) || !endpoints(span)) throw new Error();
-					return {
-						clock: span.clock,
-						startedAt: span.startedAt,
-						completedAt: span.completedAt,
-					};
+			const inputs = records(raw.inputs, (inp) => {
+				if (!identity(inp.id) || INPUT_FLAGS.some((k) => inp[k] !== undefined && typeof inp[k] !== "boolean")) throw new Error();
+				const shared = records(inp.shared, (s) => {
+					if (!identity(s.clock) || !endpoints(s)) throw new Error();
+					return { clock: s.clock, startedAt: s.startedAt, completedAt: s.completedAt };
 				});
-				return {
-					id: input.id,
-					...Object.fromEntries(INPUT_FLAGS.filter((key) => input[key]).map((key) => [key, true])),
-					...(shared ? { shared } : {}),
-				};
+				return { id: inp.id, ...Object.fromEntries(INPUT_FLAGS.filter((k) => inp[k]).map((k) => [k, true])), ...(shared ? { shared } : {}) };
 			});
-			const node = Object.freeze({
-				id: raw.id,
-				clock: raw.clock,
-				startedAt: raw.startedAt,
-				completedAt: raw.completedAt,
+			byID.set(raw.id, Object.freeze({
+				id: raw.id, clock: raw.clock, startedAt: raw.startedAt, completedAt: raw.completedAt,
 				...(raw.timeOrigin !== undefined ? { timeOrigin: raw.timeOrigin as number } : {}),
-				...(calculation ? { spans: calculation } : {}),
+				...(spans ? { spans } : {}),
 				...(raw.priorMs !== undefined ? { priorMs: raw.priorMs as number } : {}),
 				...(producer ? { producer } : {}),
-				...(aliases?.length ? { groups: aliases } : {}),
+				...(groups?.length ? { groups } : {}),
 				...(raw.incomplete ? { incomplete: true as const } : {}),
 				...(inputs?.length ? { inputs } : {}),
-			});
-			byID.set(node.id, node);
+			}));
 		}
 		if (!byID.has(value.root)) return undefined;
 		const owned = new Map<string, string>();
 		for (const node of byID.values())
-			for (const input of node.inputs ?? []) {
-				if (!byID.has(input.id)) return undefined;
-				if (input.owned) {
-					if (owned.has(input.id) && owned.get(input.id) !== node.id) return undefined;
-					owned.set(input.id, node.id);
+			for (const inp of node.inputs ?? []) {
+				if (!byID.has(inp.id)) return undefined;
+				if (inp.owned) {
+					if (owned.has(inp.id) && owned.get(inp.id) !== node.id) return undefined;
+					owned.set(inp.id, node.id);
 				}
 			}
-		const ordered = dependencyOrder([byID.get(value.root)!], (node) =>
-			[...(node.inputs ?? [])].reverse().map((input) => byID.get(input.id)),
-		);
+		const ordered = dependencyOrder([byID.get(value.root)!], (n) => [...(n.inputs ?? [])].reverse().map((i) => byID.get(i.id)));
 		if (!ordered || ordered.length !== byID.size) return undefined;
-		return Object.freeze({
-			root: value.root,
-			nodes: Object.freeze(ordered),
-		});
+		return Object.freeze({ root: value.root, nodes: Object.freeze(ordered) });
 	} catch {
 		return undefined;
 	}
@@ -1205,11 +1167,8 @@ export function reduceSpeculativeTrace<SessionID>(
 	switch (event.type) {
 		case "task":
 			next.tasks++;
-			for (const key of ["toolComputeMs", "adoptionWaitMs"] as const)
-				next[key] =
-					current[key] !== undefined && event.timing[key] !== undefined
-						? current[key] + metric(event.timing[key])
-						: undefined;
+			for (const k of ["toolComputeMs", "adoptionWaitMs"] as const)
+				next[k] = current[k] !== undefined && event.timing[k] !== undefined ? current[k] + metric(event.timing[k]) : undefined;
 			next.toolWaitMs += metric(event.timing.toolWaitMs);
 			next.hiddenComputeMs += metric(event.timing.hiddenComputeMs);
 			next.hiddenComputeIncomplete = current.hiddenComputeIncomplete || event.timing.hiddenComputeIncomplete;
@@ -1225,126 +1184,68 @@ export function reduceSpeculativeTrace<SessionID>(
 			break;
 		case "prediction": {
 			next.predictionsSettled++;
-			const settlement = event.settlement;
-			if (settlement.observation === "unobserved") {
-				next.predictionUnobserved = increment(current.predictionUnobserved, [causeKey(settlement.cause)]);
+			const s = event.settlement;
+			if (s.observation === "unobserved") {
+				next.predictionUnobserved = increment(current.predictionUnobserved, [causeKey(s.cause)]);
 				break;
 			}
 			next.predictionsObserved++;
-			next.predictionsBySource = tally(
-				current.predictionsBySource,
-				settlement.prediction.source,
-				true,
-				settlement.match.matched,
-				settlement.match.matched && settlement.match.adoption.status === "adopted",
-			);
-			if (!settlement.match.matched) break;
+			const adopted = s.match.matched && s.match.adoption.status === "adopted";
+			next.predictionsBySource = tally(current.predictionsBySource, s.prediction.source, true, s.match.matched, adopted);
+			if (!s.match.matched) break;
 			next.predictionsMatched++;
-			if (settlement.match.adoption.status === "adopted") next.predictionsAdopted++;
-			else
-				next.predictionRejectedAfterMatch = increment(current.predictionRejectedAfterMatch, [
-					causeKey(settlement.match.adoption.cause),
-				]);
+			if (adopted) next.predictionsAdopted++;
+			else if (s.match.adoption.status === "rejected")
+				next.predictionRejectedAfterMatch = increment(current.predictionRejectedAfterMatch, [causeKey(s.match.adoption.cause)]);
 			break;
 		}
 		case "candidate":
 			next[candidateCounters[event.state.status]]++;
 			if (event.state.status === "succeeded") {
-				const reuse = event.candidate.world?.executionMetrics.reuse;
-				if (reuse) next.processReuse = addReuseMetrics(next.processReuse, reuse);
+				if (event.candidate.world?.executionMetrics.reuse)
+					next.processReuse = addReuseMetrics(next.processReuse, event.candidate.world.executionMetrics.reuse);
 			} else if (event.state.status !== "running")
-				next.candidateTerminalCauses = increment(current.candidateTerminalCauses, [
-					causeKey(event.state.cause),
-				]);
+				next.candidateTerminalCauses = increment(current.candidateTerminalCauses, [causeKey(event.state.cause)]);
 			break;
 		case "actor_action":
 			next.actorActions++;
 			next.subcomputationHits += metric(event.computation?.subcomputationHits ?? 0);
-			next.reusedComputeMs += metric(
-				event.computation?.reusedComputeMs ?? event.computation?.hiddenComputeMs ?? 0,
-			);
-			next.actorActionsByTool = tally(
-				current.actorActionsByTool,
-				event.settlement.tool,
-				true,
-				event.settlement.provider.kind === "speculative",
-			);
+			next.reusedComputeMs += metric(event.computation?.reusedComputeMs ?? event.computation?.hiddenComputeMs ?? 0);
+			next.actorActionsByTool = tally(current.actorActionsByTool, event.settlement.tool, true, event.settlement.provider.kind === "speculative");
 			if (event.settlement.rejections.length)
-				next.actorCandidateRejections = increment(
-					current.actorCandidateRejections,
-					event.settlement.rejections.map((rejection) => causeKey(rejection.cause)),
-				);
+				next.actorCandidateRejections = increment(current.actorCandidateRejections, event.settlement.rejections.map((r) => causeKey(r.cause)));
 			if (event.settlement.provider.kind === "speculative") {
 				next.speculativeHits++;
-				const match = event.settlement.provider.match;
-				if (match.kind === "inputs") next.inputReuseHits++;
-				else next.exactReuseHits++;
+				if (event.settlement.provider.match.kind === "inputs") next.inputReuseHits++; else next.exactReuseHits++;
 			} else if (event.settlement.provider.origin === "preview") {
 				next.actorPreviews++;
 				next.exactReuseHits++;
 			} else next.actorFallbacks++;
 			break;
 	}
-	next.hitRate = ratio(next.speculativeHits, next.actorActions);
-	next.actionHitRate = next.hitRate;
+	next.hitRate = next.actionHitRate = ratio(next.speculativeHits, next.actorActions);
 	next.predictionPrecision = ratio(next.predictionsMatched, next.predictionsObserved);
 	next.adoptionYield = ratio(next.predictionsAdopted, next.predictionsMatched);
 	return next;
 }
-const candidateCounters = {
-	running: "candidateStarted",
-	succeeded: "candidateSucceeded",
-	failed: "candidateFailed",
-	cancelled: "candidateCancelled",
-} as const;
-export function summarizeSpeculativeTrace<SessionID>(
-	events: ReadonlyArray<SpeculativeActionEvent<SessionID>>,
-): SpeculativeTraceSummary {
-	return events.reduce<SpeculativeTraceSummary>(reduceSpeculativeTrace, emptySpeculativeTraceSummary());
-}
+const candidateCounters = { running: "candidateStarted", succeeded: "candidateSucceeded", failed: "candidateFailed", cancelled: "candidateCancelled" } as const;
+export const summarizeSpeculativeTrace = <SessionID>(events: ReadonlyArray<SpeculativeActionEvent<SessionID>>): SpeculativeTraceSummary =>
+	events.reduce<SpeculativeTraceSummary>(reduceSpeculativeTrace, emptySpeculativeTraceSummary());
 function addReuseMetrics(left: WorldReuseMetrics, right: WorldReuseMetrics): WorldReuseMetrics {
 	const merged = { ...left } as unknown as Record<string, number | string | undefined>;
-	for (const [key, value] of Object.entries(right)) {
-		if (key === "lastError") merged[key] = value;
-		else merged[key] = metric(Number(merged[key])) + metric(Number(value));
-	}
+	for (const [k, v] of Object.entries(right)) merged[k] = k === "lastError" ? v : metric(Number(merged[k])) + metric(Number(v));
 	return merged as unknown as WorldReuseMetrics;
 }
-function causeKey(cause: ResolutionCause): string {
-	return `${cause.stage}:${cause.code}`;
-}
-function ratio(numerator: number, denominator: number): number {
-	return denominator > 0 ? numerator / denominator : 0;
-}
+const causeKey = (c: ResolutionCause): string => `${c.stage}:${c.code}`;
+const ratio = (n: number, d: number): number => (d > 0 ? n / d : 0);
 /** Parallel counters per key: each flag increments its own position. */
-function tally(
-	target: Readonly<Record<string, readonly number[]>>,
-	key: string,
-	...flags: boolean[]
-): Record<string, readonly number[]> {
-	return {
-		...target,
-		[key]: flags.map((flag, index) => (target[key]?.[index] ?? 0) + Number(flag)),
-	};
-}
-function addMode(
-	target: ModesBySource,
-	source: string,
-	mode: string,
-	delta: Partial<ModeTraceSummary>,
-): ModesBySource {
+const tally = (target: Readonly<Record<string, readonly number[]>>, key: string, ...flags: boolean[]): Record<string, readonly number[]> => ({
+	...target,
+	[key]: flags.map((flag, i) => (target[key]?.[i] ?? 0) + Number(flag)),
+});
+function addMode(target: ModesBySource, source: string, mode: string, delta: Partial<ModeTraceSummary>): ModesBySource {
 	const modes = Object.hasOwn(target, source) ? target[source]! : {};
-	const current = Object.hasOwn(modes, mode)
-		? modes[mode]!
-		: {
-				observed: 0,
-				matched: 0,
-				adopted: 0,
-				started: 0,
-				productionMs: 0,
-				hiddenComputeMs: 0,
-			};
-	const next = { ...current };
-	for (const key of Object.keys(delta) as (keyof ModeTraceSummary)[]) next[key] += metric(delta[key]);
+	const next = { ...(Object.hasOwn(modes, mode) ? modes[mode]! : { observed: 0, matched: 0, adopted: 0, started: 0, productionMs: 0, hiddenComputeMs: 0 }) };
+	for (const k of Object.keys(delta) as (keyof ModeTraceSummary)[]) next[k] += metric(delta[k]);
 	return { ...target, [source]: { ...modes, [mode]: next } };
 }

@@ -255,7 +255,7 @@ export function createPatternPlanSource({
 		async peers(turn, source, calls: readonly CompletedCall[]) {
 			const policy = sourceSettings(turn.settings);
 			if (
-				source === "pattern_aware" ||
+				source !== "actor_preview" ||
 				!policy.enabled ||
 				!policy.multiStepEnabled ||
 				!turn.settings.enabled ||

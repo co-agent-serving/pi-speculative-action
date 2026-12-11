@@ -1092,86 +1092,60 @@ function parseVerificationOutcome(
 	requestID: string,
 	reportedCandidates: ReadonlyMap<string, ReportedCandidate>,
 ) {
-	const rawSteps = verification.steps;
-	if (rawSteps !== undefined && !Array.isArray(rawSteps))
+	const num = (rec: Readonly<Record<string, unknown>>, field: string, integer = true): number | undefined => {
+		const v = rec[field];
+		if (v === undefined || v === null) return undefined;
+		if (!isFiniteNumber(v) || v < 0) throw new Error(`self-speculation verification ${field} must be a non-negative number`);
+		if (integer && !Number.isSafeInteger(v)) throw new Error(`self-speculation verification ${field} must be an integer`);
+		return v;
+	};
+	const reqInt = (rec: Readonly<Record<string, unknown>>, field: string, pos = false) => {
+		const n = num(rec, field);
+		if (n === undefined || (pos && n === 0)) throw new Error(`self-speculation verification ${field} must be ${pos ? "positive" : "present"}`);
+		return n;
+	};
+	const tokenCounts = (rec: Readonly<Record<string, unknown>>, totals?: { draftedTokens: number; acceptedTokens: number }) => {
+		const draftedTokens = totals ? (num(rec, "num_draft_tokens") ?? totals.draftedTokens) : reqInt(rec, "drafted_tokens", true);
+		const acceptedTokens = totals ? (num(rec, "num_accepted_draft_tokens") ?? totals.acceptedTokens) : reqInt(rec, "accepted_tokens");
+		const rejectedTokens = num(rec, totals ? "num_rejected_draft_tokens" : "rejected_tokens") ?? draftedTokens - acceptedTokens;
+		if (acceptedTokens > draftedTokens || acceptedTokens + rejectedTokens !== draftedTokens)
+			throw new Error(`self-speculation verification ${totals ? "" : "step "}token counts are inconsistent`);
+		return { draftedTokens, acceptedTokens, rejectedTokens };
+	};
+	if (verification.steps !== undefined && !Array.isArray(verification.steps))
 		throw new Error("self-speculation verification steps must be an array");
-	const steps = (rawSteps ?? []).map((value, index) => {
+	const steps = (verification.steps ?? []).map((value, index) => {
 		const step = record(value);
 		if (!step) throw new Error("self-speculation verification step must be an object");
-		const tokens = verificationTokenCounts(step);
-		const candidateIndex = verificationNumber(step, "candidate_index") ?? index;
-		const candidateID =
-			step.candidate_id === undefined || step.candidate_id === null ? undefined : nonEmptyString(step.candidate_id);
-		if (step.candidate_id !== undefined && step.candidate_id !== null && !candidateID)
-			throw new Error("self-speculation verification candidate_id must be a non-empty string");
+		const candidateID = step.candidate_id == null ? undefined : nonEmptyString(step.candidate_id);
+		if (step.candidate_id != null && !candidateID) throw new Error("self-speculation verification candidate_id must be a non-empty string");
 		const candidateIDs = uniqueStrings([candidateID, ...array(step.candidate_ids)]);
 		const reportedSources = uniqueStrings(step.sources);
 		const sources = reportedSources.length
 			? reportedSources
 			: [...new Set(candidateIDs.flatMap((id) => [...(reportedCandidates.get(id)?.sources ?? [])].sort()))];
 		return Object.freeze({
-			candidateIndex,
+			candidateIndex: num(step, "candidate_index") ?? index,
 			...(candidateID ? { candidateID } : {}),
 			candidateIDs: Object.freeze(candidateIDs),
 			sources: Object.freeze(sources),
-			...tokens,
+			...tokenCounts(step),
 		});
 	});
-	const stepDraftedTokens = steps.reduce((total, step) => total + step.draftedTokens, 0);
-	const stepAcceptedTokens = steps.reduce((total, step) => total + step.acceptedTokens, 0);
-	const stepRejectedTokens = steps.reduce((total, step) => total + step.rejectedTokens, 0);
-	const speculativeSteps = verificationNumber(verification, "num_spec_steps") ?? steps.length;
-	const tokens = verificationTokenCounts(verification, { draftedTokens: stepDraftedTokens, acceptedTokens: stepAcceptedTokens });
-	const { draftedTokens, acceptedTokens, rejectedTokens } = tokens;
-	if (
-		steps.length > 0 &&
-		(speculativeSteps !== steps.length || draftedTokens !== stepDraftedTokens ||
-			acceptedTokens !== stepAcceptedTokens || rejectedTokens !== stepRejectedTokens)
-	)
+	const sum = (k: "draftedTokens" | "acceptedTokens" | "rejectedTokens") => steps.reduce((t, s) => t + s[k], 0);
+	const [stepDrafted, stepAccepted, stepRejected] = [sum("draftedTokens"), sum("acceptedTokens"), sum("rejectedTokens")];
+	const speculativeSteps = num(verification, "num_spec_steps") ?? steps.length;
+	const tokens = tokenCounts(verification, { draftedTokens: stepDrafted, acceptedTokens: stepAccepted });
+	if (steps.length > 0 && (speculativeSteps !== steps.length || tokens.draftedTokens !== stepDrafted || tokens.acceptedTokens !== stepAccepted || tokens.rejectedTokens !== stepRejected))
 		throw new Error("self-speculation verification totals do not match its steps");
-	const unresolvedProposals = verificationNumber(verification, "unresolved_proposals") ?? 0;
-	const unresolvedDraftTokens = verificationNumber(verification, "unresolved_draft_tokens") ?? 0;
-	const meanAcceptanceLength =
-		verificationNumber(verification, "mean_acceptance_length", false) ??
-		(speculativeSteps > 0 ? 1 + acceptedTokens / speculativeSteps : 1);
 	return Object.freeze({
 		requestID, speculativeSteps, ...tokens,
-		acceptanceRate: draftedTokens > 0 ? acceptedTokens / draftedTokens : 0,
-		meanAcceptanceLength, unresolvedProposals, unresolvedDraftTokens,
+		acceptanceRate: tokens.draftedTokens > 0 ? tokens.acceptedTokens / tokens.draftedTokens : 0,
+		meanAcceptanceLength: num(verification, "mean_acceptance_length", false) ?? (speculativeSteps > 0 ? 1 + tokens.acceptedTokens / speculativeSteps : 1),
+		unresolvedProposals: num(verification, "unresolved_proposals") ?? 0,
+		unresolvedDraftTokens: num(verification, "unresolved_draft_tokens") ?? 0,
 		steps: Object.freeze(steps),
 	});
-}
-function verificationTokenCounts(
-	value: Readonly<Record<string, unknown>>,
-	totals?: { draftedTokens: number; acceptedTokens: number },
-) {
-	const draftedTokens = totals
-		? (verificationNumber(value, "num_draft_tokens") ?? totals.draftedTokens)
-		: requiredVerificationInteger(value, "drafted_tokens", true);
-	const acceptedTokens = totals
-		? (verificationNumber(value, "num_accepted_draft_tokens") ?? totals.acceptedTokens)
-		: requiredVerificationInteger(value, "accepted_tokens");
-	const rejectedTokens =
-		verificationNumber(value, totals ? "num_rejected_draft_tokens" : "rejected_tokens") ??
-		draftedTokens - acceptedTokens;
-	if (acceptedTokens > draftedTokens || acceptedTokens + rejectedTokens !== draftedTokens)
-		throw new Error(`self-speculation verification ${totals ? "" : "step "}token counts are inconsistent`);
-	return { draftedTokens, acceptedTokens, rejectedTokens };
-}
-function verificationNumber(record: Readonly<Record<string, unknown>>, field: string, integer = true): number | undefined {
-	const value = record[field];
-	if (value === undefined || value === null) return undefined;
-	if (!isFiniteNumber(value) || value < 0)
-		throw new Error(`self-speculation verification ${field} must be a non-negative number`);
-	if (integer && !Number.isSafeInteger(value))
-		throw new Error(`self-speculation verification ${field} must be an integer`);
-	return value;
-}
-function requiredVerificationInteger(value: Readonly<Record<string, unknown>>, field: string, positive = false): number {
-	const number = verificationNumber(value, field);
-	if (number === undefined || (positive && number === 0))
-		throw new Error(`self-speculation verification ${field} must be ${positive ? "positive" : "present"}`);
-	return number;
 }
 export function httpEndpoint(value: unknown, fallback: string): string {
 	const selected = nonEmptyString(value);

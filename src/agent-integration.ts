@@ -1047,7 +1047,7 @@ function assembleAgentExecutionHost(
 	const turnHandles = new WeakMap<GeneratorTurn, Set<string>>();
 	const terminalTurns = new WeakSet<GeneratorTurn>();
 	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
-	const finalizedHasExclusive = new WeakSet<GeneratorTurn>();
+	const finalizedHasWorkspaceMutation = new WeakSet<GeneratorTurn>();
 	const continuationControllers = new Map<number, AbortController>();
 	const turnSequences = new WeakMap<GeneratorTurn, number>();
 	const ownForTurn = (turn: GeneratorTurn, id: string) => {
@@ -1104,7 +1104,7 @@ function assembleAgentExecutionHost(
 			} else if (
 				local &&
 				!p.after &&
-				!(ownerTurn && (terminalTurns.has(ownerTurn) || finalizedHasExclusive.has(ownerTurn)))
+				!(ownerTurn && (terminalTurns.has(ownerTurn) || finalizedHasWorkspaceMutation.has(ownerTurn)))
 			) {
 				unreleased.delete(id);
 				local.detach(id);
@@ -1779,8 +1779,10 @@ function assembleAgentExecutionHost(
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
 			finalizedOutputs.set(turn, finalizedActions);
-			const hasExclusive = finalizedActions.some((action) => actionSemantics.effect(action) !== "observation");
-			if (hasExclusive) finalizedHasExclusive.add(turn);
+			const hasWorkspaceMutation = finalizedActions.some(
+				(action) => actionSemantics.effect(action) === "workspace_mutation",
+			);
+			if (hasWorkspaceMutation) finalizedHasWorkspaceMutation.add(turn);
 			const turnSeq = turnSequences.get(turn);
 			for (const [id, p] of [...predictions]) {
 				if (
@@ -1789,7 +1791,7 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.prediction.onRefuted?.();
-					if (hasExclusive && p.state.kind === "running") void releaseRun(id);
+					if (hasWorkspaceMutation && p.state.kind === "running") void releaseRun(id);
 				}
 			}
 		},

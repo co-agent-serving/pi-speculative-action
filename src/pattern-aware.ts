@@ -542,13 +542,6 @@ export class PatternAwareStore {
 		const maxLen = Math.max(1, settings.maxContextLength);
 		const byAction = new Map<string, PatternAwareCandidate>();
 		const visitedSet = new Set(visited);
-		const executedSinceLastMutation = new Set<string>();
-		for (let i = history.length - 1; i >= 0; i--) {
-			const item = history[i]!;
-			if (this.actionSemantics?.isMutation?.(item.tool)) break;
-			const key = this.actionSemantics?.actionKey(item.tool, item.input, item.schemaHash);
-			executedSinceLastMutation.add(key?.key ?? stableStringify({ tool: item.tool, input: item.input }));
-		}
 
 		for (let len = Math.min(maxLen, history.length); len >= 1; len--) {
 			const ctx = history.slice(history.length - len);
@@ -579,20 +572,10 @@ export class PatternAwareStore {
 					}
 				}
 
-				const lastCtxEvent = ctx[ctx.length - 1]!;
-				const allowSingleOccurrenceExact =
-					visited.length === 0 &&
-					Boolean(this.actionSemantics?.isMutation?.(lastCtxEvent.tool)) &&
-					!this.actionSemantics?.isMutation?.(rule.tool);
 				for (const input of inputs) {
+					if (rule.kind === "exact" && rule.occurrences < 2) continue;
 					const actionKey = this.actionSemantics?.actionKey(rule.tool, input, schemas?.[rule.tool]);
 					const actionIdentity = actionKey?.key ?? stableStringify({ tool: rule.tool, input });
-					if (
-						rule.kind === "exact" &&
-						rule.occurrences < 2 &&
-						(!allowSingleOccurrenceExact || executedSinceLastMutation.has(actionIdentity))
-					)
-						continue;
 					const existing = byAction.get(actionIdentity);
 					if (existing && existing.score >= score) continue;
 					const horizon = baseHorizon + rule.minGap;

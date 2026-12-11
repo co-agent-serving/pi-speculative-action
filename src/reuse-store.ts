@@ -709,6 +709,13 @@ export class ProvenanceCertificateStore {
 			readonly byKey: Map<string, Sha256Digest[]>;
 		}
 	>();
+	private certIndex?: {
+		readonly dev: bigint;
+		readonly ino: bigint;
+		readonly revision: number;
+		readonly executables: ReadonlySet<string>;
+		readonly keys: ReadonlySet<string>;
+	};
 	constructor(root: string, options: ProvenanceStoreOptions = {}) {
 		this.options = options;
 		this.root = path.resolve(root);
@@ -1188,15 +1195,10 @@ export class ProvenanceCertificateStore {
 	}
 	async hasWeakKey(weakKey: Sha256Digest, executablePath: string, signal?: AbortSignal): Promise<boolean> {
 		try {
-			return Boolean(
-				(
-					await this.query(
-						"SELECT 1 FROM certificates WHERE weakKey = ? AND executable = ? LIMIT 1",
-						[weakKey, executablePath],
-						signal,
-					)
-				).length,
-			);
+			const pub = this.publication.getStore();
+			if (pub?.active)
+				return Boolean(pub.database.prepare("SELECT 1 FROM certificates WHERE weakKey = ? AND executable = ? LIMIT 1").all(weakKey, executablePath).length);
+			return Boolean((await this.read((s) => this.certificateIndex(s), signal))?.keys.has(`${executablePath}\0${weakKey}`));
 		} catch (error) {
 			if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
 			return false;
@@ -1205,17 +1207,13 @@ export class ProvenanceCertificateStore {
 	/** An unavailable optional cache is a miss; live handoffs have their own availability check. */
 	async mayHaveCertificates(executablePath?: string, signal?: AbortSignal): Promise<boolean> {
 		try {
-			return Boolean(
-				(
-					await this.query(
-						executablePath === undefined
-							? "SELECT 1 FROM certificates LIMIT 1"
-							: "SELECT 1 FROM certificates WHERE executable = ? LIMIT 1",
-						executablePath === undefined ? [] : [executablePath],
-						signal,
-					)
-				).length,
-			);
+			const pub = this.publication.getStore();
+			if (pub?.active)
+				return Boolean((executablePath === undefined
+					? pub.database.prepare("SELECT 1 FROM certificates LIMIT 1").all()
+					: pub.database.prepare("SELECT 1 FROM certificates WHERE executable = ? LIMIT 1").all(executablePath)).length);
+			const index = await this.read((s) => this.certificateIndex(s), signal);
+			return Boolean(index && (executablePath === undefined ? index.executables.size > 0 : index.executables.has(executablePath)));
 		} catch (error) {
 			if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
 			return false;
@@ -1276,6 +1274,7 @@ export class ProvenanceCertificateStore {
 		this.maintenance = undefined;
 		this.readonlyDb?.db.close();
 		this.readonlyDb = undefined;
+		this.certIndex = undefined;
 		this.control?.close();
 		this.control = undefined;
 	}
@@ -1304,6 +1303,7 @@ export class ProvenanceCertificateStore {
 				this.inputEntrySummaries.clear();
 				this.lastInputCatalogs.clear();
 				this.lastPreparedCatalogs.clear();
+				this.certIndex = undefined;
 				clearDecodedCertificateCache();
 				return {
 					removedCertificates: before.roots.filter((record) => record.kind !== "input").length,
@@ -1558,11 +1558,7 @@ export class ProvenanceCertificateStore {
 			return rows ?? [];
 		}, signal);
 	}
-	private async queryReadonly(
-		sql: string,
-		parameters: SQLInputValue[],
-		signal: AbortSignal,
-	): Promise<Record<string, SQLOutputValue>[] | undefined> {
+	private async openReadonly(signal: AbortSignal) {
 		const target = path.join(this.root, "metadata.sqlite");
 		let present: ReturnType<typeof statSync> | undefined;
 		if (process.platform === "linux") {
@@ -1578,40 +1574,78 @@ export class ProvenanceCertificateStore {
 		if (!present) {
 			this.readonlyDb?.db.close();
 			this.readonlyDb = undefined;
-			return;
+			this.certIndex = undefined;
+			return undefined;
 		}
 		signal.throwIfAborted();
-		let database =
-			this.readonlyDb?.dev === present.dev && this.readonlyDb?.ino === present.ino
-				? this.readonlyDb.db
-				: undefined;
-		if (!database) {
+		if (this.readonlyDb?.dev !== present.dev || this.readonlyDb?.ino !== present.ino) {
 			this.readonlyDb?.db.close();
 			this.readonlyDb = undefined;
 			this.lastPreparedCatalogs.clear();
+			this.certIndex = undefined;
 			const opened = new DatabaseSync(target, { readOnly: true });
 			opened.exec("PRAGMA query_only=ON");
 			this.readonlyDb = { db: opened, dev: present.dev, ino: present.ino, statements: new Map() };
-			database = opened;
 		}
+		const handle = this.readonlyDb!;
 		const prepareCached = (query: string) => {
-			let stmt = this.readonlyDb!.statements.get(query);
+			let stmt = handle.statements.get(query);
 			if (!stmt) {
-				stmt = database!.prepare(query);
-				if (this.readonlyDb!.statements.size >= 64) this.readonlyDb!.statements.clear();
-				this.readonlyDb!.statements.set(query, stmt);
+				stmt = handle.db.prepare(query);
+				if (handle.statements.size >= 64) handle.statements.clear();
+				handle.statements.set(query, stmt);
 			}
 			return stmt;
 		};
+		return { handle, prepareCached };
+	}
+	private async certificateIndex(signal: AbortSignal) {
+		const opened = await this.openReadonly(signal);
+		if (!opened) return undefined;
+		const { handle, prepareCached } = opened;
+		const sv = Number((prepareCached("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)?.schema_version ?? -1);
+		if (handle.schemaVersion !== sv) {
+			if (!hasMetadataSchema(handle.db)) return undefined;
+			handle.schemaVersion = sv;
+			this.certIndex = undefined;
+		}
+		const readRev = () => Number((prepareCached("SELECT revision FROM changes WHERE path = ''").get() as { revision?: number | bigint } | undefined)?.revision ?? 0);
+		if (this.certIndex?.dev === handle.dev && this.certIndex.ino === handle.ino && this.certIndex.revision === readRev())
+			return this.certIndex;
+		handle.db.exec("BEGIN");
+		try {
+			const revision = readRev();
+			const executables = new Set<string>();
+			const keys = new Set<string>();
+			for (const row of prepareCached("SELECT executable, weakKey FROM certificates").iterate()) {
+				signal.throwIfAborted();
+				const exe = String(row.executable ?? "");
+				executables.add(exe);
+				keys.add(`${exe}\0${String(row.weakKey ?? "")}`);
+			}
+			return (this.certIndex = { dev: handle.dev, ino: handle.ino, revision, executables, keys });
+		} finally {
+			if (handle.db.isTransaction) handle.db.exec("ROLLBACK");
+		}
+	}
+	private async queryReadonly(
+		sql: string,
+		parameters: SQLInputValue[],
+		signal: AbortSignal,
+	): Promise<Record<string, SQLOutputValue>[] | undefined> {
+		const opened = await this.openReadonly(signal);
+		if (!opened) return;
+		const { handle, prepareCached } = opened;
+		const database = handle.db;
 		database.exec("BEGIN");
 		try {
 			const schemaVersion = Number(
 				(prepareCached("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)
 					?.schema_version ?? -1,
 			);
-			if (this.readonlyDb!.schemaVersion !== schemaVersion) {
+			if (handle.schemaVersion !== schemaVersion) {
 				if (!hasMetadataSchema(database)) return;
-				this.readonlyDb!.schemaVersion = schemaVersion;
+				handle.schemaVersion = schemaVersion;
 			}
 			const rows: Record<string, SQLOutputValue>[] = [];
 			let bytes = 0;

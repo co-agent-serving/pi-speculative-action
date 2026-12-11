@@ -683,9 +683,7 @@ async function installController(
 		},
 		decorateActorPayload: (payload: unknown) => {
 			const pendingDispatch = actorDispatched;
-			const sidecar = settings().selfSpeculation;
-			const waitForActorChunk = sidecar.enabled && sidecar.forkTransport !== "drafter";
-			if (pendingDispatch && !waitForActorChunk)
+			if (pendingDispatch)
 				setImmediate(() => {
 					if (actorDispatched === pendingDispatch) releaseActorDispatched();
 				});

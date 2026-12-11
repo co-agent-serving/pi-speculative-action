@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ResourceInputSession } from "../src/resource-version.ts";
+import { settledFilesystemStat } from "../src/filesystem-evidence.ts";
 import { WorkspaceStructureCapture } from "../src/workspace-sandbox.ts";
 import { readContent } from "../src/content-chunks.ts";
 import { fileURLToPath } from "node:url";
@@ -470,6 +471,7 @@ linux("a Bash write preserves independent file inputs for other tools", { timeou
 	expect(inputs).toEqual(["original\n"]);
 	const first = fixture.backend.actorMetrics();
 	expect(first.fileInputsPublished).toBeGreaterThan(0);
+	await expect.poll(async () => settledFilesystemStat(await stat(target, { bigint: true }), Date.now(), target), { timeout: 10000 }).toBe(true);
 	expect(textOutput(await host.execute("bash", { command: "printf next-; cat header.h" }))).toBe("next-original\n");
 	expect(fixture.backend.actorMetrics().fileInputHits).toBeGreaterThan(first.fileInputHits);
 	expect(fixture.backend.actorMetrics().hits).toBe(0);
