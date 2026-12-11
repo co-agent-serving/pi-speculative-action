@@ -1337,10 +1337,7 @@ function assembleAgentExecutionHost(
 				};
 				const candidates = [...remembered.entries()]
 					.reverse()
-					.sort(([, left], [, right]) => {
-						const wholeDiff = (right.binding.wholeAction ? 1 : 0) - (left.binding.wholeAction ? 1 : 0);
-						return wholeDiff || (right.binding.executionMs ?? 0) - (left.binding.executionMs ?? 0);
-					})
+					.sort(([, left], [, right]) => (right.binding.wholeAction ? 1 : 0) - (left.binding.wholeAction ? 1 : 0))
 					.filter(([id, { key, binding }]) => {
 						if (excludeIds?.has(id)) return false;
 						const tool = tools.find((t) => t.name === key.tool);
@@ -1588,38 +1585,10 @@ function assembleAgentExecutionHost(
 				const isUnboundedActor = actorEffect === "unbounded";
 				if (isUnboundedActor) activeActorUnbounded++;
 				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
-				const actorExecController =
-					isUnboundedActor && turn && action && currentSettings.enabled ? new AbortController() : undefined;
-				let lookaheadStarted = false;
-				const startLookahead = () => {
-					if (lookaheadStarted || !actorExecController || actorExecController.signal.aborted || !turn || !action) return;
-					lookaheadStarted = true;
-					for (const generator of generators)
-						if (generator.onActorExecuting)
-							void pending
-								.track(Promise.resolve(generator.onActorExecuting(turn, action, actorExecController.signal)))
-								.catch(() => {});
-				};
-				if (executor && actorExecController) {
-					state.executor = (op) => {
-						startLookahead();
-						return executor(op);
-					};
-				}
-				if (actorExecController && action && !local?.hasCompleted(action)) startLookahead();
 				let result: Awaited<ReturnType<typeof session.execute>>;
-				let actorSucceededQuietly = false;
 				try {
 					result = await measured(call, () => session.execute(call, { signal }));
-					if (!result.output.isError) {
-						const text = result.output.result.content
-							.flatMap((part) => (part.type === "text" ? [part.text] : []))
-							.join("")
-							.trim();
-						actorSucceededQuietly = text === "" || text === "(no output)";
-					}
 				} finally {
-					if (!actorSucceededQuietly) actorExecController?.abort();
 					if (isUnboundedActor) activeActorUnbounded--;
 					let mutated = actorEffect === "workspace_mutation";
 					if (mutated) local?.evictExclusiveBefore(performance.now(), false);

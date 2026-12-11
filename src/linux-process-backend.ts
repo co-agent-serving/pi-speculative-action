@@ -519,6 +519,18 @@ interface NativeObservation {
 	claims?: Int32Array;
 	effects?: Pick<WorkspaceSandboxService, "commitDelta">;
 }
+const OUTPUT_CAPTURE_INCOMPLETE_REASONS: ReadonlySet<string> = new Set([
+	"output_bytes_unproven",
+	"concurrent_output_order_unproven",
+	"output_status_changed_outside_execution",
+	"output_status_changed_during_execution",
+]);
+interface ReplayedActorChild {
+	readonly outputEndpoints: readonly [string, string];
+	readonly hasWorkspaceEffects: boolean;
+	readonly dependencies: readonly DynamicDependency[];
+	readonly taints: readonly ProvenanceTaint[];
+}
 function summarizeWholeCommand(
 	sourceRoot: string,
 	observation: ExecutionObservation,
@@ -526,7 +538,15 @@ function summarizeWholeCommand(
 	project?: (p: string) => string,
 ): WholeCommandObservation | undefined {
 	const accepted = acceptedReplayTaints();
-	if (observation.taints.some((taint) => !accepted.includes(taint))) return undefined;
+	const outputOnlyIncomplete =
+		observation.incompleteReasons.length > 0 &&
+		observation.incompleteReasons.every((reason) => OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason));
+	if (
+		observation.taints.some(
+			(taint) => !(taint === "trace_incomplete" && outputOnlyIncomplete) && !accepted.includes(taint),
+		)
+	)
+		return undefined;
 	const root = path.resolve(sourceRoot);
 	const readPaths = new Set<string>();
 	for (const input of observation.paths) {
@@ -1126,7 +1146,7 @@ export class LinuxProcessReuseBackend {
 			const command = recording.launch([invocation.shell, ...shellArguments(invocation, request.command)]);
 			const began = performance.now();
 			let outputEndpoints: readonly [string, string] | undefined;
-			const replayed = new Set<number>();
+			const replayed = new Map<number, ReplayedActorChild>();
 			let finalTraceSource: TraceTail = trace;
 			const mayIntercept =
 				canAdopt ||
@@ -1183,18 +1203,23 @@ export class LinuxProcessReuseBackend {
 									return { kind: "continue" };
 								}
 							}
+							let replayedInfo: ReplayedActorChild | undefined;
 							const decision = await this.decideHeldExec(
 								held,
 								held.scope,
 								recordedChildren.length < maxRecordedChildren ? record : undefined,
 								channel?.identity,
+								(info) => {
+									replayedInfo = info;
+								},
 							);
 							if (decision.kind !== "replay") return decision;
 							return {
 								...decision,
 								adopted: () => {
-									replayed.add(held.pid);
-									return decision.adopted?.();
+									const out = decision.adopted?.();
+									if (replayedInfo) replayed.set(held.pid, replayedInfo);
+									return out;
 								},
 							};
 						},
@@ -1288,17 +1313,38 @@ export class LinuxProcessReuseBackend {
 					if (captureWholeOutput) obs = verifyProcessOutput(obs, output!.output);
 					return channel && obs.controlledSocketUsed ? channel.observe(obs) : obs;
 				})();
+				const collectSafeReplayed = (
+					pids: Iterable<number>,
+					selfPid: number | undefined,
+					parentEndpoints: readonly [string, string] | undefined,
+					ephemeralPaths?: ReadonlySet<string>,
+				): ReplayedActorChild[] | undefined => {
+					const items: ReplayedActorChild[] = [];
+					for (const pid of pids) {
+						const info = replayed.get(pid);
+						if (!info) continue;
+						if (
+							pid === selfPid ||
+							info.hasWorkspaceEffects ||
+							(parentEndpoints &&
+								info.outputEndpoints.some((ep) => ep !== "/dev/null" && parentEndpoints.includes(ep))) ||
+							(ephemeralPaths?.size && info.dependencies.some((dep) => ephemeralPaths.has(dep.path)))
+						)
+							return undefined;
+						items.push(info);
+					}
+					return items;
+				};
 				const preparedCertificates: PreparedActorProcess[] = [];
 				if (snapshotTrace && recordedChildren.length && !publishSignal.aborted) {
-					const subtreeUnpublishable = (
+					const subtreeHasWrites = (
 						rootPid: number,
 						start: number,
 						rootEvents: readonly { readonly child?: number; readonly at: number }[],
-					): "replayed" | "writes" | undefined => {
-						if (replayed.has(rootPid)) return "replayed";
+					): boolean => {
 						const startAt = rootEvents[start]?.at ?? -Infinity;
 						const rootWrite = writesByPid.get(rootPid);
-						if (rootWrite !== undefined && rootWrite >= startAt) return "writes";
+						if (rootWrite !== undefined && rootWrite >= startAt) return true;
 						const stack: number[] = [];
 						for (let i = start; i < rootEvents.length; i++) {
 							const child = rootEvents[i]!.child;
@@ -1309,12 +1355,11 @@ export class LinuxProcessReuseBackend {
 							const pid = stack.pop()!;
 							if (seen.has(pid)) continue;
 							seen.add(pid);
-							if (replayed.has(pid)) return "replayed";
-							if (writesByPid.has(pid)) return "writes";
+							if (writesByPid.has(pid)) return true;
 							for (const rec of snapshotTrace.journal(pid) ?? [])
 								if (rec.child !== undefined) stack.push(rec.child);
 						}
-						return undefined;
+						return false;
 					};
 					const maxChildren = maxRecordedChildren;
 					const publishCandidates =
@@ -1326,7 +1371,7 @@ export class LinuxProcessReuseBackend {
 					const preparedChildren = await mapFilesystem(
 						publishCandidates,
 						async (entry): Promise<PreparedActorProcess | undefined> => {
-							if (publishSignal.aborted) return undefined;
+							if (publishSignal.aborted || replayed.has(entry.pid)) return undefined;
 							try {
 								const events = snapshotTrace.journal(entry.pid);
 								const endpoints = entry.image.context.outputEndpoints;
@@ -1342,18 +1387,18 @@ export class LinuxProcessReuseBackend {
 									events.slice(0, start).some((event) => event.name === "terminated")
 								)
 									return undefined;
-								const skipReason = subtreeUnpublishable(entry.pid, start, events);
+								const hasWrites = subtreeHasWrites(entry.pid, start, events);
 								let childEphemeral: Set<string> | undefined;
-								if (skipReason === "writes") {
+								if (hasWrites) {
 									childEphemeral = await verifyEphemeralPaths(
 										findEphemeralSubtreeWrites(snapshotTrace, stableDevices, { pid: entry.pid, start }),
 										view,
 									);
-								}
-								if (skipReason && !childEphemeral) {
-									if (skipReason === "writes" && speculativeConfig().processReuse.persistCompletedCertificates)
-										this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
-									return undefined;
+									if (!childEphemeral) {
+										if (speculativeConfig().processReuse.persistCompletedCertificates)
+											this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
+										return undefined;
+									}
 								}
 								let observed = await observeExecution(finalTraceSource, entry.image.executable, entry.image.cwd, {
 									execution: { pid: entry.pid, start },
@@ -1366,7 +1411,8 @@ export class LinuxProcessReuseBackend {
 									controlledSocket: channel?.socket,
 									guardFilesystemSemanticsWithin: [options.sourceRoot],
 								});
-								if (observed.pids?.some((member) => replayed.has(member))) return undefined;
+								const safeReplayed = collectSafeReplayed(observed.pids ?? [], entry.pid, endpoints, childEphemeral);
+								if (!safeReplayed) return undefined;
 								if (channel && observed.controlledSocketUsed) observed = await channel.observe(observed);
 								if (!canPublishActorObservation(observed)) {
 									if (speculativeConfig().processReuse.persistCompletedCertificates)
@@ -1385,7 +1431,7 @@ export class LinuxProcessReuseBackend {
 								return await this.prepareActorProcess(
 									child, observed, { kind: "code", code: terminal.result >> 8 },
 									new TimelineInterval(entry.clock.startedAt, entry.clock.completedAt),
-									proof!, publishSignal, childFiles, false, view, cache, childEphemeral,
+									proof!, publishSignal, childFiles, false, view, cache, childEphemeral, safeReplayed,
 								);
 							} catch (error) {
 								this.setError(undefined, `actor_child:${errorMessage(error)}`);
@@ -1404,8 +1450,9 @@ export class LinuxProcessReuseBackend {
 						else nativeObs.onWholeCommand?.(summary);
 					}
 				}
+				const wholeReplayed = collectSafeReplayed(observation.pids ?? [], undefined, outputEndpoints, wholeEphemeral);
 				const willAttemptPublish =
-					canAdopt && Boolean(prototype) && output!.captureComplete !== false && !observation.pids?.some((pid) => replayed.has(pid));
+					canAdopt && Boolean(prototype) && output!.captureComplete !== false && wholeReplayed !== undefined;
 				const hasWorkspaceInputs = Boolean(files) && (actorWorkspaceFiles.size > 0 || readsWorkspace(observation));
 				const workspaceFiles = hasWorkspaceInputs
 					? await this.captureActorFiles(
@@ -1416,7 +1463,7 @@ export class LinuxProcessReuseBackend {
 				if (willAttemptPublish) {
 					const preparedWhole = await this.prepareActorProcess(
 						prototype!, observation, exitOutcome(output!), new TimelineInterval(began, ended),
-						proof!, publishSignal, workspaceFiles, true, view, cache, wholeEphemeral,
+						proof!, publishSignal, workspaceFiles, true, view, cache, wholeEphemeral, wholeReplayed,
 					);
 					if (preparedWhole) preparedCertificates.push(preparedWhole);
 				}
@@ -1516,6 +1563,7 @@ export class LinuxProcessReuseBackend {
 		readView?: FilesystemReadView,
 		depCache?: ActorDependencyCaptureCache,
 		ephemeralPaths?: ReadonlySet<string>,
+		extraReplayed?: readonly ReplayedActorChild[],
 	): Promise<PreparedActorProcess | undefined> {
 		if (!speculativeConfig().processReuse.persistCompletedCertificates) return undefined;
 		const reasons = actorUnpublishedReasons(observation);
@@ -1528,7 +1576,7 @@ export class LinuxProcessReuseBackend {
 			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:observed_inputs_limit`, "tainted");
 			return undefined;
 		}
-		const { dependencies, taints } = await captureActorDependencies(
+		const captured = await captureActorDependencies(
 			observation,
 			sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
 			signal,
@@ -1536,6 +1584,32 @@ export class LinuxProcessReuseBackend {
 			readView,
 			depCache,
 		);
+		let dependencies = captured.dependencies;
+		let taints = captured.taints;
+		if (extraReplayed?.length) {
+			const merged = new Map<string, DynamicDependency>(
+				dependencies.map((dep) => [dynamicDependencyIdentity(dep), dep]),
+			);
+			const extraDeps = new Map<string, DynamicDependency>();
+			const mergedTaints = new Set<ProvenanceTaint>(taints);
+			for (const child of extraReplayed) {
+				for (const taint of child.taints) mergedTaints.add(taint);
+				for (const dep of child.dependencies) {
+					const key = dynamicDependencyIdentity(dep);
+					const next = mergeDynamicDependency(merged.get(key), dep);
+					if (next === "conflict") return undefined;
+					merged.set(key, next);
+					extraDeps.set(key, next);
+				}
+			}
+			const recheck = await validateDynamicDependencyCertificate(
+				{ complete: true, dependencies: [...extraDeps.values()], taints: [] },
+				{ signal, readView },
+			);
+			if (recheck.status !== "valid") return undefined;
+			dependencies = [...merged.values()];
+			taints = [...mergedTaints];
+		}
 		const lateTaints = taints.filter((taint) => !acceptedReplayTaints().includes(taint));
 		if (lateTaints.length) {
 			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${lateTaints.join(",")}`, "tainted");
@@ -2997,24 +3071,39 @@ export class LinuxProcessReuseBackend {
 							);
 							own.external = observation.external ?? [];
 							ownershipSettled.resolve();
+							const structuralIncomplete = domain
+								? observation.incompleteReasons.filter((reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason))
+								: observation.incompleteReasons;
+							const outputOnlyIncomplete =
+								Boolean(domain) && observation.incompleteReasons.length > 0 && structuralIncomplete.length === 0;
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
-								for (const reason of observation.incompleteReasons)
+								for (const reason of structuralIncomplete)
 									markSessionUnadoptable(session, `nested_trace:${reason}`);
 							}
+							const structuralObservation: ExecutionObservation = outputOnlyIncomplete
+								? {
+										...observation,
+										complete: true,
+										incompleteReasons: [],
+										taints: observation.taints.filter((taint) => taint !== "trace_incomplete"),
+									}
+								: observation;
 							if (!delta.complete) {
 								stage = "transaction_capture";
-								unattributed = observation;
+								unattributed = structuralObservation;
 								throw new Error(`workspace transaction is incomplete: ${delta.reason}`);
 							}
 							const { before, after } = delta;
 							stage = "workspace_effects";
 							const effects = diffWorkspaceStructures(before, after, delta.changes, session.projection);
-							if (!effects.complete) unattributed = observation;
+							if (!effects.complete) unattributed = structuralObservation;
 							stage = "dependencies";
 							const sources = evidenceSources([...(own.descendants ?? []), ...proofOwners]);
 							const observed = [
-								channel && observation.controlledSocketUsed ? await channel.observe(observation) : observation,
+								channel && structuralObservation.controlledSocketUsed
+									? await channel.observe(structuralObservation)
+									: structuralObservation,
 								...sources.flatMap((child) => child.observation ?? []),
 							];
 							const external = await privateCommits(
@@ -3202,11 +3291,11 @@ export class LinuxProcessReuseBackend {
 									dependencyCertificate: dependencyCertificate!,
 									result,
 								};
-								const transferable = certificateReplayable(input, acceptedReplayTaints());
+								const transferable = !outputOnlyIncomplete && certificateReplayable(input, acceptedReplayTaints());
 								// A child can read an earlier child's private output. Its parent can prove that input from the combined
 								// transaction even when this child, considered alone against the host, could not.
-								if (!evidence.sourceComplete && observation.complete && external.proof.kind === "complete")
-									own.observation = observation;
+								if (!evidence.sourceComplete && structuralObservation.complete && external.proof.kind === "complete")
+									own.observation = structuralObservation;
 								else {
 									own.evidence = dependencyCertificate;
 									const journals = tail.index ? tail.index.byPid.values() : tail.records.map((file) => file.lines);
@@ -3529,7 +3618,13 @@ export class LinuxProcessReuseBackend {
 			proof?.close();
 		}
 	}
-	private async decideHeldExec(process: HeldExecProcess, scope?: ExecutionScope, record?: ActorImageRecorder, parentSteps?: string): Promise<HeldExecDecision> {
+	private async decideHeldExec(
+		process: HeldExecProcess,
+		scope?: ExecutionScope,
+		record?: ActorImageRecorder,
+		parentSteps?: string,
+		onReplay?: (info: ReplayedActorChild) => void,
+	): Promise<HeldExecDecision> {
 		const observation = this.observations.getStore();
 		let releaseLearning: (() => void) | undefined;
 		const measured = (decision: HeldExecDecision): HeldExecDecision => {
@@ -3801,6 +3896,12 @@ export class LinuxProcessReuseBackend {
 					}
 					this.recordHit(acquired.producer?.scope, acquired.joined, undefined, scope);
 					this.add(undefined, "reusedProcessMs", replay.observedMs);
+					onReplay?.({
+						outputEndpoints: snapshot.context.outputEndpoints,
+						hasWorkspaceEffects: plan.certificate.result.journal.some((item) => item.kind === "workspace"),
+						dependencies: plan.certificate.dependencyCertificate.dependencies,
+						taints: plan.certificate.dependencyCertificate.taints,
+					});
 					if (scope)
 						acquired.producer?.ownership.adopted({
 							scope,

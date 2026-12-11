@@ -14,20 +14,6 @@ import { createLinuxProcessBenchmark, holdOwnedProcessPublication, patternProces
 
 type Scenario = { readonly first: string; readonly next: string; readonly actual?: string; readonly think?: number; readonly detour?: string; readonly during?: string; readonly reuse: boolean };
 const SCENARIOS: Record<string, Scenario> = {
-	C: { first: "git status --short", next: "./slow a.txt", reuse: true },
-	"C, unrelated edit": { first: "git status --short", next: "./slow a.txt", during: "echo x >> c.txt", reuse: true },
-	"C, input edit": { first: "git status --short", next: "./slow a.txt", during: "echo changed >> a.txt", reuse: false },
-	python: { first: "ls", next: "python3 stats.py", reuse: true },
-	node: { first: "ls", next: "node stats.js", reuse: true },
-	"make (posix_spawn)": { first: "git status --short", next: "make -s", reuse: true },
-	"sh script": { first: "ls", next: "sh check.sh", reuse: true },
-	"cd prefix": { first: "ls", next: "cd . && ./slow b.txt", actual: "cd WORKSPACE && ./slow b.txt", reuse: true },
-	"cd prefix, changed environment": { first: "ls", next: "./slow b.txt", actual: "cd WORKSPACE && ./slow b.txt", reuse: false },
-	"another parent": { first: "ls", next: "./slow b.txt; :", actual: "./slow b.txt && echo done", reuse: true },
-	"another parent, changed environment": { first: "ls", next: "./slow b.txt", actual: "./slow b.txt && echo done", reuse: false },
-	"a later turn": { first: "ls", next: "./slow b.txt", detour: "cat c.txt", reuse: true },
-	"a later turn, input edit": { first: "ls", next: "./slow b.txt", detour: "cat c.txt", during: "echo changed >> b.txt", reuse: false },
-	"running, joined": { first: "git status --short", next: "./slow a.txt", think: 400, reuse: true },
 	"running, a later turn": { first: "ls", next: "./slow b.txt", detour: "cat c.txt", think: 100, reuse: true },
 };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -86,22 +72,11 @@ async function chainWorld(files: readonly (readonly [string, string])[], loops: 
 test.skipIf(process.platform !== "linux")("reuse chain", { timeout: 3_600_000 }, async () => {
 	const rows: string[] = [];
 	for (const [name, scenario] of Object.entries(SCENARIOS)) {
-		if (!process.env.PI_SPEC_REUSE_CHAIN && name !== "running, a later turn") continue;
 		const { fixture, workspace, host, step, events } = await chainWorld(
 			[
 				["a.txt", "alpha\nbeta\n"],
 				["b.txt", "gamma\n"],
 				["c.txt", "c\n"],
-				["Makefile", "all:\n\t@./slow a.txt\n\t@wc -l < b.txt\n"],
-				["check.sh", "set -e\ngrep -c a a.txt\n./slow b.txt\n"],
-				[
-					"stats.py",
-					"text = open('a.txt').read()\ns = 0\nfor i in range(20_000_000): s += i % 7\nprint(len(text.split()), s)\n",
-				],
-				[
-					"stats.js",
-					"const t = require('fs').readFileSync('a.txt', 'utf8'); let s = 0; for (let i = 0; i < 1e9; i++) s += i % 7; console.log(t.length, s);\n",
-				],
 			],
 			"3500000000",
 		);

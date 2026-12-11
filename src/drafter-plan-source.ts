@@ -27,7 +27,6 @@ import { predictionLearning } from "./settlement.ts";
 const DRAFTER_POLICY = Object.freeze({
 	maxPrivateObsChars: 4096,
 	truncateHeadFraction: 0.75,
-	assumedInFlightSuccessText: "Command exited with status 0.",
 });
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
@@ -407,34 +406,6 @@ export function createDrafterPlanSource(
 				writers[0]?.run.runID,
 				undefined,
 				undefined,
-				true,
-			);
-		},
-		async onActorExecuting(turn, action, signal) {
-			if (!enabled(turn) || signal.aborted) return;
-			const call: AgentToolCall = {
-				type: "toolCall",
-				id: "inflight:" + action.hash,
-				name: action.tool,
-				arguments: { ...action.input },
-			};
-			const syntheticResult: ToolResultMessage = {
-				role: "toolResult",
-				toolCallId: call.id,
-				toolName: call.name,
-				content: [{ type: "text", text: DRAFTER_POLICY.assumedInFlightSuccessText }],
-				isError: false,
-				timestamp: Date.now(),
-			};
-			await continueFrom(
-				turn,
-				[call],
-				[syntheticResult],
-				stableValueHash(["inflight", action.key]),
-				"drafter:inflight:" + turn.startInput.turnID + ":" + action.hash,
-				undefined,
-				0,
-				signal,
 				true,
 			);
 		},
