@@ -199,7 +199,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	search: {
 		braceExpandMax: 10000,
 		executable: "",
-		maxInputBytes: 8 * 1024 * 1024,
+		maxInputBytes: 64 * 1024 * 1024,
 		maxEntries: 65536,
 		maxResultBytes: 1024 * 1024,
 		imageSniffBytes: 4100,

@@ -114,6 +114,8 @@ type SubcomputeScope = {
 	readonly proofs: ResourceVersionToken[];
 	readonly general: boolean;
 	state: SubcomputeScopeState;
+	retained: number;
+	releasePending?: boolean;
 };
 const channels = new Map<string, SubcomputeScope>();
 function adapterEnvironment(scope: SubcomputeScope, base: Readonly<Record<string, string | undefined>>) {
@@ -130,6 +132,16 @@ export function controlledSubcomputeChannel(environment: Readonly<Record<string,
 		identity: scope.identity,
 		readOnlyDirectories: [...new Set(scope.runtimes.flatMap((runtime) => runtime.readOnlyDirectories))],
 		environment: (base: Readonly<Record<string, string | undefined>>) => adapterEnvironment(scope, base),
+		retain(): () => void {
+			scope.retained++;
+			let released = false;
+			return () => {
+				if (released) return;
+				released = true;
+				scope.retained--;
+				if (scope.retained === 0 && scope.releasePending) scope.owner.releaseDeferredScope(token!);
+			};
+		},
 		async validate() {
 			if (
 				channels.get(token!) !== scope ||
@@ -378,16 +390,27 @@ export class SubcomputeService {
 			proofs: [],
 			general,
 			state: { kind: "proven", busy: 0 },
+			retained: 0,
 		};
 		this.tokens.add(token);
 		channels.set(token, scope);
 		activeOwner?.tokens.add(token);
 		return { PI_SUBCOMPUTE_SOCKET: socket, PI_SUBCOMPUTE_CONTEXT: token };
 	}
-	private releaseScope(token: string): void {
+	releaseDeferredScope(token: string): void {
+		this.releaseScope(token, false);
+	}
+	private releaseScope(token: string, force = false): void {
 		const scope = this.scope(token);
+		if (!scope) {
+			this.tokens.delete(token);
+			return;
+		}
+		if (!force && scope.retained > 0) {
+			scope.releasePending = true;
+			return;
+		}
 		this.tokens.delete(token);
-		if (!scope) return;
 		channels.delete(token);
 		scope.state = { kind: "closed" };
 		clearTimeout(scope.timer);
@@ -812,7 +835,7 @@ export class SubcomputeService {
 	}
 	dispose(): Promise<void> {
 		return this.lifetime.close(async () => {
-			for (const token of [...this.tokens]) this.releaseScope(token);
+			for (const token of [...this.tokens]) this.releaseScope(token, true);
 			for (const [socket, controller] of this.clients) {
 				controller.abort(new Error("subcompute_service_closed"));
 				socket.destroy();

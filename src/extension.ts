@@ -547,6 +547,10 @@ async function installController(
 	const refreshExecutionDiagnostics = (refresh = false): Promise<void> =>
 		lifecycle.admit(async () => {
 			if (refresh) await resetSearch();
+			if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback) {
+				processBackend.prewarm();
+				workspaceSandbox.prewarm(context.cwd);
+			}
 			const preparations = [
 				closedSearchEnabled() ? prepareSearch() : undefined,
 				Promise.resolve().then(() => host.executionWorldDiagnostics(refresh)),

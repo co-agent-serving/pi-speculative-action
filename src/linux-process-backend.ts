@@ -183,7 +183,7 @@ import {
 } from "./provenance-certificate.ts";
 import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
-import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
 import type { ExecutionObservation, TracedWrite, TraceTail } from "./execution-observer.ts";
 import {
@@ -515,6 +515,7 @@ interface NativeObservation {
 	readonly heldClock: ActorHeldClock;
 	readonly metrics: MutableLinuxProcessReuseMetrics;
 	wholeCommand?: WholeCommandObservation;
+	onWholeCommand?: (wholeCommand: WholeCommandObservation) => void;
 	claims?: Int32Array;
 	effects?: Pick<WorkspaceSandboxService, "commitDelta">;
 }
@@ -576,6 +577,13 @@ export class LinuxProcessReuseBackend {
 			computations: [] as TimelineDependency[],
 			heldClock: new ActorHeldClock(),
 			metrics: emptyWorldReuseMetrics(),
+			onWholeCommand: (wholeCommand) => {
+				try {
+					observe([], [], wholeCommand);
+				} catch {
+					/* Deferred learning cannot affect native execution. */
+				}
+			},
 		};
 		try {
 			return await this.observations.run(observation, execute);
@@ -605,6 +613,8 @@ export class LinuxProcessReuseBackend {
 	};
 	private nativeRetirement?: Promise<void>;
 	private readonly handoffs: ProcessHandoffRegistry<NativeProcessInvocation>;
+	private readonly actorPublications = new PendingTasks();
+	private readonly actorPublicationController = new AbortController();
 	private readonly unadoptableWeakKeys: BoundedRecencyMap<string, string>;
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
@@ -767,6 +777,10 @@ export class LinuxProcessReuseBackend {
 	/** Actor-path counters, excluding child reuse performed inside speculative worlds. */
 	actorMetrics(): LinuxProcessReuseMetrics {
 		return Object.freeze({ ...this.actorCounters });
+	}
+	/** Wait for any off-critical-path Actor provenance publications to settle. */
+	async flushActorPublications(signal?: AbortSignal): Promise<void> {
+		await waitForCompletion(this.actorPublications.drain(), signal);
 	}
 	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
 	bindingWorkspace(binding: ProcessExecutionBinding): string {
@@ -982,6 +996,7 @@ export class LinuxProcessReuseBackend {
 				)
 					return execute(request);
 				this.add(undefined, "wholeCommandRequests");
+				await this.flushActorPublications(request.signal);
 				return withRetainedFilesystemReadView(async () => {
 					let reusableTopLevel:
 						| { readonly prototype: ExecPrototype; readonly scheduling: ProcessSchedulingContext }
@@ -1053,10 +1068,16 @@ export class LinuxProcessReuseBackend {
 		if (!invocation) return;
 		return withRetainedFilesystemReadView(async () => {
 		const channel = controlledSubcomputeChannel(request.environment);
+		const nativeObs = this.observations.getStore();
+		const learning = Boolean(nativeObs?.learn);
+		const publishSignal = AbortSignal.any([this.store.signal, this.actorPublicationController.signal]);
 		let recording: ReturnType<ReadyBackend["collector"]["open"]> | undefined;
 		let proof: ReturnType<typeof executionDomainProof> | undefined;
+		let trace: TraceTail | undefined;
+		let files: ResourceObjectInputs | undefined;
 		let output: SpawnOutcome | undefined;
 		let started = false;
+		let handedOff = false;
 		let actorDepCache: ActorDependencyCaptureCache | undefined;
 		const actorWorkspaceFiles = new Map<string, BorrowedFileDigest>();
 		const withActorReadView = async <T>(
@@ -1072,16 +1093,15 @@ export class LinuxProcessReuseBackend {
 				}
 				return work(view, actorDepCache);
 			});
-		await using files = this.fileInputs(
+		files = this.fileInputs(
 			options.sourceRoot,
-			request.signal ?? this.store.signal,
+			publishSignal,
 			this.observations.getStore()?.inputs,
 		);
 		try {
 			assertInvocationMatches(invocation, request);
 			const ready = await this.resolveReady();
 			const canAdopt = canReplayObservedProcess();
-			const learning = !!this.observations.getStore()?.learn;
 			const projection = new ExecutionPathProjection({
 				sourceRoot: options.sourceRoot,
 				workspaceRoot: options.sourceRoot,
@@ -1097,18 +1117,19 @@ export class LinuxProcessReuseBackend {
 			proof = executionDomainProof(ready.collector, options.sourceRoot);
 			if (proof.reason) throw new Error(proof.reason);
 			recording = ready.collector.open();
-			await using trace = traceTail(executionRecords(recording.trace()), request.cwd);
+			trace = traceTail(executionRecords(recording.trace()), request.cwd);
 			const command = recording.launch([invocation.shell, ...shellArguments(invocation, request.command)]);
 			const began = performance.now();
 			let outputEndpoints: readonly [string, string] | undefined;
 			const replayed = new Set<number>();
-			let finalTraceSource: typeof trace = trace;
+			let finalTraceSource: TraceTail = trace;
 			const mayIntercept =
 				canAdopt ||
 				learning ||
 				this.hasReusableWork ||
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			let ended = began;
+			const maxRecordedChildren = speculativeConfig().processReuse.learnedLaunches;
 			const recordedChildren: Array<{
 				readonly pid: number;
 				readonly prototype: ExecPrototype | (() => Promise<ExecPrototype | undefined>);
@@ -1157,7 +1178,12 @@ export class LinuxProcessReuseBackend {
 									return { kind: "continue" };
 								}
 							}
-							const decision = await this.decideHeldExec(held, held.scope, record, channel?.identity);
+							const decision = await this.decideHeldExec(
+								held,
+								held.scope,
+								recordedChildren.length < maxRecordedChildren ? record : undefined,
+								channel?.identity,
+							);
 							if (decision.kind !== "replay") return decision;
 							return {
 								...decision,
@@ -1197,9 +1223,11 @@ export class LinuxProcessReuseBackend {
 				});
 				ended = performance.now();
 			}
+			const activeTrace = trace;
+			const finishObservation = async () => {
 			const platformFingerprint = prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
-			const snapshotTrace = (recordedChildren.length || canAdopt) && !request.signal?.aborted ? await trace.read() : undefined;
-			if (snapshotTrace) finalTraceSource = { ...trace, read: () => Promise.resolve(snapshotTrace) };
+			const snapshotTrace = (recordedChildren.length || canAdopt) && !publishSignal.aborted ? await activeTrace.read() : undefined;
+			if (snapshotTrace) finalTraceSource = { ...activeTrace, read: () => Promise.resolve(snapshotTrace) };
 			const readsWorkspace = (obs: ExecutionObservation) =>
 				Boolean(files) && obs.paths.some((input) => input.role !== "metadata" && !input.lookupFailure && pathContains(options.sourceRoot, input.path));
 			const verifyEphemeralPaths = async (
@@ -1256,7 +1284,7 @@ export class LinuxProcessReuseBackend {
 					return channel && obs.controlledSocketUsed ? channel.observe(obs) : obs;
 				})();
 				const preparedCertificates: PreparedActorProcess[] = [];
-				if (snapshotTrace && recordedChildren.length && !request.signal?.aborted) {
+				if (snapshotTrace && recordedChildren.length && !publishSignal.aborted) {
 					const subtreeUnpublishable = (
 						rootPid: number,
 						start: number,
@@ -1283,7 +1311,7 @@ export class LinuxProcessReuseBackend {
 						}
 						return undefined;
 					};
-					const maxChildren = speculativeConfig().processReuse.learnedLaunches;
+					const maxChildren = maxRecordedChildren;
 					const publishCandidates =
 						recordedChildren.length > maxChildren
 							? [...recordedChildren]
@@ -1293,7 +1321,7 @@ export class LinuxProcessReuseBackend {
 					const preparedChildren = await mapFilesystem(
 						publishCandidates,
 						async (entry): Promise<PreparedActorProcess | undefined> => {
-							if (request.signal?.aborted) return undefined;
+							if (publishSignal.aborted) return undefined;
 							try {
 								const events = snapshotTrace.journal(entry.pid);
 								const endpoints = entry.image.context.outputEndpoints;
@@ -1352,21 +1380,24 @@ export class LinuxProcessReuseBackend {
 								return await this.prepareActorProcess(
 									child, observed, { kind: "code", code: terminal.result >> 8 },
 									new TimelineInterval(entry.clock.startedAt, entry.clock.completedAt),
-									proof!, request.signal, childFiles, false, view, cache, childEphemeral,
+									proof!, publishSignal, childFiles, false, view, cache, childEphemeral,
 								);
 							} catch (error) {
 								this.setError(undefined, `actor_child:${errorMessage(error)}`);
 								return undefined;
 							}
 						},
-						request.signal,
+						publishSignal,
 					);
 					for (const item of preparedChildren) if (item) preparedCertificates.push(item);
 				}
 				const observation = await wholeObservationPromise;
-				const nativeObs = this.observations.getStore();
-				if (nativeObs && !nativeObs.closed && nativeObs.learn) {
-					nativeObs.wholeCommand = summarizeWholeCommand(options.sourceRoot, observation, ended - began);
+				if (nativeObs?.learn) {
+					const summary = summarizeWholeCommand(options.sourceRoot, observation, ended - began);
+					if (summary) {
+						if (!nativeObs.closed) nativeObs.wholeCommand = summary;
+						else nativeObs.onWholeCommand?.(summary);
+					}
 				}
 				const willAttemptPublish =
 					canAdopt && Boolean(prototype) && output!.captureComplete !== false && !observation.pids?.some((pid) => replayed.has(pid));
@@ -1380,7 +1411,7 @@ export class LinuxProcessReuseBackend {
 				if (willAttemptPublish) {
 					const preparedWhole = await this.prepareActorProcess(
 						prototype!, observation, exitOutcome(output!), new TimelineInterval(began, ended),
-						proof!, request.signal, workspaceFiles, true, view, cache, wholeEphemeral,
+						proof!, publishSignal, workspaceFiles, true, view, cache, wholeEphemeral,
 					);
 					if (preparedWhole) preparedCertificates.push(preparedWhole);
 				}
@@ -1422,13 +1453,42 @@ export class LinuxProcessReuseBackend {
 			} else {
 				await commitView();
 			}
+			};
+			if (output && !request.signal?.aborted && !this.disposal) {
+				handedOff = true;
+				const releaseChannel = channel?.retain();
+				const ownedProof = proof;
+				const ownedRecording = recording;
+				const ownedTrace = trace;
+				const ownedFiles = files;
+				void this.actorPublications.track(
+					withRetainedFilesystemReadView(() => finishObservation())
+						.catch((error) => {
+							this.setError(undefined, `actor_observation:${errorMessage(error)}`);
+						})
+						.finally(async () => {
+							actorDepCache = undefined;
+							releaseChannel?.();
+							ownedProof?.close();
+							ownedRecording?.close();
+							await Promise.resolve(ownedTrace?.[Symbol.asyncDispose]()).catch(() => undefined);
+							await Promise.resolve(ownedFiles?.[Symbol.asyncDispose]()).catch(() => undefined);
+						}),
+				);
+			} else {
+				await finishObservation();
+			}
 		} catch (error) {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
 			if (started && !output) throw error;
 		} finally {
-			actorDepCache = undefined;
-			proof?.close();
-			recording?.close();
+			if (!handedOff) {
+				actorDepCache = undefined;
+				proof?.close();
+				recording?.close();
+				await Promise.resolve(trace?.[Symbol.asyncDispose]()).catch(() => undefined);
+				await Promise.resolve(files?.[Symbol.asyncDispose]()).catch(() => undefined);
+			}
 		}
 		return output ? { exitCode: output.code } : undefined;
 		});
@@ -2060,10 +2120,13 @@ export class LinuxProcessReuseBackend {
 	}
 	dispose(): Promise<void> {
 		return (this.disposal ??= Promise.resolve().then(() => {
+			this.actorPublicationController.abort();
 			const handoffs = this.handoffs.dispose();
-			return this.resetNativeObservation().finally(() =>
-				Promise.all([this.replayWorkspace.dispose(), this.store.dispose(), handoffs]),
-			);
+			return this.resetNativeObservation()
+				.finally(() => this.actorPublications.drain())
+				.finally(() =>
+					Promise.all([this.replayWorkspace.dispose(), this.store.dispose(), handoffs]),
+				);
 		}));
 	}
 	private async resolveReady(): Promise<ReadyBackend> {
@@ -2595,6 +2658,22 @@ export class LinuxProcessReuseBackend {
 										} catch {
 											/* Missing or unreadable external path is verified at seal time. */
 										}
+									}
+								}
+								for (const rawChanged of snap.metadataChangedPaths ?? []) {
+									const target = path.posix.resolve(rawChanged);
+									if (
+										classifyObservedSpecialPath(target) ||
+										pathContains(session.sourceRoot, target) ||
+										pathContains(session.workspace.sandboxRoot, target) ||
+										pathContains(session.processRoot, target)
+									)
+										continue;
+									try {
+										lstatSync(target, { bigint: true });
+										return `metadata_changed:${target}`;
+									} catch {
+										/* Vanished private object or unreadable path is verified at seal time. */
 									}
 								}
 								return undefined;

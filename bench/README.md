@@ -4,9 +4,7 @@
 
 ```sh
 npm run build
-node bench/pattern-workflows.mjs
-node bench/portable-kernel.mjs
-node bench/grep-captured-qualification.mjs
+npm test
 ```
 
 在合格的 Linux 执行域中可运行 `npm run bench:exec-boundary` 与 `npm run bench:overlay-probe`。从 Windows 验证原生 Linux checkout 的入口及环境参数见 [WSL 脚本](../scripts/wsl-verify.sh)。
@@ -21,12 +19,7 @@ npm run bench:suite -- --suite swe_smoke --max-turns 32 --timeout-ms 360000 --la
 
 先在准备好的 checkout 安装任务依赖，再把其上一级目录传给 `--prepared-run`。模型请求会产生 API 费用。默认 DeepSeek 使用 `DEEPSEEK_API_KEY`。自建端点可传 `--models-file`、`--actor provider/id`、`--drafter provider/id`，通过 `--api-key-stdin` 提供同一供应方的密钥。[选项](run.ts) · [任务套件](suite.json)
 
-`--pattern-aware --pattern-state <目录>` 加载已学模式。可先从早于评估的会话生成留出被测仓库的训练集，再使用输出目录运行模型任务。
-
-```sh
-node --import tsx bench/pattern-trace-replay.mjs --seed-for <被测仓库> --state-dir <新目录> <历史会话.session.jsonl...>
-node --import tsx bench/pattern-trace-replay.mjs <不同仓库的会话.session.jsonl...>
-```
+`--pattern-aware --pattern-state <目录>` 加载已学模式。
 
 ## 查看结果
 

@@ -685,6 +685,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
+	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
@@ -749,6 +750,9 @@ export function traceTail(
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
+	const writtenPaths = new Set<string>();
+	const liveStats = new Map<string, Sha256Digest>();
+	const metadataChangedPaths = new Set<string>();
 	let targetStarted = Boolean(options.execution || options.launchPath);
 	let offset = 0;
 	let closed = false;
@@ -832,6 +836,13 @@ export function traceTail(
 				opened: isOpen(record.name) || record.name === "mmap",
 				...(record.name === "mmap" ? { mapped: true } : {}),
 			});
+			for (const target of record.paths ?? []) {
+				const dir = path.posix.dirname(target);
+				writtenPaths.add(target);
+				writtenPaths.add(dir);
+				metadataChangedPaths.delete(target);
+				metadataChangedPaths.delete(dir);
+			}
 		}
 		// `exec_projection_unproven` marks rewritten AT_EXECFN on execve; all writes remain fully traced.
 		unsafe ||=
@@ -848,6 +859,16 @@ export function traceTail(
 				(record.name === "connect" && record.addressFamily !== undefined && record.addressFamily !== 1)
 			)
 				blockingTaints.add("network");
+			if (ok && isStat(record.name) && record.stat && record.paths?.length === 1) {
+				const target = record.paths[0]!;
+				if (!writtenPaths.has(target)) {
+					const follow = record.name !== "lstat" && !(Number(record.args[record.name === "statx" ? 2 : 3] ?? 0n) & 0x100);
+					const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
+					const prev = liveStats.get(statKey);
+					if (prev !== undefined && prev !== record.stat.digest) metadataChangedPaths.add(target);
+					liveStats.set(statKey, record.stat.digest);
+				}
+			}
 		}
 	}
 	async function advance() {
@@ -907,6 +928,7 @@ export function traceTail(
 		writes,
 		seen,
 		blockingTaints,
+		metadataChangedPaths,
 		get unsafe() {
 			return (
 				unsafe ||

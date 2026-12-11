@@ -572,9 +572,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private borrow(exclude?: Entry<Output>) {
 		const leases = new Set<Entry<Output>>();
 		const session = this;
+		let released = false;
 		return {
 			lookup: function* (path?: string): Iterable<object> {
-				if (!session.limits().maxEntries) return;
+				if (released || !session.limits().maxEntries) return;
 				for (const entry of [...session.pool.lookupInputs(path ? [path] : undefined), ...session.running]) {
 					if (entry === exclude || entry.parent || entry.route.reuse !== "shared_result") continue;
 					const source = candidateBranch(entry)?.inputSource ?? entry.inputSource;
@@ -588,6 +589,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				yield* session.captures;
 			},
 			release: () => {
+				released = true;
 				for (const entry of leases) {
 					entry.pins--;
 					this.releaseUnreferenced(entry);

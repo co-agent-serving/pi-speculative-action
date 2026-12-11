@@ -79,6 +79,7 @@ linux.each([
 	for (let i = 0; i < 2; i++) expect(await b.run("cat input; printf :done")).toBe("original:done");
 	expect(await b.run("printf x >> marker; cat input")).toBe("original");
 	expect(await readFile(path.join(b.fixture.workspace, "marker"), "utf8")).toBe("x");
+	await b.fixture.backend.flushActorPublications();
 	expect(b.fixture.backend.actorMetrics()).toMatchObject({
 		hits: 0, wholeCommandHits: 0, published: 0, wholeCommandPublished: 0,
 		lastError: expect.stringContaining(diagnostic!),
@@ -334,6 +335,7 @@ test.skipIf(process.platform !== "linux")("native Actor children feed later Bash
 	await host.start();
 	const run = (command: string) => host.execute("bash", { command }).then(textOutput);
 	expect(await run("cat source.txt; printf A")).toBe("one\nA");
+	await fixture.backend.flushActorPublications();
 	const first = fixture.backend.actorMetrics();
 	expect(first.published, first.lastError).toBeGreaterThan(0);
 	expect(await run("cat source.txt; printf B")).toBe("one\nB");
@@ -377,6 +379,7 @@ linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and
 		return output;
 	};
 	expect(await run("cat source.txt 2>/dev/null")).toBe("hello\n");
+	await fixture.backend.flushActorPublications();
 	const afterWholeNull = fixture.backend.actorMetrics();
 	expect(afterWholeNull.wholeCommandPublished, afterWholeNull.lastError).toBeGreaterThan(0);
 	expect(await run("cat source.txt 2>/dev/null")).toBe("hello\n");
@@ -385,6 +388,7 @@ linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and
 	expect(await expectChild("/usr/bin/env ./emit 2>/dev/null; printf B", "/usr/bin/env")).toBe("hello\nB");
 	const beforeSubtree = fixture.backend.actorMetrics();
 	expect((await run("./script-shell check.sh; printf A")).replace(/\s+/g, "")).toBe("6A");
+	await fixture.backend.flushActorPublications();
 	expect(fixture.backend.actorMetrics().published).toBeGreaterThan(beforeSubtree.published);
 	expect((await expectChild("./script-shell check.sh; printf B", "/bin/sh")).replace(/\s+/g, "")).toBe("6B");
 	await fixture.write("source.txt", "updated-text\n");
@@ -393,6 +397,7 @@ linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and
 	expect(fixture.backend.actorMetrics().hits).toBe(afterMutate.hits);
 	const beforeMerged = fixture.backend.actorMetrics();
 	expect(await run("sh -c 'printf out; printf err >&2' 2>&1; printf A")).toBe("outerrA");
+	await fixture.backend.flushActorPublications();
 	const afterMergedPublish = fixture.backend.actorMetrics();
 	expect(afterMergedPublish.published, afterMergedPublish.lastError).toBeGreaterThan(beforeMerged.published);
 	expect(await run("sh -c 'printf out; printf err >&2' 2>&1; printf B")).toBe("outerrB");
@@ -405,6 +410,7 @@ linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and
 	expect(await expectChild("./emit 2>&1; printf S3", path.join(fixture.workspace, "emit"))).toBe("hello\nS3");
 	await fixture.read("source.txt");
 	expect(await run("python3 -B -c 'print(open(\"source.txt\").read(), end=\"\")'; printf A")).toBe("updated-text\nA");
+	await fixture.backend.flushActorPublications();
 	const afterPythonPublish = fixture.backend.actorMetrics();
 	expect(await run("python3 -B -c 'print(open(\"source.txt\").read(), end=\"\")'; printf B")).toBe("updated-text\nB");
 	expect(fixture.backend.actorMetrics().hits, fixture.backend.actorMetrics().lastError).toBeGreaterThan(afterPythonPublish.hits);
@@ -461,6 +467,7 @@ linux("a Bash write preserves independent file inputs for other tools", { timeou
 	await fixture.prepare();
 	await host.start();
 	expect(textOutput(await host.execute("bash", { command: "cat header.h; printf created > generated" }))).toBe("original\n");
+	await fixture.backend.flushActorPublications();
 	expect(fixture.backend.actorMetrics().wholeCommandPublished).toBe(0);
 	const target = path.join(fixture.workspace, "header.h");
 	const inputs: string[] = [];
@@ -473,12 +480,14 @@ linux("a Bash write preserves independent file inputs for other tools", { timeou
 	expect(first.fileInputsPublished).toBeGreaterThan(0);
 	await expect.poll(async () => settledFilesystemStat(await stat(target, { bigint: true }), Date.now(), target), { timeout: 10000 }).toBe(true);
 	expect(textOutput(await host.execute("bash", { command: "printf next-; cat header.h" }))).toBe("next-original\n");
+	await fixture.backend.flushActorPublications();
 	expect(fixture.backend.actorMetrics().fileInputHits).toBeGreaterThan(first.fileInputHits);
 	expect(fixture.backend.actorMetrics().hits).toBe(0);
 	await host.preview("read", { path: "from-tool.h" });
 	await host.ready();
 	const before = fixture.backend.actorMetrics().fileInputHits;
 	expect(textOutput(await host.execute("bash", { command: "cat from-tool.h" }))).toBe("previewed\n");
+	await fixture.backend.flushActorPublications();
 	expect(fixture.backend.actorMetrics().fileInputHits).toBeGreaterThan(before);
 	const previous = fixture.backend.metrics().fileInputHits;
 	await host.preview("bash", { command: "cat from-tool.h; printf speculative" });
@@ -526,6 +535,7 @@ linux.for([false, true])("public Actor persists and replays provenance (exact en
 		const command = exposeToControlledProcesses ? "./subcompute-process" : "cat input.txt";
 		expect(textOutput(await host.execute("bash", { command }))).toBe("first\n");
 		expect(textOutput(await host.execute("bash", { command }))).toBe("first\n");
+		await host.backend.flushActorPublications();
 		expect(host.backend.actorMetrics().wholeCommandPublished, host.backend.actorMetrics().lastError).toBeGreaterThan(0);
 		const database = new DatabaseSync(path.join(storeRoot, "metadata.sqlite"), { readOnly: true });
 		try {
@@ -655,6 +665,7 @@ linux("replays adjacent stdout writes with a one-event budget", async () => {
 	await b.fixture.prepare();
 	await b.host.start();
 	expect(await b.run("./emit-pair")).toBe("AB");
+	await b.fixture.backend.flushActorPublications();
 	const first = b.fixture.backend.actorMetrics();
 	expect(first.wholeCommandPublished, first.lastError).toBeGreaterThan(0);
 	expect(await b.run("./emit-pair")).toBe("AB");
@@ -674,6 +685,7 @@ linux("replays output status flag changes onto the caller shared OFD across pipe
 	await b.host.start();
 	const probe = `sh -c './set-nb; python3 -c "import fcntl, os; print(\\\"NB=\\\" + str(bool(fcntl.fcntl(1, fcntl.F_GETFL) & os.O_NONBLOCK)))"'`;
 	expect(await b.run(`${probe} | head -3`)).toBe("line1\nline2\nNB=True\n");
+	await b.fixture.backend.flushActorPublications();
 	const first = b.fixture.backend.actorMetrics();
 	expect(first.published, first.lastError).toBeGreaterThan(0);
 	expect(await b.run(`${probe} | tail -2`)).toBe("line2\nNB=True\n");
@@ -700,13 +712,16 @@ linux("replays Actor subtrees whose only writes are exclusively created and remo
 		'print("L1\\nL2")' +
 		"'";
 	expect(await b.run(`${ephemeralScript} | head -1`)).toBe("L1\n");
+	await b.fixture.backend.flushActorPublications();
 	const afterFirst = b.fixture.backend.actorMetrics();
 	expect(afterFirst.published, afterFirst.lastError).toBeGreaterThan(0);
 	expect(await b.run(`${ephemeralScript} | tail -1`)).toBe("L2\n");
 	expect(b.fixture.backend.actorMetrics().hits, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(afterFirst.hits);
 	// Soundness: a surviving write or a non-exclusive write to an existing file must not publish.
+	await b.fixture.backend.flushActorPublications();
 	const beforeUnsafe = b.fixture.backend.actorMetrics();
 	expect(await b.run(`python3 -B -c 'open("survive.tmp", "w").write("x"); print("S")' | head -1`)).toBe("S\n");
 	expect(await b.run(`python3 -B -c 'import os; open("preexisting.tmp", "w").write("y"); os.unlink("preexisting.tmp"); print("D")' | head -1`)).toBe("D\n");
+	await b.fixture.backend.flushActorPublications();
 	expect(b.fixture.backend.actorMetrics().published).toBe(beforeUnsafe.published);
 });

@@ -145,6 +145,7 @@ async function verifyActorDenial(fault: ExecutionObservation, reason: string) {
 		await host.start();
 		for (let iteration = 0; iteration < 2; iteration++)
 			expect(textOutput(await host.execute("bash", { command: "printf native" }))).toBe("native");
+		await fixture.backend.flushActorPublications();
 		expect(fixture.backend.actorMetrics()).toMatchObject({
 			wholeCommandPublished: 0, wholeCommandHits: 0, lastError: expect.stringContaining(reason),
 		});

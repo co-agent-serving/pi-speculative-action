@@ -61,6 +61,8 @@ interface PendingFork {
 	reasoning: string;
 	outputChunks: number;
 	lastProbedChunks: number;
+	lastProbedContentLength: number;
+	lastProbedReasoningLength: number;
 	phase: "unbound" | "ready" | "probing" | "settled";
 	attempts: number;
 	stopped: boolean;
@@ -156,6 +158,8 @@ export class ActorForkPlanSource {
 			reasoning: "",
 			outputChunks: 0,
 			lastProbedChunks: 0,
+			lastProbedContentLength: 0,
+			lastProbedReasoningLength: 0,
 			phase: "unbound",
 			attempts: 0,
 			stopped: false,
@@ -174,10 +178,6 @@ export class ActorForkPlanSource {
 		else pending.reasoning += event.delta;
 		pending.generatedText += event.delta;
 		pending.outputChunks++;
-		// Wait for the first structural line boundary in thinking so Probe #1 conditions on an actual reasoning step
-		// rather than firing blindly on token 1 (already covered at t=0 by the KV-shared Drafter).
-		if (pending.attempts === 0 && event.type === "thinking_delta" && !pending.reasoning.includes("\n"))
-			return undefined;
 		return this.claimProbe(pending);
 	}
 	finishProbe(turnID: string): boolean {
@@ -199,9 +199,17 @@ export class ActorForkPlanSource {
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
 		if (pending.phase !== "ready" || pending.stopped || pending.outputChunks <= pending.lastProbedChunks)
 			return undefined;
+		// Probe only on new text or a completed reasoning line so retries never fire mid-sentence.
+		if (
+			pending.content.length <= pending.lastProbedContentLength &&
+			pending.reasoning.indexOf("\n", pending.lastProbedReasoningLength) < 0
+		)
+			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
 		pending.lastProbedChunks = pending.outputChunks;
+		pending.lastProbedContentLength = pending.content.length;
+		pending.lastProbedReasoningLength = pending.reasoning.length;
 		pending.attempts++;
 		return {
 			attempt: pending.attempts,

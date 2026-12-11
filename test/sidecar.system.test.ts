@@ -216,10 +216,10 @@ test("retries 422 on next delta, reuses cached context, and stops cleanly on 409
 		emit("plan\n");
 		await expect.poll(() => calls).toBe(1);
 		await expect.poll(() => coordinator.snapshot().failures).toBe(1);
-		emit(" step1");
+		emit(" step1\n");
 		await host.ready(["confident.txt"], "self-speculation");
 		expect(forkBodies[1]?.context).toEqual({});
-		emit(" step2");
+		emit(" step2\n");
 		await expect.poll(() => calls).toBe(3);
 		expect(await host.execute("read", { path: "confident.txt" })).toMatchObject({ content: [{ type: "text", text: "confident-ok" }] });
 		expect(coordinator.snapshot().failures).toBe(1); // 422 counted, 409 did not count as failure
