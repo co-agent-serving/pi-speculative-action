@@ -194,9 +194,6 @@ export function createPatternPlanSource({
 						group,
 						id,
 						source: "pattern_aware",
-						onIssued: () => {
-							for (const support of c.supportingPatternIDs) store.issued(support);
-						},
 						onFeedback: (settlement, served) => {
 							for (const support of c.supportingPatternIDs) store.settled(support, settlement, served);
 						},
@@ -255,7 +252,7 @@ export function createPatternPlanSource({
 		async peers(turn, source, calls: readonly CompletedCall[]) {
 			const policy = sourceSettings(turn.settings);
 			if (
-				source !== "actor_preview" ||
+				(source !== "actor_preview" && source !== "self-speculation") ||
 				!policy.enabled ||
 				!policy.multiStepEnabled ||
 				!turn.settings.enabled ||

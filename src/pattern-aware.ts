@@ -19,7 +19,19 @@ import {
 	stableStringify,
 	stableValueHash,
 } from "./primitives.ts";
-import { type PredictionSettlement } from "./settlement.ts";
+import type { PredictionSettlement } from "./settlement.ts";
+
+const PATTERN_POLICY = Object.freeze({
+	workspaceHashStart: 7,
+	workspaceHashEnd: 39,
+	ruleIdHashEnd: 23,
+	analyzerHashEnd: 19,
+	historySlack: 4,
+	minExactOccurrences: 2,
+	priorHits: 1,
+	priorSamples: 2,
+	stateVersion: 2 as const,
+});
 
 const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settingsParser(
 	DEFAULT_SPECULATIVE_CONFIG.pattern,
@@ -28,12 +40,7 @@ const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settings
 
 export type PatternAwareSettings = Readonly<typeof patternAwareDefaults>;
 export const PATTERN_AWARE_DEFAULTS: PatternAwareSettings = patternAwareDefaults;
-
-export type OutputLocation = {
-	readonly path: string;
-	readonly line: number;
-};
-
+export type OutputLocation = { readonly path: string; readonly line: number };
 export type PatternAwareEventInput = {
 	readonly patternIdentity?: string;
 	readonly sessionID: string;
@@ -50,33 +57,20 @@ export type PatternAwareEventInput = {
 	readonly schemaHash?: string;
 	readonly learnTarget?: boolean;
 };
-
 export type PatternAwareActionSemantics = {
 	readonly namespace: string;
-	readonly actionKey: (
-		tool: string,
-		input: Readonly<Record<string, unknown>>,
-		schemaHash?: string,
-	) => ActionKey | undefined;
+	readonly actionKey: (tool: string, input: Readonly<Record<string, unknown>>, schemaHash?: string) => ActionKey | undefined;
 	readonly coversInputs?: (speculative: ActionKey, actor: ActionKey) => boolean;
 	readonly exists?: (target: string) => boolean;
 	readonly normalizePath?: (target: string) => string;
 	readonly isMutation?: (tool: string) => boolean;
 };
-
-export type PatternAwareEvent = PatternAwareEventInput & {
-	readonly sequence: number;
-	readonly batchID?: string;
-	readonly batchIndex?: number;
-	readonly batchSize?: number;
-};
-
+export type PatternAwareEvent = PatternAwareEventInput & { readonly sequence: number };
 export type PatternAwareContinuation = {
 	readonly history: ReadonlyArray<PatternAwareEvent>;
 	readonly visitedPatternIDs: ReadonlyArray<string>;
 	readonly baseHorizon?: number;
 };
-
 export type PatternAwareCandidate = {
 	readonly type: "tool_call";
 	readonly source: "pattern_aware";
@@ -92,16 +86,8 @@ export type PatternAwareCandidate = {
 	readonly continuation: PatternAwareContinuation;
 	readonly depth: number;
 };
-
-export type PatternAwareObservation = Pick<
-	PatternAwareEventInput,
-	"output" | "outputPaths" | "outputLocations" | "errorClass"
->;
-
-export type PatternAwareStoreLease = {
-	readonly store: PatternAwareStore;
-	readonly release: () => Promise<void>;
-};
+export type PatternAwareObservation = Pick<PatternAwareEventInput, "output" | "outputPaths" | "outputLocations" | "errorClass">;
+export type PatternAwareStoreLease = { readonly store: PatternAwareStore; readonly release: () => Promise<void> };
 
 export function patternAwareActionSemantics(
 	registry: ActionSemanticsRegistry,
@@ -110,13 +96,9 @@ export function patternAwareActionSemantics(
 ): PatternAwareActionSemantics {
 	cwd = path.resolve(cwd);
 	return Object.freeze({
-		namespace: stableStringify([
-			cwd,
-			[...registry.toolNames()].sort().map((tool) => [tool, registry.definition(tool)!.epoch]),
-		]),
-		actionKey: (tool: string, input: Readonly<Record<string, unknown>>, schemaHash?: string) =>
-			registry.buildKey(tool, input, cwd, schemaHash),
-		coversInputs: (speculative: ActionKey, actor: ActionKey) => {
+		namespace: stableStringify([cwd, [...registry.toolNames()].sort().map((tool) => [tool, registry.definition(tool)!.epoch])]),
+		actionKey: (tool, input, schemaHash) => registry.buildKey(tool, input, cwd, schemaHash),
+		coversInputs: (speculative, actor) => {
 			if (
 				speculative.tool !== actor.tool ||
 				speculative.semanticsEpoch !== actor.semanticsEpoch ||
@@ -124,33 +106,27 @@ export function patternAwareActionSemantics(
 				speculative.executionFingerprint !== actor.executionFingerprint
 			)
 				return false;
-			const definition = registry.definition(speculative);
+			const def = registry.definition(speculative);
 			return (
-				definition?.effect === "observation" &&
-				(definition.resourceScope === "content" || definition.resourceScope === "entries") &&
+				def?.effect === "observation" &&
+				(def.resourceScope === "content" || def.resourceScope === "entries") &&
 				actor.resources.length > 0 &&
 				actor.resources.every((resource) => speculative.resources.includes(resource))
 			);
 		},
 		...(exists ? { exists } : {}),
-		normalizePath: (target: string) => normalizeResourcePath(target, cwd),
-		isMutation: (tool: string) => registry.definition(tool)?.effect === "workspace_mutation",
+		normalizePath: (target) => normalizeResourcePath(target, cwd),
+		isMutation: (tool) => registry.definition(tool)?.effect === "workspace_mutation",
 	});
 }
 
-export function patternAwareSettings(value: unknown): PatternAwareSettings {
-	return parsePatternSettings(asRecord(value), speculativeConfig().pattern);
-}
+export const patternAwareSettings = (value: unknown): PatternAwareSettings =>
+	parsePatternSettings(asRecord(value), speculativeConfig().pattern);
 
-export function patternAwareAnalyzerKey(settings: PatternAwareSettings): string {
-	return stableStringify({
-		maxContextLength: settings.maxContextLength,
-		maxFutureGap: settings.maxFutureGap,
-		maxPatterns: settings.maxPatterns,
-	});
-}
+export const patternAwareAnalyzerKey = ({ maxContextLength, maxFutureGap, maxPatterns }: PatternAwareSettings): string =>
+	stableStringify({ maxContextLength, maxFutureGap, maxPatterns });
 
-export function patternAwarePersistenceFile(workspace: string, stateDirectory?: string) {
+export function patternAwarePersistenceFile(workspace: string, stateDirectory?: string): string {
 	const root = stateDirectory
 		? path.resolve(stateDirectory)
 		: process.env.PI_STATE_DIR
@@ -158,57 +134,36 @@ export function patternAwarePersistenceFile(workspace: string, stateDirectory?: 
 			: process.platform === "win32"
 				? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "pi")
 				: path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "pi");
-	return path.join(root, "pattern-aware", `${sha256Digest(path.resolve(workspace)).slice(7, 39)}.json`);
+	const digest = sha256Digest(path.resolve(workspace)).slice(PATTERN_POLICY.workspaceHashStart, PATTERN_POLICY.workspaceHashEnd);
+	return path.join(root, "pattern-aware", `${digest}.json`);
 }
 
-function eventSignature(event: Pick<PatternAwareEventInput, "tool" | "patternIdentity" | "outcome" | "operation">): string {
-	return stableStringify({
-		t: event.patternIdentity ?? event.tool,
-		o: event.outcome,
-		...(event.operation ? { op: event.operation } : {}),
-	});
-}
+const eventSignature = (e: Pick<PatternAwareEventInput, "tool" | "patternIdentity" | "outcome" | "operation">): string =>
+	stableStringify({ t: e.patternIdentity ?? e.tool, o: e.outcome, ...(e.operation ? { op: e.operation } : {}) });
 
-function extractedPaths(event: PatternAwareEventInput): readonly string[] {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const p of event.outputPaths ?? []) {
-		if (!seen.has(p)) {
-			seen.add(p);
-			out.push(p);
-		}
-	}
-	for (const loc of event.outputLocations ?? []) {
-		if (!seen.has(loc.path)) {
-			seen.add(loc.path);
-			out.push(loc.path);
-		}
-	}
-	return out;
-}
+const extractedPaths = (event: PatternAwareEventInput): readonly string[] => [
+	...new Set([...(event.outputPaths ?? []), ...(event.outputLocations ?? []).map((loc) => loc.path)]),
+];
 
 type LearnedRule = {
 	readonly id: string;
 	readonly contextKey: string;
-	readonly contextLength: number;
 	readonly tool: string;
 	readonly patternIdentity?: string;
 	readonly schemaHash?: string;
 	readonly kind: "exact" | "output_path";
-	/** Relative index from end of matched context (0 = last event in context) for output_path rules. */
 	readonly pathSourceOffset?: number;
 	inputTemplate: Record<string, unknown>;
 	inputCoverage: boolean;
 	occurrences: number;
 	minGap: number;
 	maxGap: number;
-	issued: number;
 	hits: number;
 	misses: number;
 };
 
 type PersistedRuleState = {
-	readonly version: 2;
+	readonly version: typeof PATTERN_POLICY.stateVersion;
 	readonly contextTotals: readonly (readonly [string, number])[];
 	readonly rules: readonly LearnedRule[];
 };
@@ -234,9 +189,7 @@ export class PatternAwareStore {
 		this.settings = settings;
 		this.persistenceFile = persistenceFile;
 		this.actionSemantics = actionSemantics && { ...actionSemantics };
-		this.sessions = new BoundedRecencyMap(
-			Math.max(1, Math.min(settings.maxPatterns, speculativeConfig().prediction.sessions)),
-		);
+		this.sessions = new BoundedRecencyMap(Math.max(1, Math.min(settings.maxPatterns, speculativeConfig().prediction.sessions)));
 	}
 
 	get patternCount(): number {
@@ -249,24 +202,17 @@ export class PatternAwareStore {
 
 	private async loadWorkspace(): Promise<void> {
 		if (!this.persistenceFile) return;
-		const raw = await fs
-			.readFile(this.persistenceFile, "utf8")
-			.then((text) => JSON.parse(text) as PersistedRuleState)
-			.catch(() => undefined);
-		if (!raw || raw.version !== 2 || !Array.isArray(raw.rules) || !Array.isArray(raw.contextTotals)) return;
-		for (const [k, v] of raw.contextTotals)
-			if (typeof k === "string" && isSafeCount(v)) this.contextTotals.set(k, v);
-		for (const rule of raw.rules) {
-			if (!rule?.id || !rule.contextKey || !rule.tool) continue;
-			this.insertRule({ ...rule });
-		}
+		const raw = await fs.readFile(this.persistenceFile, "utf8").then((t) => JSON.parse(t) as PersistedRuleState).catch(() => undefined);
+		if (!raw || raw.version !== PATTERN_POLICY.stateVersion || !Array.isArray(raw.rules) || !Array.isArray(raw.contextTotals)) return;
+		for (const [k, v] of raw.contextTotals) if (typeof k === "string" && isSafeCount(v)) this.contextTotals.set(k, v);
+		for (const rule of raw.rules) if (rule?.id && rule.contextKey && rule.tool) this.insertRule({ ...rule });
 	}
 
 	async flush(): Promise<void> {
 		if (!this.dirty || !this.persistenceFile) return;
 		this.dirty = false;
 		const payload: PersistedRuleState = {
-			version: 2,
+			version: PATTERN_POLICY.stateVersion,
 			contextTotals: [...this.contextTotals.entries()],
 			rules: [...this.rules.values()],
 		};
@@ -282,44 +228,31 @@ export class PatternAwareStore {
 		if (!inputs.length) return;
 		const sessionID = inputs[0]!.sessionID;
 		const history = this.sessions.get(sessionID) ?? [];
-		const batchID = `b${++this.sequence}`;
 		const priorLen = history.length;
 		const maxLen = Math.max(1, this.settings.maxContextLength);
 		const maxGap = Math.max(0, this.settings.maxFutureGap);
-		const added: PatternAwareEvent[] = inputs.map((item, idx) => ({
-			...item,
-			sequence: ++this.sequence,
-			batchID,
-			batchIndex: idx,
-			batchSize: inputs.length,
-		}));
+		const added: PatternAwareEvent[] = inputs.map((item) => ({ ...item, sequence: ++this.sequence }));
 
-		// Record context totals once for the preceding suffix lengths.
 		for (let len = 1; len <= Math.min(maxLen, priorLen); len++) {
 			const ctxKey = this.contextKey(history.slice(priorLen - len, priorLen));
 			this.contextTotals.set(ctxKey, (this.contextTotals.get(ctxKey) ?? 0) + 1);
 		}
-
-		// Learn exact and output-path-bound transitions from prior history to each target in the batch.
-		// Deduplicate per target so a single observation never counts multiple times across gaps with identical context.
 		for (const target of added) {
 			if (target.learnTarget === false) continue;
-			const seenExact = new Set<string>();
-			const seenPath = new Set<string>();
+			const seen = new Set<string>();
 			for (let gap = 0; gap <= maxGap; gap++) {
 				const end = priorLen - gap;
 				if (end <= 0) break;
 				for (let len = 1; len <= Math.min(maxLen, end); len++) {
 					const ctx = history.slice(end - len, end);
 					const ctxKey = this.contextKey(ctx);
-					if (!this.learnOutputPath(ctx, ctxKey, len, gap, target, seenPath))
-						this.learnExact(ctxKey, len, gap, target, seenExact);
+					if (!this.learnOutputPath(ctx, ctxKey, gap, target, seen)) this.learnExact(ctxKey, gap, target, seen);
 				}
 			}
 		}
 
 		history.push(...added);
-		const keep = maxLen + maxGap + 4;
+		const keep = maxLen + maxGap + PATTERN_POLICY.historySlack;
 		if (history.length > keep) history.splice(0, history.length - keep);
 		this.sessions.set(sessionID, history);
 		this.dirty = true;
@@ -329,17 +262,10 @@ export class PatternAwareStore {
 		this.sessions.delete(sessionID);
 	}
 
-	issued(patternID: string): void {
-		const rule = this.rules.get(patternID);
-		if (rule) rule.issued++;
-	}
-
 	settled(patternID: string, settlement: PredictionSettlement, served?: boolean): void {
 		const rule = this.rules.get(patternID);
-		if (!rule) return;
-		if (settlement.observation !== "observed") return;
-		const hit = served === true || settlement.match.matched;
-		if (hit) rule.hits++;
+		if (!rule || settlement.observation !== "observed") return;
+		if (served === true || settlement.match.matched) rule.hits++;
 		else rule.misses++;
 		this.dirty = true;
 	}
@@ -351,8 +277,7 @@ export class PatternAwareStore {
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
 		const history = this.sessions.get(sessionID);
-		if (!history?.length) return [];
-		return this.predictFromHistory(history, [], 0, schemas, settings, identities);
+		return history?.length ? this.predictFromHistory(history, [], 0, schemas, settings, identities) : [];
 	}
 
 	predictAfterBatch(
@@ -360,18 +285,13 @@ export class PatternAwareStore {
 		events: readonly PatternAwareEventInput[],
 		schemas?: Readonly<Record<string, string>>,
 		settings: PatternAwareSettings = this.settings,
-		continuation?: {
-			readonly visitedPatternIDs?: ReadonlyArray<string>;
-			readonly baseHorizon?: number;
-		},
+		continuation?: { readonly visitedPatternIDs?: ReadonlyArray<string>; readonly baseHorizon?: number },
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
-		const prior = this.sessions.get(sessionID) ?? [];
-		const appended: PatternAwareEvent[] = events.map((e, i) => ({
-			...e,
-			sequence: this.sequence + i + 1,
-		}));
-		const history = [...prior, ...appended];
+		const history = [
+			...(this.sessions.get(sessionID) ?? []),
+			...events.map((e, i) => ({ ...e, sequence: this.sequence + i + 1 })),
+		];
 		return this.predictFromHistory(
 			history,
 			continuation?.visitedPatternIDs ?? [],
@@ -390,9 +310,8 @@ export class PatternAwareStore {
 		settings: PatternAwareSettings = this.settings,
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
-		const nextEvent: PatternAwareEvent = { ...event, sequence: this.sequence + 1 };
 		return this.predictFromHistory(
-			[...continuation.history, nextEvent],
+			[...continuation.history, { ...event, sequence: this.sequence + 1 }],
 			continuation.visitedPatternIDs,
 			(continuation.baseHorizon ?? 0) + 1,
 			schemas,
@@ -411,9 +330,9 @@ export class PatternAwareStore {
 			if (oldest) this.deleteRule(oldest);
 		}
 		this.rules.set(rule.id, rule);
-		let list = this.byContext.get(rule.contextKey);
-		if (!list) this.byContext.set(rule.contextKey, (list = []));
+		const list = this.byContext.get(rule.contextKey) ?? [];
 		if (!list.includes(rule)) list.push(rule);
+		this.byContext.set(rule.contextKey, list);
 	}
 
 	private deleteRule(id: string): void {
@@ -421,16 +340,19 @@ export class PatternAwareStore {
 		if (!existing) return;
 		this.rules.delete(id);
 		const list = this.byContext.get(existing.contextKey);
-		if (list) {
-			const idx = list.indexOf(existing);
-			if (idx >= 0) list.splice(idx, 1);
-			if (!list.length) this.byContext.delete(existing.contextKey);
-		}
+		if (!list) return;
+		const idx = list.indexOf(existing);
+		if (idx >= 0) list.splice(idx, 1);
+		if (!list.length) this.byContext.delete(existing.contextKey);
 	}
 
-	private learnExact(ctxKey: string, ctxLen: number, gap: number, target: PatternAwareEvent, seen: Set<string>): void {
-		const inputSig = stableValueHash(target.input);
-		const id = `exact:${sha256Digest(`${ctxKey}\0${target.patternIdentity ?? target.tool}\0${inputSig}`).slice(7, 23)}`;
+	private recordRule(
+		id: string,
+		gap: number,
+		seen: Set<string>,
+		create: () => LearnedRule,
+		update?: (existing: LearnedRule) => void,
+	): void {
 		if (seen.has(id)) return;
 		seen.add(id);
 		const existing = this.rules.get(id);
@@ -438,12 +360,17 @@ export class PatternAwareStore {
 			existing.occurrences++;
 			existing.minGap = Math.min(existing.minGap, gap);
 			existing.maxGap = Math.max(existing.maxGap, gap);
-			return;
+			update?.(existing);
+		} else {
+			this.insertRule(create());
 		}
-		this.insertRule({
+	}
+
+	private learnExact(ctxKey: string, gap: number, target: PatternAwareEvent, seen: Set<string>): void {
+		const id = `exact:${sha256Digest(`${ctxKey}\0${target.patternIdentity ?? target.tool}\0${stableValueHash(target.input)}`).slice(PATTERN_POLICY.workspaceHashStart, PATTERN_POLICY.ruleIdHashEnd)}`;
+		this.recordRule(id, gap, seen, () => ({
 			id,
 			contextKey: ctxKey,
-			contextLength: ctxLen,
 			tool: target.tool,
 			...(target.patternIdentity ? { patternIdentity: target.patternIdentity } : {}),
 			...(target.schemaHash ? { schemaHash: target.schemaHash } : {}),
@@ -453,82 +380,64 @@ export class PatternAwareStore {
 			occurrences: 1,
 			minGap: gap,
 			maxGap: gap,
-			issued: 0,
 			hits: 0,
 			misses: 0,
-		});
+		}));
 	}
 
 	private learnOutputPath(
 		ctx: readonly PatternAwareEvent[],
 		ctxKey: string,
-		ctxLen: number,
 		gap: number,
 		target: PatternAwareEvent,
 		seen: Set<string>,
 	): boolean {
-		const rawTargetPath = typeof target.input.path === "string" ? target.input.path : undefined;
-		if (!rawTargetPath) return false;
-		const targetPath = this.actionSemantics?.normalizePath?.(rawTargetPath) ?? slash(rawTargetPath);
-		let matchedOffset: number | undefined;
-		for (let offset = 0; offset < ctx.length; offset++) {
-			const source = ctx[ctx.length - 1 - offset]!;
-			if (extractedPaths(source).includes(targetPath)) {
-				matchedOffset = offset;
-				break;
-			}
-		}
-		if (matchedOffset === undefined) return false;
-		const id = `path:${sha256Digest(`${ctxKey}\0${target.patternIdentity ?? target.tool}\0${matchedOffset}`).slice(7, 23)}`;
-		if (seen.has(id)) return true;
-		seen.add(id);
-		const existing = this.rules.get(id);
+		const rawPath = typeof target.input.path === "string" ? target.input.path : undefined;
+		if (!rawPath) return false;
+		const targetPath = this.actionSemantics?.normalizePath?.(rawPath) ?? slash(rawPath);
+		const offset = ctx.findIndex((_, i) => extractedPaths(ctx[ctx.length - 1 - i]!).includes(targetPath));
+		if (offset < 0) return false;
 		const nonPathKeys = Object.fromEntries(Object.entries(target.input).filter(([k]) => k !== "path"));
 		if (Object.keys(nonPathKeys).length > 0 && this.actionSemantics?.isMutation?.(target.tool)) return false;
 		const bareCoverage =
 			Object.keys(nonPathKeys).length > 0 &&
-			this.canCoverBarePath(target.tool, targetPath, target.input, target.schemaHash);
-		if (existing) {
-			existing.occurrences++;
-			existing.minGap = Math.min(existing.minGap, gap);
-			existing.maxGap = Math.max(existing.maxGap, gap);
-			if (!existing.inputCoverage && bareCoverage) {
-				existing.inputTemplate = {};
-				existing.inputCoverage = true;
-			}
-			return true;
-		}
-		this.insertRule({
+			Boolean(
+				this.actionSemantics?.coversInputs &&
+					(() => {
+						const bare = this.actionSemantics!.actionKey(target.tool, { path: targetPath }, target.schemaHash);
+						const full = this.actionSemantics!.actionKey(target.tool, target.input, target.schemaHash);
+						return bare && full && this.actionSemantics!.coversInputs!(bare, full);
+					})(),
+			);
+		const id = `path:${sha256Digest(`${ctxKey}\0${target.patternIdentity ?? target.tool}\0${offset}`).slice(PATTERN_POLICY.workspaceHashStart, PATTERN_POLICY.ruleIdHashEnd)}`;
+		this.recordRule(
 			id,
-			contextKey: ctxKey,
-			contextLength: ctxLen,
-			tool: target.tool,
-			...(target.patternIdentity ? { patternIdentity: target.patternIdentity } : {}),
-			...(target.schemaHash ? { schemaHash: target.schemaHash } : {}),
-			kind: "output_path",
-			pathSourceOffset: matchedOffset,
-			inputTemplate: bareCoverage ? {} : nonPathKeys,
-			inputCoverage: bareCoverage,
-			occurrences: 1,
-			minGap: gap,
-			maxGap: gap,
-			issued: 0,
-			hits: 0,
-			misses: 0,
-		});
+			gap,
+			seen,
+			() => ({
+				id,
+				contextKey: ctxKey,
+				tool: target.tool,
+				...(target.patternIdentity ? { patternIdentity: target.patternIdentity } : {}),
+				...(target.schemaHash ? { schemaHash: target.schemaHash } : {}),
+				kind: "output_path",
+				pathSourceOffset: offset,
+				inputTemplate: bareCoverage ? {} : nonPathKeys,
+				inputCoverage: bareCoverage,
+				occurrences: 1,
+				minGap: gap,
+				maxGap: gap,
+				hits: 0,
+				misses: 0,
+			}),
+			(existing) => {
+				if (!existing.inputCoverage && bareCoverage) {
+					existing.inputTemplate = {};
+					existing.inputCoverage = true;
+				}
+			},
+		);
 		return true;
-	}
-
-	private canCoverBarePath(
-		tool: string,
-		samplePath: string,
-		sampleInput: Readonly<Record<string, unknown>>,
-		schemaHash?: string,
-	): boolean {
-		if (!this.actionSemantics?.coversInputs) return false;
-		const bareKey = this.actionSemantics.actionKey(tool, { path: samplePath }, schemaHash);
-		const fullKey = this.actionSemantics.actionKey(tool, sampleInput, schemaHash);
-		return Boolean(bareKey && fullKey && this.actionSemantics.coversInputs(bareKey, fullKey));
 	}
 
 	private predictFromHistory(
@@ -552,34 +461,32 @@ export class PatternAwareStore {
 
 			for (const rule of rules) {
 				if (visitedSet.has(rule.id)) continue;
+				if (rule.kind === "exact" && rule.occurrences < PATTERN_POLICY.minExactOccurrences) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
 				if (identities && rule.patternIdentity && identities[rule.tool] && identities[rule.tool] !== rule.patternIdentity)
 					continue;
-				const empirical = rule.occurrences / (total + 1);
 				const samples = rule.hits + rule.misses;
-				const adoption = samples > 0 ? (rule.hits + 1) / (samples + 2) : 1;
-				const score = empirical * adoption;
+				const adoption = samples > 0 ? (rule.hits + PATTERN_POLICY.priorHits) / (samples + PATTERN_POLICY.priorSamples) : 1;
+				const score = (rule.occurrences / (total + 1)) * adoption;
 
-				const inputs: Record<string, unknown>[] = [];
-				if (rule.kind === "exact") {
-					inputs.push(structuredClone(rule.inputTemplate));
-				} else {
-					const source = ctx[ctx.length - 1 - (rule.pathSourceOffset ?? 0)];
-					if (!source) continue;
-					for (const p of extractedPaths(source).slice(0, settings.beamWidth)) {
-						if (this.actionSemantics?.exists && !this.actionSemantics.exists(p)) continue;
-						inputs.push({ ...rule.inputTemplate, path: p });
-					}
-				}
+				const inputs: Record<string, unknown>[] =
+					rule.kind === "exact"
+						? [structuredClone(rule.inputTemplate)]
+						: (() => {
+								const source = ctx[ctx.length - 1 - (rule.pathSourceOffset ?? 0)];
+								if (!source) return [];
+								return extractedPaths(source)
+									.slice(0, settings.beamWidth)
+									.filter((p) => !this.actionSemantics?.exists || this.actionSemantics.exists(p))
+									.map((p) => ({ ...rule.inputTemplate, path: p }));
+							})();
 
 				for (const input of inputs) {
-					if (rule.kind === "exact" && rule.occurrences < 2) continue;
 					const actionKey = this.actionSemantics?.actionKey(rule.tool, input, schemas?.[rule.tool]);
 					const actionIdentity = actionKey?.key ?? stableStringify({ tool: rule.tool, input });
 					const existing = byAction.get(actionIdentity);
 					if (existing && existing.score >= score) continue;
 					const horizon = baseHorizon + rule.minGap;
-					const latestHorizon = baseHorizon + rule.maxGap;
 					byAction.set(actionIdentity, {
 						type: "tool_call",
 						source: "pattern_aware",
@@ -589,14 +496,10 @@ export class PatternAwareStore {
 						actionIdentity,
 						supportingPatternIDs: [rule.id],
 						horizon,
-						latestHorizon,
+						latestHorizon: baseHorizon + rule.maxGap,
 						score,
 						...(rule.inputCoverage ? { inputCoverage: true } : {}),
-						continuation: {
-							history: history.slice(-maxLen),
-							visitedPatternIDs: [...visited, rule.id],
-							baseHorizon: horizon,
-						},
+						continuation: { history: history.slice(-maxLen), visitedPatternIDs: [...visited, rule.id], baseHorizon: horizon },
 						depth: visited.length + 1,
 					});
 				}
@@ -609,8 +512,7 @@ export class PatternAwareStore {
 	}
 }
 
-type PooledStore = { readonly store: Promise<PatternAwareStore>; references: number };
-const stores = new Map<string, PooledStore>();
+const stores = new Map<string, { readonly store: Promise<PatternAwareStore>; references: number }>();
 
 export async function acquirePatternAwareStore(
 	workspace: string,
@@ -621,35 +523,28 @@ export async function acquirePatternAwareStore(
 ): Promise<PatternAwareStoreLease> {
 	settings = { ...settings };
 	actionSemantics = actionSemantics && { ...actionSemantics };
-	const analyzerKey = patternAwareAnalyzerKey(settings);
-	if (actionSemantics && (typeof actionSemantics.namespace !== "string" || !actionSemantics.namespace)) {
+	if (actionSemantics && (typeof actionSemantics.namespace !== "string" || !actionSemantics.namespace))
 		throw new Error("Pattern action semantics require an explicit namespace");
-	}
+	const analyzerKey = patternAwareAnalyzerKey(settings);
 	const semanticsKey = actionSemantics ? JSON.stringify(actionSemantics.namespace) : "default";
 	const parsed = path.parse(patternAwarePersistenceFile(workspace, stateDirectory));
-	const file = path.join(
-		parsed.dir,
-		`${parsed.name}.${sha256Digest(`${semanticsKey}\0${analyzerKey}`).slice(7, 19)}${parsed.ext}`,
-	);
+	const suffix = sha256Digest(`${semanticsKey}\0${analyzerKey}`).slice(PATTERN_POLICY.workspaceHashStart, PATTERN_POLICY.analyzerHashEnd);
+	const file = path.join(parsed.dir, `${parsed.name}.${suffix}${parsed.ext}`);
 	const poolKey = `${file}\0${analyzerKey}\0${semanticsKey}\0${reservedRoot}`;
 	let pooled = stores.get(poolKey);
 	if (!pooled) {
-		const store = Promise.resolve(
-			new PatternAwareStore(settings, file, actionSemantics, reservedRoot),
-		).then(async (value) => {
-			await value.load();
-			return value;
+		const store = Promise.resolve(new PatternAwareStore(settings, file, actionSemantics, reservedRoot)).then(async (s) => {
+			await s.load();
+			return s;
 		});
-		pooled = { store, references: 0 };
-		stores.set(poolKey, pooled);
+		stores.set(poolKey, (pooled = { store, references: 0 }));
 	}
 	pooled.references++;
 	let store: PatternAwareStore;
 	try {
 		store = await pooled.store;
 	} catch (error) {
-		pooled.references--;
-		if (pooled.references === 0 && stores.get(poolKey) === pooled) stores.delete(poolKey);
+		if (--pooled.references === 0 && stores.get(poolKey) === pooled) stores.delete(poolKey);
 		throw error;
 	}
 	let released: Promise<void> | undefined;
@@ -685,16 +580,14 @@ export function projectPatternAwareObservation(
 		if (!name || name.length > maxValueCharacters || /[\x00-\x1f\x7f]/.test(name)) return;
 		if (paths.size >= maxValueItems && !paths.has(name)) return;
 		paths.add(name);
-		if (line === undefined || !isSafeCount(line, 1)) return;
-		const key = `${name}:${line}`;
-		if (locations.size < maxValueItems) locations.set(key, { path: name, line });
+		if (line !== undefined && isSafeCount(line, 1) && locations.size < maxValueItems)
+			locations.set(`${name}:${line}`, { path: name, line });
 	};
 
 	if ("tool" in source) {
-		const { input, failed } = source;
 		if (blocks && resourceRoot) {
 			const root = path.resolve(resourceRoot);
-			const base = path.resolve(root, typeof input.path === "string" ? input.path : ".");
+			const base = path.resolve(root, typeof source.input.path === "string" ? source.input.path : ".");
 			const baseIsFile = statSync(base, { throwIfNoEntry: false })?.isFile() ?? false;
 			const baseDir = baseIsFile ? path.dirname(base) : base;
 			let remaining = maxValueCharacters;
@@ -705,20 +598,13 @@ export function projectPatternAwareObservation(
 				for (const raw of text.split(/\r?\n/)) {
 					const row = raw.trim();
 					if (!row) continue;
-					const match =
-						/^(.+?):([1-9]\d*)(?::\d+)?(?::|\s|$)/.exec(row) ??
-						/^File "([^"]+)", line ([1-9]\d*)/.exec(row);
-					const name = match ? match[1] : !failed && !/^[([]/.test(row) && !/\s/.test(row) ? row : undefined;
-					const line = match ? Number(match[2]) : undefined;
+					const match = /^(.+?):([1-9]\d*)(?::\d+)?(?::|\s|$)/.exec(row) ?? /^File "([^"]+)", line ([1-9]\d*)/.exec(row);
+					const name = match ? match[1] : !source.failed && !/^[([]/.test(row) && !/\s/.test(row) ? row : undefined;
 					if (!name || /^(?:~|\\\\|\/\/)/.test(name) || (path.sep === "/" && name.includes("\\"))) continue;
-					const target =
-						baseIsFile && name === path.basename(base)
-							? base
-							: path.resolve(baseDir, name);
+					const target = baseIsFile && name === path.basename(base) ? base : path.resolve(baseDir, name);
 					const relative = relativeFilesystemPath(root, target);
-					if (!relative) continue;
-					if (!match && statSync(target, { throwIfNoEntry: false }) === undefined) continue;
-					add(slash(relative), line);
+					if (!relative || (!match && statSync(target, { throwIfNoEntry: false }) === undefined)) continue;
+					add(slash(relative), match ? Number(match[2]) : undefined);
 				}
 			}
 		}
@@ -738,5 +624,5 @@ export function projectPatternAwareObservation(
 function normalizeResourcePath(value: string, resourceRoot?: string): string {
 	if (!resourceRoot) return slash(value);
 	const relative = relativeFilesystemPath(path.resolve(resourceRoot), path.resolve(resourceRoot, value));
-	return relative ? slash(relative) : slash(value);
+	return slash(relative || value);
 }

@@ -382,7 +382,7 @@ export function createDrafterPlanSource(
 						turn.signal,
 						"drafter:" + turn.startInput.turnID + ":" + index,
 						0, undefined,
-						index === 0,
+						true,
 						undefined,
 						index > 0,
 					),
@@ -390,7 +390,7 @@ export function createDrafterPlanSource(
 			);
 		},
 		async peers(turn, source, peers) {
-			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
+			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
 			const writers = peers.filter((p) => p.effect !== "observation");
 			if (writers.length > 1) return;
 			const calls = peers.map(({ key }, index) => ({

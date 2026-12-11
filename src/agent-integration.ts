@@ -1042,7 +1042,6 @@ function assembleAgentExecutionHost(
 	const turnHandles = new WeakMap<GeneratorTurn, Set<string>>();
 	const terminalTurns = new WeakSet<GeneratorTurn>();
 	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
-	const finalizedHasWorkspaceMutation = new WeakSet<GeneratorTurn>();
 	const continuationControllers = new Map<number, AbortController>();
 	const turnSequences = new WeakMap<GeneratorTurn, number>();
 	const ownForTurn = (turn: GeneratorTurn, id: string) => {
@@ -1100,7 +1099,7 @@ function assembleAgentExecutionHost(
 				local &&
 				!p.after &&
 				actionSemantics.effect(p.key) === "observation" &&
-				!(ownerTurn && (terminalTurns.has(ownerTurn) || finalizedHasWorkspaceMutation.has(ownerTurn)))
+				!(ownerTurn && terminalTurns.has(ownerTurn))
 			) {
 				unreleased.delete(id);
 				local.detach(id);
@@ -1591,7 +1590,10 @@ function assembleAgentExecutionHost(
 				} finally {
 					if (isUnboundedActor) activeActorUnbounded--;
 					let mutated = actorEffect === "workspace_mutation";
-					if (mutated) local?.evictExclusiveBefore(performance.now(), false);
+					const turnHasUnbounded = Boolean(
+						turn && finalizedOutputs.get(turn)?.some((a) => actionSemantics.effect(a) === "unbounded"),
+					);
+					if (mutated && !turnHasUnbounded) local?.evictExclusiveBefore(performance.now(), false);
 					if (preActorCursor) {
 						const delta = preActorCursor.manager.changesSince(preActorCursor);
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
@@ -1752,13 +1754,9 @@ function assembleAgentExecutionHost(
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
 			finalizedOutputs.set(turn, finalizedActions);
-			const hasWorkspaceMutation = finalizedActions.some(
-				(action) => actionSemantics.effect(action) === "workspace_mutation",
-			);
 			const hasUnboundedAction = finalizedActions.some(
 				(action) => actionSemantics.effect(action) === "unbounded",
 			);
-			if (hasWorkspaceMutation) finalizedHasWorkspaceMutation.add(turn);
 			const turnSeq = turnSequences.get(turn);
 			for (const [id, p] of [...predictions]) {
 				if (
@@ -1769,8 +1767,8 @@ function assembleAgentExecutionHost(
 					p.prediction.onRefuted?.();
 					if (
 						p.state.kind === "running" &&
-						(hasWorkspaceMutation ||
-							(!hasUnboundedAction && actionSemantics.effect(p.key) !== "observation"))
+						!hasUnboundedAction &&
+						actionSemantics.effect(p.key) !== "observation"
 					)
 						void releaseRun(id);
 				}

@@ -57,6 +57,7 @@ import {
 import { asRecord, errorMessage } from "./primitives.ts";
 import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import {
+	originOf,
 	SelfSpeculationCoordinator,
 	type SelfSpeculationCoordinatorSnapshot,
 } from "./self-speculation.ts";
@@ -69,6 +70,7 @@ import {
 } from "./task-timing.ts";
 import { resolvePatternWorkspaceIdentity, WorkspaceSandboxService } from "./workspace-sandbox.ts";
 const STATUS_KEY = "speculative-action";
+const ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id";
 export type EffectiveSpeculativeActionSettings = ReturnType<typeof normalizeSpeculativeActionSettings>;
 export type SpeculativeActionMetrics = SpeculativeTraceSummary & {
 	/** Reuse on the authoritative Actor path, excluding reuse internal to speculative branches. */
@@ -277,9 +279,16 @@ async function installController(
 			const auth = await registry.getApiKeyAndHeaders(model);
 			if (!provider || !auth.ok)
 				throw new Error(auth.ok ? `Unknown provider: ${model.provider}` : auth.error);
-			const { onToolCall, continuation: _continuation, ...streamOptions } = options ?? {};
+			const { onToolCall, continuation, ...streamOptions } = options ?? {};
+			const effectiveBaseUrl = auth.baseUrl ?? model.baseUrl;
+			const activeActor = !continuation ? selfSpeculation.activeActorRequest() : undefined;
+			const actorOrigin = activeActor ? originOf(activeActor.baseUrl) : undefined;
+			const actorRequestHeader =
+				activeActor && actorOrigin && actorOrigin === originOf(effectiveBaseUrl)
+					? { [ACTOR_REQUEST_ID_HEADER]: activeActor.requestID }
+					: undefined;
 			let request: Parameters<NonNullable<SpeculativeActionExtensionDependencies["onDrafterResponse"]>>[2];
-			const stream = provider.streamSimple({ ...model, baseUrl: auth.baseUrl ?? model.baseUrl }, llmContext, {
+			const stream = provider.streamSimple({ ...model, baseUrl: effectiveBaseUrl }, llmContext, {
 				...streamOptions,
 				apiKey: streamOptions.apiKey ?? auth.apiKey,
 				onPayload: dependencies.onDrafterResponse
@@ -303,7 +312,7 @@ async function installController(
 							return next;
 						}
 					: streamOptions.onPayload,
-				headers: { ...auth.headers, ...streamOptions.headers },
+				headers: { ...auth.headers, ...actorRequestHeader, ...streamOptions.headers },
 				env: { ...auth.env, ...streamOptions.env },
 			});
 			if (onToolCall) {
@@ -662,12 +671,13 @@ async function installController(
 			);
 		},
 		decorateActorPayload: (payload: unknown) => {
+			const decorated = selfSpeculation.decorateActorPayload(payload);
 			const pendingDispatch = actorDispatched;
 			if (pendingDispatch)
 				setImmediate(() => {
 					if (actorDispatched === pendingDispatch) releaseActorDispatched();
 				});
-			return selfSpeculation.decorateActorPayload(payload);
+			return decorated;
 		},
 		observeActorOutput: (event: Parameters<SelfSpeculationCoordinator["observeActorOutput"]>[0]) => {
 			releaseActorDispatched();

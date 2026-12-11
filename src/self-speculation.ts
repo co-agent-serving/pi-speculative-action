@@ -464,6 +464,12 @@ export class SelfSpeculationCoordinator {
 		this.actorForkPlanSource.startTurn(turnID);
 		if (!this.capabilities.has(controlPlaneKey(settings))) this.negotiate(settings);
 	}
+	/** Active Actor request ID and baseUrl for same-origin KV-prefix coalescing on root Drafters. */
+	activeActorRequest(): { readonly requestID: string; readonly baseUrl?: string } | undefined {
+		return this.active?.requestID
+			? { requestID: this.active.requestID, baseUrl: this.active.model.baseUrl }
+			: undefined;
+	}
 	/** Bind exactly one authoritative Actor provider request to the current speculative turn. */
 	decorateActorPayload(payload: unknown): unknown {
 		const state = this.active;
@@ -1040,7 +1046,7 @@ function cloneSerializable(value: unknown): unknown {
 function modelPayload(model: Model<Api>): Readonly<Record<string, unknown>> {
 	return { provider: model.provider, api: model.api, id: model.id };
 }
-const originOf = (value: string | undefined) => (URL.canParse(value ?? "") ? new URL(value!).origin : undefined);
+export const originOf = (value: string | undefined) => (URL.canParse(value ?? "") ? new URL(value!).origin : undefined);
 function parseVerificationOutcome(
 	verification: Readonly<Record<string, unknown>>,
 	requestID: string,
