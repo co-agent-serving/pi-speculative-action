@@ -213,13 +213,13 @@ test("retries 422 on next delta, reuses cached context, and stops cleanly on 409
 		coordinator.decorateActorPayload({ model: "actor", messages: [] });
 		const emit = (deltaText: string) =>
 			coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: deltaText, partial: undefined as never } as never);
-		emit("plan\n");
+		emit("plan\n\n");
 		await expect.poll(() => calls).toBe(1);
 		await expect.poll(() => coordinator.snapshot().failures).toBe(1);
-		emit(" step1\n");
+		emit(" step1\n\n");
 		await host.ready(["confident.txt"], "self-speculation");
 		expect(forkBodies[1]?.context).toEqual({});
-		emit(" step2\n");
+		emit(" step2\n\n");
 		await expect.poll(() => calls).toBe(3);
 		expect(await host.execute("read", { path: "confident.txt" })).toMatchObject({ content: [{ type: "text", text: "confident-ok" }] });
 		expect(coordinator.snapshot().failures).toBe(1); // 422 counted, 409 did not count as failure
@@ -267,10 +267,10 @@ test("streams NDJSON fork calls before completion and deduplicates across final 
 		await new Promise((r) => setTimeout(r, 30));
 		const think = (deltaText: string) =>
 			coordinator.observeActorOutput({ type: "thinking_delta", contentIndex: 0, delta: deltaText, partial: undefined as never } as never);
-		think("Inspect first.txt and second.txt\n");
+		think("Inspect first.txt and second.txt\n\n");
 		const streamRes = await openStream.promise;
 		expect(forkBodies[0]).toMatchObject({
-			snapshot: { reasoning: "Inspect first.txt and second.txt\n" },
+			snapshot: { reasoning: "Inspect first.txt and second.txt\n\n" },
 			options: { stream: true },
 		});
 		// First tool_call executes while the fork NDJSON stream is still open.

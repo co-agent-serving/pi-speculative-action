@@ -973,18 +973,18 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 	const fork = createActorForkPlanSource();
 	fork.startTurn("t-defer");
 	fork.bindActorRequest("t-defer");
-	// Structural line boundary defers each thinking probe until a thinking line completes.
-	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "a", partial: {} as never })).toBeUndefined();
+	// Structural paragraph boundary defers each thinking probe until a thinking paragraph completes.
+	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "a\n", partial: {} as never })).toBeUndefined();
 	const first = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "\n", partial: {} as never });
-	expect(first).toMatchObject({ attempt: 1, outputChunks: 2, reasoning: "a\n" });
-	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "b", partial: {} as never })).toBeUndefined();
+	expect(first).toMatchObject({ attempt: 1, outputChunks: 2, reasoning: "a\n\n" });
+	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "b\n", partial: {} as never })).toBeUndefined();
 	expect(fork.finishProbe("t-defer")).toBe(false);
 	expect(fork.claimPendingProbe("t-defer")).toBeUndefined();
 	const second = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "\n", partial: {} as never });
-	expect(second).toMatchObject({ attempt: 2, outputChunks: 4, reasoning: "a\nb\n" });
-	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "c\n", partial: {} as never })).toBeUndefined();
+	expect(second).toMatchObject({ attempt: 2, outputChunks: 4, reasoning: "a\n\nb\n\n" });
+	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "c\n\n", partial: {} as never })).toBeUndefined();
 	expect(fork.finishProbe("t-defer")).toBe(false);
-	expect(fork.claimPendingProbe("t-defer")).toMatchObject({ attempt: 3, outputChunks: 5, reasoning: "a\nb\nc\n" });
+	expect(fork.claimPendingProbe("t-defer")).toMatchObject({ attempt: 3, outputChunks: 5, reasoning: "a\n\nb\n\nc\n\n" });
 	expect(fork.finishProbe("t-defer")).toBe(false);
 	expect(fork.claimPendingProbe("t-defer")).toBeUndefined();
 });

@@ -47,7 +47,6 @@
 		"check": "tsc --noEmit -p tsconfig.json",
 		"build": "npm run clean && tsc -p tsconfig.build.json --noCheck",
 		"bench:ablation": "tsx ./bench/run.ts",
-		"bench:suite": "tsx ./bench/suite.ts",
 		"bench:check": "tsc --noEmit -p ./bench/tsconfig.json",
 		"bench:exec-boundary": "vitest --run test/bash-closure.test.ts test/extension.system.test.ts --maxWorkers=1 --no-file-parallelism",
 		"bench:overlay-probe": "vitest --run test/linux-overlayfs.test.ts --maxWorkers=1 --no-file-parallelism",

@@ -1,5 +1,5 @@
-import { safeName } from "./suite-report.ts";
 import { openRunJournal } from "./run-journal.ts";
+const safeName = (value: string) => value.replaceAll(/[^A-Za-z0-9._-]/g, "_");
 import { benchmarkTraceReport, slowCallReport } from "./trace-report.ts";
 import { execHostFile } from "../src/primitives.ts";
 import { mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises";

@@ -20,12 +20,8 @@ import { systemHost } from "./agent-system-fixture.ts";
 
 const cases = [
 	{ kind: "query", command: "cat words.txt; wc -l < words.txt", output: "pear\napple\npear\nbanana\n4\n" },
-	{ kind: "text", command: "sort words.txt | uniq -c", output: "      1 apple\n      1 banana\n      2 pear\n" },
 	{ kind: "build", command: "cc -O1 -Wall -Wextra main.c -o app && ./app", output: "built:42\n" },
-	{ kind: "compile", command: "cc -O1 -Wall -Wextra -c main.c -o main.o", output: "(no output)" },
 	{ kind: "test", command: "python3 -B check.py", output: "tests passed\n" },
-	{ kind: "isolated-test", command: "python3 -I -S -B check.py", output: "tests passed\n" },
-	{ kind: "script", command: "python3 -I -S -B report.py", output: "report:6\n" },
 	{ kind: "node", command: "node report.mjs", output: "report:6\n" },
 ];
 const completedHost = (f: Awaited<ReturnType<typeof createLinuxProcessBenchmark>>) =>

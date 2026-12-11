@@ -614,6 +614,7 @@ export class LinuxProcessReuseBackend {
 	private nativeRetirement?: Promise<void>;
 	private readonly handoffs: ProcessHandoffRegistry<NativeProcessInvocation>;
 	private readonly actorPublications = new PendingTasks();
+	private readonly pendingActorCommands = new Map<string, Set<Promise<void>>>();
 	private readonly actorPublicationController = new AbortController();
 	private readonly unadoptableWeakKeys: BoundedRecencyMap<string, string>;
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
@@ -781,6 +782,10 @@ export class LinuxProcessReuseBackend {
 	/** Wait for any off-critical-path Actor provenance publications to settle. */
 	async flushActorPublications(signal?: AbortSignal): Promise<void> {
 		await waitForCompletion(this.actorPublications.drain(), signal);
+	}
+	private async flushActorPublicationsFor(command: string, signal?: AbortSignal): Promise<void> {
+		const pending = this.pendingActorCommands.get(command);
+		if (pending?.size) await waitForCompletion(Promise.allSettled([...pending]), signal);
 	}
 	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
 	bindingWorkspace(binding: ProcessExecutionBinding): string {
@@ -996,7 +1001,7 @@ export class LinuxProcessReuseBackend {
 				)
 					return execute(request);
 				this.add(undefined, "wholeCommandRequests");
-				await this.flushActorPublications(request.signal);
+				await this.flushActorPublicationsFor(request.command, request.signal);
 				return withRetainedFilesystemReadView(async () => {
 					let reusableTopLevel:
 						| { readonly prototype: ExecPrototype; readonly scheduling: ProcessSchedulingContext }
@@ -1461,20 +1466,26 @@ export class LinuxProcessReuseBackend {
 				const ownedRecording = recording;
 				const ownedTrace = trace;
 				const ownedFiles = files;
-				void this.actorPublications.track(
-					withRetainedFilesystemReadView(() => finishObservation())
-						.catch((error) => {
-							this.setError(undefined, `actor_observation:${errorMessage(error)}`);
-						})
-						.finally(async () => {
-							actorDepCache = undefined;
-							releaseChannel?.();
-							ownedProof?.close();
-							ownedRecording?.close();
-							await Promise.resolve(ownedTrace?.[Symbol.asyncDispose]()).catch(() => undefined);
-							await Promise.resolve(ownedFiles?.[Symbol.asyncDispose]()).catch(() => undefined);
-						}),
-				);
+				const commandKey = request.command;
+				const pubTask = withRetainedFilesystemReadView(() => finishObservation())
+					.catch((error) => {
+						this.setError(undefined, `actor_observation:${errorMessage(error)}`);
+					})
+					.finally(async () => {
+						actorDepCache = undefined;
+						releaseChannel?.();
+						ownedProof?.close();
+						ownedRecording?.close();
+						await Promise.resolve(ownedTrace?.[Symbol.asyncDispose]()).catch(() => undefined);
+						await Promise.resolve(ownedFiles?.[Symbol.asyncDispose]()).catch(() => undefined);
+						const group = this.pendingActorCommands.get(commandKey);
+						group?.delete(pubTask);
+						if (group && !group.size) this.pendingActorCommands.delete(commandKey);
+					});
+				let group = this.pendingActorCommands.get(commandKey);
+				if (!group) this.pendingActorCommands.set(commandKey, (group = new Set()));
+				group.add(pubTask);
+				void this.actorPublications.track(pubTask);
 			} else {
 				await finishObservation();
 			}
@@ -2626,6 +2637,7 @@ export class LinuxProcessReuseBackend {
 						};
 						let stopLiveHandoffWatch: (() => void) | undefined;
 						let checkedWriteIndex = 0;
+						const checkedReads = new Set<string>();
 						const probeLiveUnadoptable = async (): Promise<string | undefined> => {
 							if (session.signal.aborted || work.signal.aborted) return undefined;
 							try {
@@ -2633,7 +2645,8 @@ export class LinuxProcessReuseBackend {
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
 								if (blocking.length) return `taint:${blocking.join(",")}`;
-								const stableDevices = speculativeConfig().processReuse.stableDevices;
+								const processCfg = speculativeConfig().processReuse;
+								const stableDevices = processCfg.stableDevices;
 								const since = session.sealing.privateSince ?? 0;
 								while (checkedWriteIndex < snap.writes.length) {
 									const write = snap.writes[checkedWriteIndex++]!;
@@ -2657,6 +2670,30 @@ export class LinuxProcessReuseBackend {
 												return `external_write:${target}`;
 										} catch {
 											/* Missing or unreadable external path is verified at seal time. */
+										}
+									}
+								}
+								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
+									for (const rawRead of snap.readPaths ?? []) {
+										if (checkedReads.has(rawRead)) continue;
+										checkedReads.add(rawRead);
+										const target = path.posix.resolve(rawRead);
+										if (
+											!containsAnyFilesystemPath(processCfg.volatilePaths, target) ||
+											snap.writtenPaths?.has(target) ||
+											stableDevices.includes(target) ||
+											classifyObservedSpecialPath(target, processCfg, true) ||
+											pathContains(session.sourceRoot, target) ||
+											pathContains(session.workspace.sandboxRoot, target) ||
+											pathContains(session.processRoot, target)
+										)
+											continue;
+										try {
+											const hostStat = lstatSync(target, { bigint: true });
+											if (hostStat.isFile() || hostStat.isDirectory())
+												return `top_evidence:mutable:${target}`;
+										} catch {
+											/* Absent or private volatile path is verified at seal time. */
 										}
 									}
 								}

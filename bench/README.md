@@ -14,10 +14,9 @@ npm test
 ```sh
 npm run bench:ablation -- --instance axios__axios-5316 --prepare-only
 npm run bench:ablation -- --instance axios__axios-5316 --prepared-run /path/to/prepared-run --label prepared
-npm run bench:suite -- --suite swe_smoke --max-turns 32 --timeout-ms 360000 --label validation
 ```
 
-先在准备好的 checkout 安装任务依赖，再把其上一级目录传给 `--prepared-run`。模型请求会产生 API 费用。默认 DeepSeek 使用 `DEEPSEEK_API_KEY`。自建端点可传 `--models-file`、`--actor provider/id`、`--drafter provider/id`，通过 `--api-key-stdin` 提供同一供应方的密钥。[选项](run.ts) · [任务套件](suite.json)
+先在准备好的 checkout 安装任务依赖，再把其上一级目录传给 `--prepared-run`。模型请求会产生 API 费用。默认 DeepSeek 使用 `DEEPSEEK_API_KEY`。自建端点可传 `--models-file`、`--actor provider/id`、`--drafter provider/id`，通过 `--api-key-stdin` 提供同一供应方的密钥。[选项](run.ts)
 
 `--pattern-aware --pattern-state <目录>` 加载已学模式。
 
@@ -25,4 +24,4 @@ npm run bench:suite -- --suite swe_smoke --max-turns 32 --timeout-ms 360000 --la
 
 每次模型运行都会写入 `.events.jsonl`。中断后可用 `node --import tsx bench/run-journal.ts <日志路径>` 查看已写入的调用、参数和等待下界。补丁候选的任务测试结果需由对应项目的评测程序验证。
 
-同一条轨迹的工具掩盖比例为已测调用的 `ΣhiddenComputeMs / ΣtoolComputeMs`。`timedCalls` 给出可用于该比例的调用数。Actor 等待时间单列在 `toolWaitMs`。计算区间、汇总与报告字段见[计时实现](../src/task-timing.ts)、[套件报告](suite-report.ts)和[日志恢复](run-journal.ts)。
+同一条轨迹的工具掩盖比例为已测调用的 `ΣhiddenComputeMs / ΣtoolComputeMs`。`timedCalls` 给出可用于该比例的调用数。Actor 等待时间单列在 `toolWaitMs`。计算区间、汇总与报告字段见[计时实现](../src/task-timing.ts)和[日志恢复](run-journal.ts)。

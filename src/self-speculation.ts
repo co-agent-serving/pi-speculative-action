@@ -199,10 +199,10 @@ export class ActorForkPlanSource {
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
 		if (pending.phase !== "ready" || pending.stopped || pending.outputChunks <= pending.lastProbedChunks)
 			return undefined;
-		// Probe only on new text or a completed reasoning line so retries never fire mid-sentence.
+		// Probe only on new text or a completed reasoning paragraph so retries never fire mid-step.
 		if (
 			pending.content.length <= pending.lastProbedContentLength &&
-			pending.reasoning.indexOf("\n", pending.lastProbedReasoningLength) < 0
+			pending.reasoning.indexOf("\n\n", Math.max(0, pending.lastProbedReasoningLength - 1)) < 0
 		)
 			return undefined;
 		pending.phase = "probing";

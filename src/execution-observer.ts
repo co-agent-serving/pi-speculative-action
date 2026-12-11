@@ -686,6 +686,8 @@ export interface TraceTail extends AsyncDisposable {
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
+	readonly readPaths?: ReadonlySet<string>;
+	readonly writtenPaths?: ReadonlySet<string>;
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
@@ -751,6 +753,7 @@ export function traceTail(
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
 	const writtenPaths = new Set<string>();
+	const readPaths = new Set<string>();
 	const liveStats = new Map<string, Sha256Digest>();
 	const metadataChangedPaths = new Set<string>();
 	let targetStarted = Boolean(options.execution || options.launchPath);
@@ -840,8 +843,19 @@ export function traceTail(
 				const dir = path.posix.dirname(target);
 				writtenPaths.add(target);
 				writtenPaths.add(dir);
+				readPaths.delete(target);
+				readPaths.delete(dir);
 				metadataChangedPaths.delete(target);
 				metadataChangedPaths.delete(dir);
+			}
+		} else if (
+			ok &&
+			targetStarted &&
+			!record.broker &&
+			(isOpen(record.name) || isExec(record.name))
+		) {
+			for (const target of record.paths ?? []) {
+				if (!writtenPaths.has(target)) readPaths.add(target);
 			}
 		}
 		// `exec_projection_unproven` marks rewritten AT_EXECFN on execve; all writes remain fully traced.
@@ -929,6 +943,8 @@ export function traceTail(
 		seen,
 		blockingTaints,
 		metadataChangedPaths,
+		readPaths,
+		writtenPaths,
 		get unsafe() {
 			return (
 				unsafe ||

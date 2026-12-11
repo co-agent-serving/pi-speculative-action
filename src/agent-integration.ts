@@ -1099,6 +1099,7 @@ function assembleAgentExecutionHost(
 			} else if (
 				local &&
 				!p.after &&
+				actionSemantics.effect(p.key) === "observation" &&
 				!(ownerTurn && (terminalTurns.has(ownerTurn) || finalizedHasWorkspaceMutation.has(ownerTurn)))
 			) {
 				unreleased.delete(id);
@@ -1607,10 +1608,18 @@ function assembleAgentExecutionHost(
 				}
 				if (actorExecController && action && !local?.hasCompleted(action)) startLookahead();
 				let result: Awaited<ReturnType<typeof session.execute>>;
+				let actorSucceededQuietly = false;
 				try {
 					result = await measured(call, () => session.execute(call, { signal }));
+					if (!result.output.isError) {
+						const text = result.output.result.content
+							.flatMap((part) => (part.type === "text" ? [part.text] : []))
+							.join("")
+							.trim();
+						actorSucceededQuietly = text === "" || text === "(no output)";
+					}
 				} finally {
-					actorExecController?.abort();
+					if (!actorSucceededQuietly) actorExecController?.abort();
 					if (isUnboundedActor) activeActorUnbounded--;
 					let mutated = actorEffect === "workspace_mutation";
 					if (mutated) local?.evictExclusiveBefore(performance.now(), false);
@@ -1782,11 +1791,16 @@ function assembleAgentExecutionHost(
 			for (const [id, p] of [...predictions]) {
 				if (
 					!p.after &&
-					(p.turnID === turnID ? (p.prediction.horizon ?? 0) === 0 : turnSeq !== undefined && p.lastDecision <= turnSeq) &&
+					turnSeq !== undefined &&
+					p.lastDecision <= turnSeq &&
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.prediction.onRefuted?.();
-					if (hasWorkspaceMutation && p.state.kind === "running") void releaseRun(id);
+					if (
+						p.state.kind === "running" &&
+						(hasWorkspaceMutation || actionSemantics.effect(p.key) !== "observation")
+					)
+						void releaseRun(id);
 				}
 			}
 		},
