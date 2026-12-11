@@ -211,7 +211,6 @@ import {
 	diffWorkspaceStructures,
 	captureWorkspaceStructureEntry,
 	ExecutionPathProjection,
-	parseMountAtimePolicy,
 	projectFileMutation,
 	sandboxWorkspaceChanges,
 	snapshotDependency,
@@ -2067,35 +2066,11 @@ export class LinuxProcessReuseBackend {
 		const workspaceDomain = input.workspace.structure.retain
 			? allocation.adopt(ready.collector.open(), (item) => item.close())
 			: undefined;
-		await mkdir(upper, { recursive: true, mode: 0o700 });
-		if (input.workspace.metadataImage) {
-			// The COW root is bookkeeping storage. A process statting / observes the host root.
-			const roots = await Promise.all([lstat(upper, { bigint: true }), lstat("/", { bigint: true })]);
-			const rootAtimePolicy = parseMountAtimePolicy(input.workspace.metadataMounts)("/", true);
-			const row = [...roots.map((info) => FILESYSTEM_METADATA_FIELDS.map((field) => String(info[field]))), rootAtimePolicy];
-			const handle = await open(input.workspace.metadataImage, "r+");
-			let spliced = false;
-			try {
-				const { size } = await handle.stat();
-				if (size >= 2) {
-					const tail = Buffer.allocUnsafe(2);
-					await handle.read(tail, 0, 2, size - 2);
-					if (tail[1] === 0x5d) {
-						const prefix = tail[0] === 0x5b ? "" : ",";
-						const patch = Buffer.from(`${prefix}${JSON.stringify(row)}]`, "utf8");
-						await handle.write(patch, 0, patch.length, size - 1);
-						spliced = true;
-					}
-				}
-			} finally {
-				await handle.close();
-			}
-			if (!spliced) {
-				const rows = JSON.parse(await readFile(input.workspace.metadataImage, "utf8"));
-				rows.push(row);
-				await writeFile(input.workspace.metadataImage, JSON.stringify(rows));
-			}
-		}
+		const hostRoot = await lstat("/", { bigint: true });
+		await mkdir(upper, { recursive: true });
+		// Match host root's permission bits so sandlock's COW layer serves host / directly
+		// unless the process explicitly chmods /, avoiding synthetic nlink/mtime drift on external writes.
+		await chmod(upper, Number(hostRoot.mode & 0o7777n));
 		domain.watch([path.join(processRoot, "private")]);
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
 		const inputsRoot = path.join(processRoot, "private", "writes", "inputs");
@@ -2723,7 +2698,6 @@ export class LinuxProcessReuseBackend {
 							if (session.signal.aborted || work.signal.aborted) return undefined;
 							try {
 								const snap = await tail.read();
-								if (snap.unsafe) return "taint:trace_incomplete";
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
 								if (blocking.length) return `taint:${blocking.join(",")}`;

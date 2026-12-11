@@ -841,7 +841,10 @@ export function traceTail(
 		const ok = record.result !== undefined && record.result >= 0;
 		if (ok && (record.name === "chdir" || record.name === "fchdir")) {
 			if (record.paths?.[0]) current.value = record.paths[0];
-			else unsafe = true;
+			else {
+				unsafe = true;
+				if (targetStarted && !record.broker) blockingTaints.add("trace_incomplete");
+			}
 		}
 		if (ok && isOpen(record.name)) {
 			const key = objectKey(record.file);
@@ -886,7 +889,13 @@ export function traceTail(
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
 			if (record.incomplete) blockingTaints.add("trace_incomplete");
-			if (record.unsupported || unmodeled.has(record.name) || fileIoctl(record)) blockingTaints.add("unsupported_syscall");
+			if (
+				record.unsupported ||
+				(unmodeled.has(record.name) && !(record.name === "io_uring_setup" && record.result === -1)) ||
+				fileIoctl(record) ||
+				(ok && unsafeCalls.has(record.name))
+			)
+				blockingTaints.add("unsupported_syscall");
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
 			if (
 				(record.name === "socket" && record.args[0] !== 1n) ||
@@ -1537,7 +1546,19 @@ export async function observeExecution(
 				const afterWrite = external.has(path) || written.has(relative(path) ?? "\0");
 				const before = metadata.get(key);
 				if (afterWrite && before) continue;
-				if (before && before.digest !== record.stat.digest) {
+				const alreadyNonAtime =
+					before !== undefined &&
+					before.nonAtimeDigest !== undefined &&
+					before.digest === before.nonAtimeDigest;
+				const sameMetadata =
+					before !== undefined &&
+					(alreadyNonAtime
+						? record.stat.nonAtimeDigest === before.nonAtimeDigest &&
+							(record.stat.atimeNs === undefined ||
+								before.atimeNs === undefined ||
+								record.stat.atimeNs >= before.atimeNs)
+						: before.digest === record.stat.digest);
+				if (before && !sameMetadata) {
 					if (isSelfRelatimeAdvance(before, record.stat, openedPaths.has(path))) {
 						taints.add("clock");
 						const nonAtimeFields = (before.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs");
@@ -1554,6 +1575,10 @@ export async function observeExecution(
 						continue;
 					}
 					changed.add(path);
+				}
+				if (alreadyNonAtime && sameMetadata) {
+					metadata.set(key, { ...before, atimeNs: record.stat.atimeNs ?? before.atimeNs });
+					continue;
 				}
 				metadata.set(key, {
 					path,

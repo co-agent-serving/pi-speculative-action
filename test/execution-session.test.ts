@@ -973,13 +973,12 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 	const fork = createActorForkPlanSource();
 	fork.startTurn("t-defer");
 	fork.bindActorRequest("t-defer");
-	// Single-slot backpressure probes on completed sentences/lines (including single-paragraph turns) and coalesces while in flight.
-	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "Check foo.py", partial: {} as never })).toBeUndefined();
-	const first = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: ". ", partial: {} as never });
-	expect(first).toMatchObject({ attempt: 1, outputChunks: 2, reasoning: "Check foo.py. " });
-	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "Next step\n", partial: {} as never })).toBeUndefined();
+	// Single-slot backpressure probes immediately on new stream output and coalesces deltas while a probe is in flight.
+	const first = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "Check foo.py", partial: {} as never });
+	expect(first).toMatchObject({ attempt: 1, outputChunks: 1, reasoning: "Check foo.py" });
+	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: " next step", partial: {} as never })).toBeUndefined();
 	expect(fork.finishProbe("t-defer")).toBe(false);
-	expect(fork.claimPendingProbe("t-defer")).toMatchObject({ attempt: 2, outputChunks: 3, reasoning: "Check foo.py. Next step\n" });
+	expect(fork.claimPendingProbe("t-defer")).toMatchObject({ attempt: 2, outputChunks: 2, reasoning: "Check foo.py next step" });
 	expect(fork.finishProbe("t-defer")).toBe(false);
 	expect(fork.claimPendingProbe("t-defer")).toBeUndefined();
 });
@@ -1015,7 +1014,7 @@ test("authoritative preview preempts speculative slots, adopted root writes allo
 	store.observe({ sessionID: "p", turnID: "t1", tool: "grep", input: { pattern: "x" }, outputPaths: ["a.ts"], durationMs: 1, outcome: "success" });
 	store.observe({ sessionID: "p", turnID: "t2", tool: "read", input: { path: "a.ts" }, durationMs: 1, outcome: "success" });
 	store.observe({ sessionID: "p", turnID: "t3", tool: "grep", input: { pattern: "y" }, outputPaths: ["b.ts"], durationMs: 1, outcome: "success" });
-	expect(store.predict("p").map((c) => c.input)).toEqual([{ path: "b.ts" }]);
+	expect(store.predict("p")[0]).toMatchObject({ tool: "read", input: { path: "b.ts" }, horizon: 0 });
 	const slowStarted = Promise.withResolvers<void>();
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),

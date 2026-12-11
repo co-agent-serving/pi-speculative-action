@@ -26,10 +26,6 @@ const PATTERN_POLICY = Object.freeze({
 	workspaceHashEnd: 39,
 	ruleIdHashEnd: 23,
 	analyzerHashEnd: 19,
-	historySlack: 4,
-	minExactOccurrences: 2,
-	priorHits: 1,
-	priorSamples: 2,
 	stateVersion: 2 as const,
 });
 
@@ -252,7 +248,7 @@ export class PatternAwareStore {
 		}
 
 		history.push(...added);
-		const keep = maxLen + maxGap + PATTERN_POLICY.historySlack;
+		const keep = maxLen + maxGap;
 		if (history.length > keep) history.splice(0, history.length - keep);
 		this.sessions.set(sessionID, history);
 		this.dirty = true;
@@ -461,13 +457,12 @@ export class PatternAwareStore {
 
 			for (const rule of rules) {
 				if (visitedSet.has(rule.id)) continue;
-				if (rule.kind === "exact" && rule.occurrences < PATTERN_POLICY.minExactOccurrences) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
 				if (identities && rule.patternIdentity && identities[rule.tool] && identities[rule.tool] !== rule.patternIdentity)
 					continue;
 				const samples = rule.hits + rule.misses;
-				const adoption = samples > 0 ? (rule.hits + PATTERN_POLICY.priorHits) / (samples + PATTERN_POLICY.priorSamples) : 1;
-				const score = (rule.occurrences / (total + 1)) * adoption;
+				const adoption = samples > 0 ? rule.hits / samples : 1;
+				const score = (rule.occurrences / total) * adoption;
 
 				const inputs: Record<string, unknown>[] =
 					rule.kind === "exact"
@@ -596,15 +591,15 @@ export function projectPatternAwareObservation(
 				const text = block.text.slice(0, remaining);
 				remaining -= text.length;
 				for (const raw of text.split(/\r?\n/)) {
-					const row = raw.trim();
-					if (!row) continue;
-					const match = /^(.+?):([1-9]\d*)(?::\d+)?(?::|\s|$)/.exec(row) ?? /^File "([^"]+)", line ([1-9]\d*)/.exec(row);
-					const name = match ? match[1] : !source.failed && !/^[([]/.test(row) && !/\s/.test(row) ? row : undefined;
-					if (!name || /^(?:~|\\\\|\/\/)/.test(name) || (path.sep === "/" && name.includes("\\"))) continue;
-					const target = baseIsFile && name === path.basename(base) ? base : path.resolve(baseDir, name);
-					const relative = relativeFilesystemPath(root, target);
-					if (!relative || (!match && statSync(target, { throwIfNoEntry: false }) === undefined)) continue;
-					add(slash(relative), match ? Number(match[2]) : undefined);
+					for (const token of raw.trim().split(/\s+/)) {
+						const cleaned = token.replace(/^["'`([{<]+|["'`)\]}>,;:]+$/g, "");
+						const name = cleaned.split(":")[0];
+						if (!name || /^(?:~|\\\\|\/\/)/.test(name) || (path.sep === "/" && name.includes("\\"))) continue;
+						const target = baseIsFile && name === path.basename(base) ? base : path.resolve(baseDir, name);
+						const relative = relativeFilesystemPath(root, target);
+						if (!relative || statSync(target, { throwIfNoEntry: false }) === undefined) continue;
+						add(slash(relative));
+					}
 				}
 			}
 		}

@@ -722,6 +722,7 @@ function assembleAgentExecutionHost(
 		GeneratorTurn,
 		Map<string, { input: string; run: Promise<SpeculativeRun<ToolSettlement> | undefined> }>
 	>();
+	const previewWrite = new WeakMap<GeneratorTurn, Promise<string | undefined>>();
 	const controllers = new WeakMap<GeneratorTurn, AbortController>();
 	let currentSettings: SpeculativeActionSettings = {
 		enabled: false,
@@ -803,7 +804,6 @@ function assembleAgentExecutionHost(
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
 	const activePreparedRuns = new Map<string, string>();
 	const supersededPreparedRuns = new Set<string>();
-	let activeActorUnbounded = 0;
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
 	};
@@ -1098,7 +1098,6 @@ function assembleAgentExecutionHost(
 			} else if (
 				local &&
 				!p.after &&
-				actionSemantics.effect(p.key) === "observation" &&
 				!(ownerTurn && terminalTurns.has(ownerTurn))
 			) {
 				unreleased.delete(id);
@@ -1369,7 +1368,6 @@ function assembleAgentExecutionHost(
 						local.evictRun(runningId);
 					}
 				}
-				if (closed || activeActorUnbounded > 0 || activePreparedRuns.size > 0) return;
 				for (const {
 					entry: [id, { key, binding }],
 					stale,
@@ -1431,7 +1429,6 @@ function assembleAgentExecutionHost(
 							),
 						)
 						.catch(() => {});
-					break;
 				}
 			})
 			.catch(() => {});
@@ -1508,34 +1505,45 @@ function assembleAgentExecutionHost(
 		previewActorCall: async (input, signal) => {
 			const turn = turns.get(input.turnID);
 			if (!turn || currentSettings.reuseEnabled === false || signal?.aborted) return;
-			const submit = () =>
-				turn
-					.issue(
-						{
-							source: "actor_preview",
-							group: "preview",
-							id: input.id ?? "preview",
-							tool: input.tool,
-							input: asRecord(input.args) ?? {},
-						},
-						{ signal },
-					)
-					.then((issued) => {
-						if (issued) {
-							void issued.run.completion.then(
-								(completion) => {
-									if (
-										completion.status === "completed" &&
-										!closed &&
-										!(turn.continuationSignal ?? turn.signal).aborted
-									)
-										turn.peers("actor_preview", [{ ...issued, output: completion.output }]);
-								},
-								() => undefined,
-							);
-						}
-						return issued?.run;
-					});
+			const isMutation = actionSemantics.definition(input.tool)?.effect === "workspace_mutation";
+			const submit = () => {
+				const priorWrite = previewWrite.get(turn);
+				const nextWrite = isMutation ? Promise.withResolvers<string | undefined>() : undefined;
+				if (nextWrite) previewWrite.set(turn, nextWrite.promise);
+				return (async () => {
+					let issued: Awaited<ReturnType<GeneratorTurn["issue"]>>;
+					try {
+						const after = priorWrite ? await priorWrite : undefined;
+						if (signal?.aborted) return undefined;
+						issued = await turn.issue(
+							{
+								source: "actor_preview",
+								group: "preview",
+								id: input.id ?? "preview",
+								tool: input.tool,
+								input: asRecord(input.args) ?? {},
+							},
+							{ after, signal },
+						);
+					} finally {
+						nextWrite?.resolve(issued?.run.runID);
+					}
+					if (issued) {
+						void issued.run.completion.then(
+							(completion) => {
+								if (
+									completion.status === "completed" &&
+									!closed &&
+									!(turn.continuationSignal ?? turn.signal).aborted
+								)
+									turn.peers("actor_preview", [{ ...issued, output: completion.output }]);
+							},
+							() => undefined,
+						);
+					}
+					return issued?.run;
+				})();
+			};
 			if (!input.id) return submit();
 			let issued = previews.get(turn);
 			if (!issued) previews.set(turn, (issued = new Map()));
@@ -1582,18 +1590,13 @@ function assembleAgentExecutionHost(
 					});
 				const actorEffect = action && actionSemantics.effect(action);
 				const isUnboundedActor = actorEffect === "unbounded";
-				if (isUnboundedActor) activeActorUnbounded++;
 				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
 				let result: Awaited<ReturnType<typeof session.execute>>;
 				try {
 					result = await measured(call, () => session.execute(call, { signal }));
 				} finally {
-					if (isUnboundedActor) activeActorUnbounded--;
 					let mutated = actorEffect === "workspace_mutation";
-					const turnHasUnbounded = Boolean(
-						turn && finalizedOutputs.get(turn)?.some((a) => actionSemantics.effect(a) === "unbounded"),
-					);
-					if (mutated && !turnHasUnbounded) local?.evictExclusiveBefore(performance.now(), false);
+					if (mutated) local?.evictExclusiveBefore(performance.now(), false);
 					if (preActorCursor) {
 						const delta = preActorCursor.manager.changesSince(preActorCursor);
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
@@ -1754,9 +1757,6 @@ function assembleAgentExecutionHost(
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
 			finalizedOutputs.set(turn, finalizedActions);
-			const hasUnboundedAction = finalizedActions.some(
-				(action) => actionSemantics.effect(action) === "unbounded",
-			);
 			const turnSeq = turnSequences.get(turn);
 			for (const [id, p] of [...predictions]) {
 				if (
@@ -1765,12 +1765,7 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.prediction.onRefuted?.();
-					if (
-						p.state.kind === "running" &&
-						!hasUnboundedAction &&
-						actionSemantics.effect(p.key) !== "observation"
-					)
-						void releaseRun(id);
+					if (p.state.kind === "running" && p.after) void releaseRun(id);
 				}
 			}
 		},

@@ -8,6 +8,7 @@ import { speculativeConfig } from "./config-schema.ts";
 import {
 	advanceFilesystemClock,
 	hashExecutableFile,
+	invalidateSharedFilesystemReadView,
 	mapFilesystem,
 	openAnonymousFilesystemFile,
 } from "./filesystem-evidence.ts";
@@ -383,6 +384,7 @@ async function startLinuxOverlayfs(
 				if (!normal) await unmount("post-termination unmount failed", true);
 				if (!(await waitForMountState(root, false, speculativeConfig().filesystem.overlayExitMs)))
 					throw failure(["remained mounted after process shutdown", ...failures].join("; "));
+				invalidateSharedFilesystemReadView();
 				if (failures.length) onDegraded?.(failures.join("; "));
 			} catch (error) {
 				onDegraded?.(`unsafe unmount failure: ${errorMessage(error)}`);
@@ -396,6 +398,7 @@ async function startLinuxOverlayfs(
 				throw failure("exited before mount was ready");
 		});
 		if (!ready) throw failure("mount timed out");
+		invalidateSharedFilesystemReadView();
 		// Prime fuse-overlayfs root opendir before capturing overlayRootStat so upperRoot's
 		// relatime does not spuriously advance during a tracee's first openat(O_DIRECTORY).
 		await readdir(root);

@@ -367,7 +367,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							? initialProcessPreparation(sourceRoot, invocation, parent)
 							: ({ kind: "full" } as const);
 					let preparation: { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } = initialPrep;
-					let observedRetries = 0;
+					let triedOversizeObserved = false;
 					let lastObserved: WorkspaceDirectoryReads | undefined =
 						initialPrep.kind === "observed" ? initialPrep.directories : undefined;
 					let triedObservedOperation = false;
@@ -488,7 +488,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								error instanceof Error &&
 								error.message.includes("workspace snapshot exceeds configured limits")
 							) {
-								if (lastObserved && observedRetries <= PROCESS_PREP_POLICY.oversizeObservedRetries) {
+								if (lastObserved && !triedOversizeObserved) {
+									triedOversizeObserved = true;
 									preparation = { kind: "observed", directories: lastObserved };
 									lastObserved = undefined;
 									continue;
@@ -516,12 +517,13 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								throw error;
 							if (error.plan.kind === "directories") {
 								const next = new Map(error.plan.directories);
+								const prev = preparation.kind === "observed" ? preparation.directories : undefined;
+								const expanded =
+									!prev ||
+									next.size > prev.size ||
+									[...next].some(([dir, depth]) => prev.get(dir) !== depth);
 								lastObserved = next;
-								if (++observedRetries <= PROCESS_PREP_POLICY.maxObservedRetries) {
-									preparation = { kind: "observed", directories: next };
-								} else {
-									preparation = { kind: "full" };
-								}
+								preparation = expanded ? { kind: "observed", directories: next } : { kind: "full" };
 							} else {
 								lastObserved = undefined;
 								preparation = { kind: "full" };
@@ -571,11 +573,6 @@ function processInvocation(value: unknown): ToolInvocation["process"] | undefine
 	}
 	return processValue;
 }
-const PROCESS_PREP_POLICY = Object.freeze({
-	maxObservedRetries: 2,
-	oversizeObservedRetries: 4,
-	maxSeededDirectories: 24,
-});
 /** Seed cwd ancestors and pure-file parent checkpoints for observed-directory in-memory mode. */
 function initialProcessPreparation(
 	sourceRoot: string,
@@ -588,7 +585,7 @@ function initialProcessPreparation(
 	const isExcludedPath = (relative: string) => relative.split("/").some((segment) => excludes.includes(segment));
 	const seedAncestors = (relativeDir: string): boolean => {
 		for (let cur = relativeDir; cur && cur !== "." && !cur.startsWith("..") && !directories.has(cur); ) {
-			if (directories.size >= PROCESS_PREP_POLICY.maxSeededDirectories || isExcludedPath(cur)) return false;
+			if (isExcludedPath(cur)) return false;
 			directories.set(cur, "entries");
 			const parentDir = path.posix.dirname(cur);
 			if (parentDir === cur) break;

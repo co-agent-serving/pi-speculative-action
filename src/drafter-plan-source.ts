@@ -24,10 +24,7 @@ import { canonicalToolObservation } from "./execution-world.ts";
 import { immutableSnapshot, stableValueHash } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 import { predictionLearning } from "./settlement.ts";
-const DRAFTER_POLICY = Object.freeze({
-	maxPrivateObsChars: 4096,
-	truncateHeadFraction: 0.75,
-});
+const MAX_PRIVATE_OBSERVATION_CHARS = 4096;
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
 	readonly reportedTokens: number;
@@ -113,7 +110,6 @@ export function createDrafterPlanSource(
 		report: ((tokens: number) => void) | undefined, force?: true | string,
 		onToolCall?: (call: AgentToolCall) => void,
 		continuation?: boolean,
-		singleCall?: boolean,
 	) => {
 		signal.throwIfAborted();
 		const maxOutput = batch.budgetPolicy.drafterMaxOutputTokens;
@@ -127,7 +123,7 @@ export function createDrafterPlanSource(
 			...(continuation ? { continuation: true } : {}),
 		};
 		const forced = !options.reasoning && force
-			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force, singleCall) }
+			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force) }
 			: {};
 		const response = await waitForCompletion(
 			budget.run({ model: batch.model, context, options: { ...options, ...forced, signal }, complete: input.complete })
@@ -182,7 +178,6 @@ export function createDrafterPlanSource(
 		after?: string,
 		allowCascade = true,
 		llmSignal?: AbortSignal,
-		singleCall = false,
 	): Promise<void> => {
 		const requestSignal = llmSignal ? AbortSignal.any([signal, llmSignal]) : signal;
 		await turn.request("drafter", depth ? "continuation" : "proposal", requestSignal, async (reqSignal, report) => {
@@ -254,7 +249,6 @@ export function createDrafterPlanSource(
 				true,
 				enqueueCall,
 				depth > 0,
-				singleCall,
 			);
 			if (!message) {
 				await issueChain;
@@ -347,7 +341,6 @@ export function createDrafterPlanSource(
 		after?: string,
 		temperature?: number,
 		llmSignal?: AbortSignal,
-		singleCall = false,
 	) => {
 		const peerSignal = turn.continuationSignal ?? turn.signal;
 		const batch = await prepare(turn);
@@ -366,7 +359,7 @@ export function createDrafterPlanSource(
 			[...results],
 		);
 		const options = temperature === undefined ? batch.options : { ...batch.options, temperature };
-		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, false, llmSignal, singleCall);
+		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, false, llmSignal);
 	};
 	const source: CallGenerator = {
 		async start(turn) {
@@ -383,8 +376,6 @@ export function createDrafterPlanSource(
 						"drafter:" + turn.startInput.turnID + ":" + index,
 						0, undefined,
 						true,
-						undefined,
-						index > 0,
 					),
 				),
 			);
@@ -392,7 +383,6 @@ export function createDrafterPlanSource(
 		async peers(turn, source, peers) {
 			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
 			const writers = peers.filter((p) => p.effect !== "observation");
-			if (writers.length > 1) return;
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
@@ -403,10 +393,7 @@ export function createDrafterPlanSource(
 				obs.map((o) => o.message),
 				stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key])),
 				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
-				writers[0]?.run.runID,
-				undefined,
-				undefined,
-				true,
+				writers.at(-1)?.run.runID,
 			);
 		},
 	};
@@ -420,7 +407,6 @@ export function createDrafterPlanSource(
 export function forceToolChoice(
 	inherited: SimpleStreamOptions["onPayload"],
 	tool?: string,
-	singleCall = false,
 ): SimpleStreamOptions["onPayload"] {
 	return async (payload, model) => {
 		const next = (await inherited?.(payload, model)) ?? payload;
@@ -434,9 +420,7 @@ export function forceToolChoice(
 						? { type: "function", name: tool }
 						: undefined;
 		if (!forced || !next || typeof next !== "object" || !("tools" in next)) return next;
-		return singleCall && (model.api.startsWith("openai-") || model.api === "azure-openai-responses")
-			? { ...next, tool_choice: forced, parallel_tool_calls: false }
-			: { ...next, tool_choice: forced };
+		return { ...next, tool_choice: forced };
 	};
 }
 const FORCED_TOOL_CHOICE: Readonly<Record<string, unknown>> = {
@@ -447,7 +431,7 @@ const FORCED_TOOL_CHOICE: Readonly<Record<string, unknown>> = {
 	"openai-codex-responses": "required",
 };
 function truncateObservationContent(content: ToolResultMessage["content"]): ToolResultMessage["content"] {
-	let remaining: number = DRAFTER_POLICY.maxPrivateObsChars;
+	let remaining = MAX_PRIVATE_OBSERVATION_CHARS;
 	const out: ToolResultMessage["content"] = [];
 	for (const part of content) {
 		if (part.type !== "text") {
@@ -459,11 +443,9 @@ function truncateObservationContent(content: ToolResultMessage["content"]): Tool
 			out.push(part);
 			remaining -= part.text.length;
 		} else {
-			const head = Math.max(0, Math.floor(remaining * DRAFTER_POLICY.truncateHeadFraction));
-			const tail = Math.max(0, remaining - head);
 			out.push({
 				type: "text",
-				text: `${part.text.slice(0, head)}\n...[truncated ${part.text.length - remaining} chars]...\n${tail ? part.text.slice(-tail) : ""}`,
+				text: `${part.text.slice(0, remaining)}\n...[truncated ${part.text.length - remaining} chars]`,
 			});
 			remaining = 0;
 		}

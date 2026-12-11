@@ -41,11 +41,7 @@ export interface ActorProbeSnapshot extends Readonly<
 > {
 	readonly attempt: number;
 }
-const FORK_PROBING_POLICY = Object.freeze({
-	batchIdHashLength: 32,
-	prewarmWaitMaxMs: 3500,
-	reasoningBoundary: /[.!?。！？]\s|\n/,
-});
+const BATCH_ID_HASH_LENGTH = 32;
 interface PendingFork {
 	readonly reuseFeedback?: unknown;
 	readonly promise: Promise<readonly ActorForkActionBatch[]>;
@@ -199,13 +195,6 @@ export class ActorForkPlanSource {
 	}
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
 		if (pending.phase !== "ready" || pending.stopped || pending.outputChunks <= pending.lastProbedChunks)
-			return undefined;
-		// Probe on new text or any completed reasoning sentence/line so single-paragraph turns also fork without duplicating t=0 drafter guesses.
-		const newReasoning = pending.reasoning.slice(Math.max(0, pending.lastProbedReasoningLength - 1));
-		if (
-			pending.content.length <= pending.lastProbedContentLength &&
-			!FORK_PROBING_POLICY.reasoningBoundary.test(newReasoning)
-		)
 			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
@@ -633,7 +622,7 @@ export class SelfSpeculationCoordinator {
 					options: {
 						...forkPayload(settings),
 						...(streamFork ? { stream: true } : {}),
-						...(prewarmWait ? { prewarm_wait_ms: Math.min(FORK_PROBING_POLICY.prewarmWaitMaxMs, settings.timeoutMs) } : {}),
+						...(prewarmWait ? { prewarm_wait_ms: settings.timeoutMs } : {}),
 					},
 				},
 				settings,
@@ -804,7 +793,7 @@ export class SelfSpeculationCoordinator {
 		while (state.dirty && state.requestID) {
 			state.dirty = false;
 			const settings = state.settings;
-			const candidates = rankedCandidates([...state.candidates.values()].filter(hasExternalCandidateSource)).slice(0, settings.maxCandidates);
+			const candidates = [...state.candidates.values()].filter(hasExternalCandidateSource).slice(0, settings.maxCandidates);
 			if (!candidates.length) continue;
 			const receipt = await this.post(
 				settings.candidatePath,
@@ -1016,15 +1005,6 @@ function hasExternalCandidateSource(candidate: CandidateRecord): boolean {
 	for (const source of candidate.sources) if (source !== "self-speculation") return true;
 	return false;
 }
-function rankedCandidates(candidates: Iterable<CandidateRecord>) {
-	return [...candidates].sort(
-		(left, right) =>
-			left.horizon - right.horizon ||
-			right.sources.size - left.sources.size ||
-			left.depth - right.depth ||
-			left.sequence - right.sequence,
-	);
-}
 function contextPayload(context: Context) {
 	return {
 		system_prompt: context.systemPrompt,
@@ -1139,7 +1119,7 @@ function parsedSidecarActionCall(value: unknown, fallbackIndex: number) {
 	return { index, ...(callID ? { callID } : {}), ...(format ? { format } : {}), tool, input };
 }
 const sidecarActionBatchID = (fingerprint: string): string =>
-	`fork:${hash("sha256", fingerprint).slice(0, FORK_PROBING_POLICY.batchIdHashLength)}`;
+	`fork:${hash("sha256", fingerprint).slice(0, BATCH_ID_HASH_LENGTH)}`;
 const uniqueStrings = (value: unknown): string[] => [
 	...new Set(array(value).map(nonEmptyString).filter((item): item is string => item !== undefined)),
 ];

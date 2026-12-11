@@ -346,11 +346,18 @@ export function executionDomainProof(
 				}
 				return hasSymlink;
 			};
+			const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 			try {
 				for (const input of dependencies) {
 					if (input.kind === "lock") {
-						reason = "unobserved_lock";
-						supported = false;
+						const target = resolve(input.path);
+						if (!target) {
+							reason = "unmapped_path";
+							supported = false;
+							continue;
+						}
+						observe(target, true);
+						locks.push({ path: target, exclusive: input.exclusive });
 						continue;
 					}
 					for (const logical of [input.path, ...(input.kind === "file" ? (input.aliases ?? []) : [])]) {
@@ -408,6 +415,27 @@ export function executionDomainProof(
 						return false;
 					}
 					if (!unchanged()) return false;
+					if (locks.length) {
+						const lines = readFileSync("/proc/locks", "utf8").split("\n");
+						const hex = (value: bigint) => value.toString(16).padStart(2, "0");
+						for (const lock of locks) {
+							const info = lstatSync(lock.path, { bigint: true });
+							if (!info.isFile()) {
+								reason = "lock_target_changed";
+								return false;
+							}
+							const { dev } = info;
+							const object = `${hex(((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn))}:${hex((dev & 0xffn) | ((dev >> 12n) & ~0xffn))}:${info.ino}`;
+							const held = lines.some((line) => {
+								const [, access, locked] = /^\d+:\s+\w+\s+\w+\s+(READ|WRITE)\s+\S+\s+(\S+)\s/.exec(line) ?? [];
+								return locked === object && (lock.exclusive || access === "WRITE");
+							});
+							if (held) {
+								reason = "lock_held";
+								return false;
+							}
+						}
+					}
 					if (statSync("/proc/self/ns/mnt", { bigint: true }).ino !== namespace.ino) {
 						reason = "mount_namespace_changed";
 						return false;

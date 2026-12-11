@@ -811,6 +811,10 @@ let sharedReadView:
 			references: number;
 	  }
 	| undefined;
+/** Force subsequent shared captures to clone a fresh detached mount tree after local mount/unmount transitions. */
+export function invalidateSharedFilesystemReadView(): void {
+	sharedReadView = undefined;
+}
 const scopedReadView = new AsyncLocalStorage<{
 	held?: typeof sharedReadView;
 }>();
@@ -849,9 +853,17 @@ export async function withFilesystemReadView<T>(
 	try {
 		const owned = await shared.view;
 		const scope = scopedReadView.getStore();
-		if (scope && !scope.held && sharedReadView === shared) {
+		if (scope && sharedReadView === shared && scope.held !== shared) {
+			const previous = scope.held;
 			shared.references++;
 			scope.held = shared;
+			if (previous && !--previous.references) {
+				if (sharedReadView === previous) sharedReadView = undefined;
+				await previous.view.then(
+					(view) => view.close(),
+					() => {},
+				);
+			}
 		}
 		const callerView = owned.forkScope();
 		const result = await capture(callerView);
