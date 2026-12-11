@@ -132,6 +132,7 @@ import {
 	byteStreamContextKey,
 	captureProcessContext,
 	captureProcessScheduling,
+	checkReplayableDescriptors,
 	forkedProcessScheduling,
 	hasDistinctObservedStderr,
 	hasObservedOutputStreams,
@@ -3476,8 +3477,17 @@ export class LinuxProcessReuseBackend {
 		this.add(undefined, "requests");
 		try {
 			process.signal?.throwIfAborted();
-			(await this.resolveReady()).collector.check();
+			const reuseEnabled = observation?.reuseEnabled !== false;
+			if (!learning && !record && !reuseEnabled) {
+				this.add(undefined, "misses");
+				return measured({ kind: "continue" });
+			}
 			const sourceRoot = path.resolve(process.sourceRoot);
+			const descriptorNames = checkReplayableDescriptors(process.pid);
+			if (!pathContains(sourceRoot, readlinkSync(`/proc/${process.pid}/cwd`))) {
+				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
+				return measured({ kind: "continue" });
+			}
 			const installed = `/proc/${process.pid}/exe`;
 			const name = readlinkSync(installed);
 			const installedStat = statSync(installed, { bigint: true });
@@ -3494,7 +3504,7 @@ export class LinuxProcessReuseBackend {
 				});
 			}
 			const available =
-				observation?.reuseEnabled !== false &&
+				reuseEnabled &&
 				(this.handoffs.mayHaveExecutable(executablePath) ||
 					(await this.store.mayHaveCertificates(executablePath, process.signal)) ||
 					this.handoffs.mayHaveExecutable(executablePath));
@@ -3503,7 +3513,7 @@ export class LinuxProcessReuseBackend {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
-			const snapshot = await inspectHeldExecProcess(process.pid, executable);
+			const snapshot = await inspectHeldExecProcess(process.pid, executable, true, descriptorNames);
 			if (!validProcessContext(snapshot.context)) throw new Error("held process descriptors are not replayable");
 			if (!pathContains(sourceRoot, snapshot.cwd)) {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");

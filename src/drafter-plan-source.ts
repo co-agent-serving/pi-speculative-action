@@ -27,6 +27,7 @@ import { predictionLearning } from "./settlement.ts";
 const DRAFTER_POLICY = Object.freeze({
 	maxPrivateObsChars: 4096,
 	truncateHeadFraction: 0.75,
+	assumedInFlightSuccessText: "Command exited with status 0.",
 });
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
@@ -113,6 +114,7 @@ export function createDrafterPlanSource(
 		report: ((tokens: number) => void) | undefined, force?: true | string,
 		onToolCall?: (call: AgentToolCall) => void,
 		continuation?: boolean,
+		singleCall?: boolean,
 	) => {
 		signal.throwIfAborted();
 		const maxOutput = batch.budgetPolicy.drafterMaxOutputTokens;
@@ -126,7 +128,7 @@ export function createDrafterPlanSource(
 			...(continuation ? { continuation: true } : {}),
 		};
 		const forced = !options.reasoning && force
-			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force) }
+			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force, singleCall) }
 			: {};
 		const response = await waitForCompletion(
 			budget.run({ model: batch.model, context, options: { ...options, ...forced, signal }, complete: input.complete })
@@ -180,8 +182,12 @@ export function createDrafterPlanSource(
 		depth = 0,
 		after?: string,
 		allowCascade = true,
+		llmSignal?: AbortSignal,
+		singleCall = false,
 	): Promise<void> => {
-		await turn.request("drafter", depth ? "continuation" : "proposal", signal, async (signal, report) => {
+		const requestSignal = llmSignal ? AbortSignal.any([signal, llmSignal]) : signal;
+		await turn.request("drafter", depth ? "continuation" : "proposal", requestSignal, async (reqSignal, report) => {
+			const runSignal = llmSignal ? signal : reqSignal;
 			const members: (DrafterCall & {
 				issued?: GeneratedCall;
 				started: number;
@@ -200,7 +206,7 @@ export function createDrafterPlanSource(
 				const index = streamedIDs.size;
 				streamedIDs.add(call.id);
 				issueChain = issueChain.then(async () => {
-					if (signal.aborted) return;
+					if (runSignal.aborted) return;
 					const member: (typeof members)[number] = { call, started: performance.now() };
 					const issued = await turn.issue(
 						{
@@ -224,7 +230,7 @@ export function createDrafterPlanSource(
 								}
 							},
 						},
-						{ after, previousWrite, signal },
+						{ after, previousWrite, signal: runSignal },
 					);
 					member.action = issued?.key;
 					member.issued = issued;
@@ -235,8 +241,8 @@ export function createDrafterPlanSource(
 							const turnDone = depth > 0 ? (turn.continuationSignal ?? turn.signal).aborted : turn.signal.aborted;
 							if (!turnDone) void turn.session.release(issued.run.runID);
 						};
-						if (signal.aborted) withdraw();
-						else signal.addEventListener("abort", withdraw, { once: true });
+						if (runSignal.aborted) withdraw();
+						else runSignal.addEventListener("abort", withdraw, { once: true });
 					}
 					if (issued && issued.effect !== "observation") previousWrite = issued.run.runID;
 				});
@@ -244,11 +250,12 @@ export function createDrafterPlanSource(
 			const message = await completeRequest(
 				batch,
 				batch.context,
-				signal,
+				reqSignal,
 				report,
 				true,
 				enqueueCall,
 				depth > 0,
+				singleCall,
 			);
 			if (!message) {
 				await issueChain;
@@ -263,7 +270,7 @@ export function createDrafterPlanSource(
 			}
 			await issueChain;
 			if (!calls.length || !uniqueIDs || duplicateStreamedID) return 0;
-			if (signal.aborted) return 0;
+			if (runSignal.aborted) return 0;
 			const results = members.map(async (member) => {
 				if (!member.issued) return;
 				const result = await member.issued.run.completion;
@@ -340,10 +347,12 @@ export function createDrafterPlanSource(
 		group: string,
 		after?: string,
 		temperature?: number,
+		llmSignal?: AbortSignal,
+		singleCall = false,
 	) => {
 		const peerSignal = turn.continuationSignal ?? turn.signal;
 		const batch = await prepare(turn);
-		if (!batch || peerSignal.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
+		if (!batch || peerSignal.aborted || llmSignal?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
 		const tState = stateFor(turn);
 		if (tState.continued.has(contKey)) return;
 		tState.continued.add(contKey);
@@ -358,7 +367,7 @@ export function createDrafterPlanSource(
 			[...results],
 		);
 		const options = temperature === undefined ? batch.options : { ...batch.options, temperature };
-		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, false);
+		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, false, llmSignal, singleCall);
 	};
 	const source: CallGenerator = {
 		async start(turn) {
@@ -375,15 +384,14 @@ export function createDrafterPlanSource(
 						"drafter:" + turn.startInput.turnID + ":" + index,
 						0, undefined,
 						index === 0,
+						undefined,
+						index > 0,
 					),
 				),
 			);
 		},
 		async peers(turn, source, peers) {
-			// Continue from confirmed streaming Actor calls (actor_preview) or completed self-speculation workspace edits.
-			const canContinueSelfSpec =
-				source === "self-speculation" && peers.some((p) => p.effect === "workspace_mutation");
-			if ((source !== "actor_preview" && !canContinueSelfSpec) || !enabled(turn) || !peers.length) return;
+			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
 			const tState = stateFor(turn);
 			const maxContinuations = normalizeDrafterRequestSettings(turn.settings.sourceConfig).drafterMaxDepth;
 			if (tState.peerContinuations >= maxContinuations) return;
@@ -403,6 +411,34 @@ export function createDrafterPlanSource(
 				writers[0]?.run.runID,
 			);
 		},
+		async onActorExecuting(turn, action, signal) {
+			if (!enabled(turn) || signal.aborted) return;
+			const call: AgentToolCall = {
+				type: "toolCall",
+				id: "inflight:" + action.hash,
+				name: action.tool,
+				arguments: { ...action.input },
+			};
+			const syntheticResult: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text", text: DRAFTER_POLICY.assumedInFlightSuccessText }],
+				isError: false,
+				timestamp: Date.now(),
+			};
+			await continueFrom(
+				turn,
+				[call],
+				[syntheticResult],
+				stableValueHash(["inflight", action.key]),
+				"drafter:inflight:" + turn.startInput.turnID + ":" + action.hash,
+				undefined,
+				0,
+				signal,
+				true,
+			);
+		},
 	};
 	return {
 		source,
@@ -414,6 +450,7 @@ export function createDrafterPlanSource(
 export function forceToolChoice(
 	inherited: SimpleStreamOptions["onPayload"],
 	tool?: string,
+	singleCall = false,
 ): SimpleStreamOptions["onPayload"] {
 	return async (payload, model) => {
 		const next = (await inherited?.(payload, model)) ?? payload;
@@ -426,9 +463,10 @@ export function forceToolChoice(
 					: FORCED_TOOL_CHOICE[model.api]
 						? { type: "function", name: tool }
 						: undefined;
-		return forced && next && typeof next === "object" && "tools" in next
-			? { ...next, tool_choice: forced }
-			: next;
+		if (!forced || !next || typeof next !== "object" || !("tools" in next)) return next;
+		return singleCall && (model.api.startsWith("openai-") || model.api === "azure-openai-responses")
+			? { ...next, tool_choice: forced, parallel_tool_calls: false }
+			: { ...next, tool_choice: forced };
 	};
 }
 const FORCED_TOOL_CHOICE: Readonly<Record<string, unknown>> = {

@@ -26,7 +26,6 @@ import {
 	normalizeSpeculativeAgentSettings,
 	sdkCallbackTool,
 	sdkToolInvocation,
-	type ActionDrafterBudgetSnapshot,
 	type CreateSpeculativeActionHostOptions,
 } from "./agent-integration.ts";
 import {
@@ -34,18 +33,11 @@ import {
 	resolveSpeculativeConfig,
 	SpeculativeActionSettingsStore,
 	SpeculativeConfiguration,
-	speculativeConfig,
 	withSpeculativeConfig,
 	type SpeculativeActionPackageSettings,
-	type SpeculativeSettingsScope,
 } from "./config-schema.ts";
 import { DrafterTaskBudget, forceToolChoice } from "./drafter-plan-source.ts";
-import {
-	executionCapabilityStatus,
-	type ExecutionWorldDiagnosticSnapshot,
-	type ExecutionWorldHealthState,
-	type WorldReuseMetrics,
-} from "./execution-world.ts";
+import type { ExecutionWorldDiagnosticSnapshot, WorldReuseMetrics } from "./execution-world.ts";
 import { LinuxProcessReuseBackend } from "./linux-process-backend.ts";
 import {
 	adaptProcessToolOperations,
@@ -63,7 +55,6 @@ import {
 	resolvePiToolInvocation,
 } from "./pi-tool-invocation.ts";
 import { asRecord, errorMessage } from "./primitives.ts";
-import type { SpeculativeActionEvent } from "./settlement.ts";
 import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import {
 	SelfSpeculationCoordinator,
@@ -84,16 +75,14 @@ export type SpeculativeActionMetrics = SpeculativeTraceSummary & {
 	readonly actorProcessReuse: WorldReuseMetrics;
 	readonly selfSpeculation?: SelfSpeculationCoordinatorSnapshot;
 };
-type ToolCapabilityRow = Readonly<Record<"replay" | "observe" | "fork", ExecutionWorldHealthState>>;
 export type ExecutionRoutesSnapshot = {
 	readonly worlds: readonly ExecutionWorldDiagnosticSnapshot[];
 	readonly actorProcessReplay?: ProcessRouteSnapshot;
 	readonly primaryIDs: ReadonlySet<string>;
-	readonly searchDetail?: string;
 };
 export type SpeculativeSettingsStore = Pick<
 	SpeculativeActionSettingsStore,
-	"scope" | "load" | "effective" | "editable" | "setEffective" | "clear" | "setScope" | "flush"
+	"scope" | "load" | "effective" | "editable" | "setEffective" | "clear" | "flush"
 >;
 type SpeculativeActionController = Readonly<Awaited<ReturnType<typeof installController>>>;
 export interface SpeculativeActionExtensionDependencies {
@@ -137,21 +126,6 @@ export function normalizeSpeculativeActionSettings(input: SpeculativeActionPacka
 			nativeFallback: input?.executionRouting?.nativeFallback !== false,
 		},
 	} as const;
-}
-export function formatSpeculativeActionStatus(input: {
-	readonly settings: EffectiveSpeculativeActionSettings;
-	readonly metrics: SpeculativeActionMetrics;
-}): string {
-	const { settings, metrics } = input;
-	const cache = metrics.cache;
-	return [
-		`spec=${onOff(settings.enabled)} reuse=${onOff(settings.reuseEnabled)} drafter=${onOff(settings.drafterEnabled)} pattern=${onOff(settings.patternAware.enabled)} selfSpec=${onOff(settings.selfSpeculation.enabled)}`,
-		`reused=${formatRatio(metrics.speculativeHits, metrics.actorActions)} (${metrics.exactReuseHits} exact, ${metrics.inputReuseHits} inputs) predictions=${formatRatio(metrics.predictionsMatched, metrics.predictionsObserved)} matched, ${formatRatio(metrics.predictionsAdopted, metrics.predictionsMatched)} adopted`,
-		`candidates=${metrics.candidateStarted} started/${metrics.candidateSucceeded} ok/${metrics.candidateFailed} fail/${metrics.candidateCancelled} cancel`,
-		metrics.tasks > 0 ? `timing (${metrics.tasks}): ${formatTaskTiming(metrics)}` : "timing: n/a",
-		`cache=${cache.resultEntries}/${cache.cacheCapacity} (${formatBytes(cache.resultBytes)}/${formatBytes(cache.cacheByteCapacity ?? 0)}), jobs=${cache.inFlightJobs}, branches=${cache.branchEntries}`,
-		...(metrics.lastSourceFailure ? [`lastSourceFailure=${metrics.lastSourceFailure}`] : []),
-	].join("\n");
 }
 export function createSpeculativeActionExtension(
 	dependencies: SpeculativeActionExtensionDependencies = {},
@@ -249,7 +223,6 @@ async function installController(
 	let lastTurnID: string | undefined;
 	let turnSequence = 0;
 	let turnTools: readonly AgentTool[] = [];
-	const recentEvents: string[] = [];
 	let actorDispatched: PromiseWithResolvers<void> | undefined;
 	const releaseActorDispatched = () => {
 		actorDispatched?.resolve();
@@ -488,10 +461,6 @@ async function installController(
 			currentSettings.reuseEnabled && currentSettings.executionRouting.nativeFallback,
 		),
 		primaryIDs: primaryExecutionWorldIDs,
-		searchDetail:
-			!closedSearchEnabled() || (search && !search.profile)
-				? "Native Pi"
-				: `${currentSettings.searchExecution === "captured" ? "Captured search" : "Native Pi"}; ${search?.profile ? [...search.profile.invocations.keys()].join(", ") + " prepared" : "not checked"}`,
 	});
 	const agentTools = new Map(
 		[
@@ -514,27 +483,6 @@ async function installController(
 	);
 	const selectTool = (tool: AgentTool) =>
 		(isStockSdkTool(tool) && agentTools.get(tool.name)) || sdkCallbackTool(tool);
-	const toolCapabilities = () => {
-		const { worlds, actorProcessReplay } = executionRoutes();
-		const states = new Map<string, ToolCapabilityRow>();
-		for (const source of sdk.tools()) {
-			const selected = selectTool(source);
-			const tool = selected.name;
-			const captured = closedSearchEnabled() ? search?.profile?.invocations.get(tool) : undefined;
-			const requirements =
-				agentTools.get(tool) === selected
-					? (captured?.semantics?.requirements ?? PI_ACTION_SEMANTICS.requirements(tool))
-					: sdkToolInvocation(selected, latestContext.cwd).semantics?.requirements;
-			const capability = (mode: "speculation" | "observation") =>
-				requirements ? executionCapabilityStatus(requirements, worlds, mode, tool).state : "unavailable";
-			const fork = capability("speculation");
-			const observe = capability("observation");
-			const actor =
-				requirements && actorProcessReplay ? processRouteCapability(actorProcessReplay.state) : "unavailable";
-			states.set(tool, { fork, observe, replay: bestCapabilityState([fork, observe, actor]) });
-		}
-		return states;
-	};
 	const visibleMetrics = (): SpeculativeActionMetrics => ({
 		...currentMetrics,
 		actorProcessReuse: processWorld.actorMetrics(),
@@ -542,7 +490,11 @@ async function installController(
 	});
 	function renderFooter(): void {
 		if (!ui) return;
-		ui.setStatus(STATUS_KEY, formatSpeculativeFooter(settings(), visibleMetrics(), executionRoutes()));
+		const m = visibleMetrics();
+		const sp = m.tasks > 0 ? toolSpeedup(m) : null;
+		const routes = executionRoutes();
+		const ready = routes.worlds.filter((w) => w.state === "ready" || w.observation?.state === "ready").length;
+		ui.setStatus(STATUS_KEY, `spec:${settings().enabled ? "on" : "off"} · ${sp === null ? "n/a" : `${sp.toFixed(2)}x`} · reused ${m.speculativeHits}/${m.actorActions} · worlds ${ready}/${routes.worlds.length}`);
 	}
 	const host = (dependencies.createHost ?? createSpeculativeActionHost)(sessionID, {
 		cwd: context.cwd,
@@ -577,9 +529,6 @@ async function installController(
 		patternWorkspaceIdentity,
 		onEvent: (event) => {
 			currentMetrics = reduceSpeculativeTrace(currentMetrics, event);
-			recentEvents.push(formatSpeculativeActionEvent(event));
-			if (recentEvents.length > speculativeConfig().runtime.recentEvents)
-				recentEvents.splice(0, recentEvents.length - speculativeConfig().runtime.recentEvents);
 			renderFooter();
 		},
 	});
@@ -611,30 +560,24 @@ async function installController(
 	const controller = {
 		settings,
 		editableSettings: () => normalizeSpeculativeActionSettings(settingsStore.editable()),
-		settingsScope: () => settingsStore.scope,
-		setSettingsScope: (scope: SpeculativeSettingsScope) => settingsStore.setScope(scope),
-		toolCapabilities,
-		recentEvents: (): readonly string[] => [...recentEvents],
 		refreshExecutionDiagnostics,
 		executionRoutes,
 		maintainExecutionStorage: async (operation: "gc" | "clear") => {
 			let entries = 0;
 			let artifacts = 0;
-			let bytes = 0;
 			let failed = 0;
 			for (const control of controls) {
 				try {
 					const result = await control.maintain(operation);
 					entries += result.removedEntries;
 					artifacts += result.removedArtifacts;
-					bytes += result.removedBytes;
 				} catch {
 					failed++;
 				}
 			}
 			await recoverSpeculation(() => refreshExecutionDiagnostics(true));
 			return {
-				text: `Reusable command history ${operation === "gc" ? "reclaimed" : "cleared"}: ${entries} entries, ${artifacts} artifacts, ${formatBytes(bytes)}${failed ? `; ${failed} execution worlds failed` : ""}.`,
+				text: `Reusable command history ${operation === "gc" ? "reclaimed" : "cleared"}: ${entries} entries, ${artifacts} artifacts${failed ? `; ${failed} execution worlds failed` : ""}.`,
 				failed: failed > 0,
 			};
 		},
@@ -773,13 +716,18 @@ async function installController(
 			else selfSpeculation.endTurn();
 			if (terminal) lastTurnID = undefined;
 		},
-		statusText: () =>
-			[
-				formatSpeculativeActionStatus({ settings: settings(), metrics: visibleMetrics() }),
-				formatDrafterBudgetStatus(host.drafterBudgetSnapshot()),
-				formatSelfSpeculationStatus(selfSpeculation.snapshot()),
-				executionWorldSummary(toolCapabilities(), executionRoutes()),
-			].join("\n"),
+		statusText: () => {
+			const s = settings();
+			const m = visibleMetrics();
+			const sp = m.tasks > 0 ? toolSpeedup(m) : null;
+			const ss = selfSpeculation.snapshot();
+			return [
+				`spec=${s.enabled ? "on" : "off"} reuse=${s.reuseEnabled ? "on" : "off"} drafter=${s.drafterEnabled ? "on" : "off"} pattern=${s.patternAware.enabled ? "on" : "off"} selfSpec=${s.selfSpeculation.enabled ? "on" : "off"}`,
+				`reused=${m.speculativeHits}/${m.actorActions} (${m.exactReuseHits} exact, ${m.inputReuseHits} inputs) speedup=${sp === null ? "n/a" : `${sp.toFixed(2)}x`} hidden=${Math.round(m.hiddenComputeMs)}ms/${Math.round(m.toolComputeMs ?? 0)}ms`,
+				`drafter=${host.drafterBudgetSnapshot().budget.requests} reqs selfSpec=${ss.forkCompletions}/${ss.forkRequests} forks D3=${ss.verifiedAcceptedDraftTokens}/${ss.verifiedDraftTokens}`,
+				...executionRoutes().worlds.map((w) => `${w.id}: ${w.state} (${w.detail})`),
+			].join("\n");
+		},
 		dispose: () => {
 			releaseActorDispatched();
 			sdk.dispose();
@@ -854,73 +802,25 @@ function loadPiToolSettings(context: ExtensionContext) {
 		autoResizeImages: settings.getImageAutoResize(),
 	};
 }
-async function runCommand(
-	args: string,
-	ctx: ExtensionContext,
-	controller: SpeculativeActionController | undefined,
-): Promise<void> {
-	if (!controller) {
-		ctx.ui.notify("Speculative action runtime is unavailable.", "error");
-		return;
-	}
-	const { ui } = ctx;
-	const command = args.trim().toLowerCase();
-	if (command === "on" || command === "off") {
-		const enabled = command === "on";
-		const saved = await controller.setSettings({ ...controller.editableSettings(), enabled }).then(
-			() => "",
-			(error: unknown) => ` (not saved: ${errorMessage(error)})`,
-		);
-		const effective = controller.settings();
-		ui.notify(
-			`Speculative production ${effective.enabled ? "enabled" : "disabled"}${effective.enabled === enabled ? "" : " by the active project settings"}${saved}. Cache & reuse: ${onOff(effective.reuseEnabled)}; observation and learning remain active.`,
-			saved ? "warning" : "info",
-		);
-		return;
-	}
-	if (command === "reset") {
+async function runCommand(args: string, ctx: ExtensionContext, controller: SpeculativeActionController | undefined): Promise<void> {
+	if (!controller) return void ctx.ui.notify("Speculative action runtime is unavailable.", "error");
+	const cmd = args.trim().toLowerCase();
+	if (cmd === "on" || cmd === "off") {
+		const saved = await controller.setSettings({ ...controller.editableSettings(), enabled: cmd === "on" }).then(() => "", (e: unknown) => ` (not saved: ${errorMessage(e)})`);
+		const s = controller.settings();
+		ctx.ui.notify(`Speculation ${s.enabled ? "on" : "off"}, reuse ${s.reuseEnabled ? "on" : "off"}${saved}.`, saved ? "warning" : "info");
+	} else if (cmd === "reset") {
 		await controller.setSettings(undefined);
-		ui.notify("Active speculative action settings reset.", "info");
-	} else if (command === "events") {
-		ui.notify(controller.recentEvents().join("\n") || "No speculative action events recorded yet.", "info");
-	} else if (command === "status" || !command) {
+		ctx.ui.notify("Speculative action settings reset.", "info");
+	} else if (cmd === "status" || !cmd) {
 		await recoverSpeculation(() => controller.refreshExecutionDiagnostics(true));
-		ui.notify(controller.statusText(), "info");
-	} else if (command === "gc" || command === "clear") {
-		const report = await recoverSpeculation(() => controller.maintainExecutionStorage(command));
-		ui.notify(report?.text ?? "Reusable command history maintenance failed.", report && !report.failed ? "info" : "warning");
+		ctx.ui.notify(controller.statusText(), "info");
+	} else if (cmd === "gc" || cmd === "clear") {
+		const report = await recoverSpeculation(() => controller.maintainExecutionStorage(cmd));
+		ctx.ui.notify(report?.text ?? "Maintenance failed.", report && !report.failed ? "info" : "warning");
 	} else {
-		ui.notify("Usage: /speculative-action [on|off|status|events|reset|gc|clear]", "warning");
+		ctx.ui.notify("Usage: /speculative-action [on|off|status|reset|gc|clear]", "warning");
 	}
-}
-export function formatSpeculativeActionEvent(event: SpeculativeActionEvent<string>): string {
-	const head = `[${event.type}] turn ${compactEventText(event.turnID)}`;
-	if (event.type === "task") return `${head} · ${formatTaskTiming(event.timing)}`;
-	if (event.type === "source_request")
-		return `${head} · ${event.request.request.source} ${event.request.settlement.status} ${formatDuration(event.request.durationMs)}`;
-	if (event.type === "prediction") {
-		const s = event.settlement;
-		const outcome = s.observation === "unobserved" ? `unobserved ${causeSummary(s.cause)}`
-			: !s.match.matched ? "unmatched"
-			: s.match.adoption.status === "adopted" ? "adopted" : `rejected ${causeSummary(s.match.adoption.cause)}`;
-		return `${head} · ${s.prediction.source} ${s.prediction.actionID} ${outcome}`;
-	}
-	if (event.type === "candidate") {
-		const { candidate: c, state: st } = event;
-		const detail = st.status === "running" ? compactEventText(c.predictedAction)
-			: st.status === "succeeded" ? formatDuration(st.executionMs)
-			: `${causeSummary(st.cause)} ${formatDuration(st.executionMs)}`;
-		return `${head} · ${c.id} ${c.tool} ${c.source} ${st.status} ${detail}`;
-	}
-	const { provider: p, tool } = event.settlement;
-	return `${head} · ${tool} ${p.kind === "speculative" ? p.match.kind : `${p.origin} ${formatDuration(p.durationMs)}`} ${compactEventText(event.actualAction)}`;
-}
-const causeSummary = (v: { readonly stage: string; readonly code: string; readonly detail?: string }) =>
-	`${v.stage}:${v.code}${v.detail ? ` (${compactEventText(v.detail)})` : ""}`;
-function compactEventText(value: string): string {
-	const compact = value.replace(/\s+/g, " ").trim();
-	const limit = speculativeConfig().runtime.logCharacters;
-	return compact.length <= limit ? compact : `${compact.slice(0, Math.max(0, limit - 3))}...`;
 }
 function findExactModelReferenceMatch(reference: string, models: readonly Model<Api>[]): Model<Api> | undefined {
 	const normalized = reference.trim().toLowerCase();
@@ -931,54 +831,3 @@ function findExactModelReferenceMatch(reference: string, models: readonly Model<
 	const byID = models.filter((m) => m.id.toLowerCase() === normalized);
 	return byID.length === 1 ? byID[0] : undefined;
 }
-const onOff = (value: boolean) => (value ? "On" : "Off");
-const formatDrafterBudgetStatus = ({ budget }: ActionDrafterBudgetSnapshot) =>
-	`Drafter: ${budget.requests} reqs, ${budget.reportedTokens} tokens`;
-const formatSelfSpeculationStatus = (b: SelfSpeculationCoordinatorSnapshot) =>
-	`Self-spec: ${b.forkCompletions}/${b.forkRequests} forks, ${b.forkCandidates} cands, ${b.verifiedAcceptedDraftTokens}/${b.verifiedDraftTokens} D3, ${b.failures} err`;
-const bestCapabilityState = (states: readonly ExecutionWorldHealthState[]): ExecutionWorldHealthState =>
-	states.includes("ready") ? "ready" : states.includes("registered") ? "registered" : "unavailable";
-const processRouteCapability = (state: ProcessRouteSnapshot["state"]): ExecutionWorldHealthState =>
-	state === "ready" ? "ready" : state === "idle" || state === "probing" ? "registered" : "unavailable";
-function formatSpeculativeFooter(
-	settings: EffectiveSpeculativeActionSettings,
-	metrics: SpeculativeActionMetrics,
-	routes: ExecutionRoutesSnapshot,
-): string {
-	const ready = routes.worlds.filter((w) => w.state === "ready" || w.observation?.state === "ready").length;
-	return [
-		`spec:${settings.enabled ? "on" : "off"}`,
-		metrics.tasks > 0 ? formatTaskTiming(metrics) : "n/a",
-		`reused ${formatRatio(metrics.speculativeHits, metrics.actorActions)}`,
-		`worlds ${ready}/${routes.worlds.length}`,
-	].join(" · ");
-}
-function executionWorldSummary(tools: ReadonlyMap<string, ToolCapabilityRow>, routes: ExecutionRoutesSnapshot): string {
-	return [
-		...[...tools].map(([tool, c]) => `${tool}: replay=${c.replay} observe=${c.observe} fork=${c.fork}`),
-		...routes.worlds.map((w) => `${w.id}: ${w.state} (${w.detail})`),
-	].join("\n") || "Execution capabilities: unavailable";
-}
-type TimingSummary = Pick<SpeculativeTraceSummary, "toolComputeMs" | "hiddenComputeMs"> & {
-	readonly hiddenComputeIncomplete?: true;
-	readonly adoptionWaitMs?: number;
-};
-const formatTaskTiming = (t: TimingSummary) => {
-	const ratio = toolSpeedup(t);
-	const sp = ratio === null ? "n/a" : `${ratio.toFixed(2)}x`;
-	return `SpeedUp ${sp}; ${formatDuration(t.hiddenComputeMs)}/${formatDuration(t.toolComputeMs ?? NaN)} hidden${t.adoptionWaitMs === undefined ? "" : `; wait ${formatDuration(t.adoptionWaitMs)}`}`;
-};
-function formatDuration(ms: number): string {
-	if (!Number.isFinite(ms)) return "n/a";
-	const v = Math.max(0, ms);
-	return v > 0 && v < 1 ? "<1ms" : v < 1000 ? `${Math.round(v)}ms` : `${(v / 1000).toFixed(1)}s`;
-}
-function formatBytes(bytes: number): string {
-	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-	const units = ["B", "KiB", "MiB", "GiB"];
-	let u = 0;
-	let v = bytes;
-	while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
-	return u === 0 ? `${Math.round(v)} B` : `${v.toFixed(1).replace(/\.0$/, "")} ${units[u]}`;
-}
-const formatRatio = (num: number, den: number) => `${num}/${den} (${den > 0 ? `${Math.round((num / den) * 100)}%` : "n/a"})`;

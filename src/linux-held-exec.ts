@@ -880,13 +880,18 @@ async function observeCompletion(
 	return clock;
 }
 /** Inspect the installed, stopped image and its complete inherited descriptor table. */
-export async function inspectHeldExecProcess(pid: number, executable: string) {
+export async function inspectHeldExecProcess(
+	pid: number,
+	executable: string,
+	requireReplayable = false,
+	descriptorNames?: readonly string[],
+) {
 	const root = `/proc/${pid}`;
+	const descriptors = descriptorNames ?? readdirSync(`${root}/fd`);
+	const context = await captureProcessContext(pid, descriptors, requireReplayable && !descriptorNames);
 	const cwd = readlinkSync(`${root}/cwd`);
 	const command = readFileSync(`${root}/cmdline`);
 	const environmentBytes = readFileSync(`${root}/environ`);
-	const descriptorNames = readdirSync(`${root}/fd`);
-	const context = await captureProcessContext(pid, descriptorNames);
 	const argv = decodeNullFields(command);
 	if (!argv.length) throw new Error("held process argv is empty");
 	const environment: Record<string, string> = Object.create(null);

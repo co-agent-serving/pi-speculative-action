@@ -53,4 +53,5 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 export interface CallGenerator {
 	start(turn: GeneratorTurn): void | Promise<void>;
 	peers?(turn: GeneratorTurn, source: string, calls: readonly CompletedCall[]): void | Promise<void>;
+	onActorExecuting?(turn: GeneratorTurn, action: ActionKey, signal: AbortSignal): void | Promise<void>;
 }

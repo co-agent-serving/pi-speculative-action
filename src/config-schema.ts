@@ -231,13 +231,11 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		maxConcurrentActions: 8,
 		completedProcesses: 64,
 		inputDistanceRange: 1024,
-		recentEvents: 50,
 		resourceCacheMaxEntries: 512,
 		resourceCacheMaxBytes: 268435456,
 		hotFraction: 0.8,
 		preparedOperations: 128,
 		preparedCommands: 16,
-		logCharacters: 120,
 		sourceFailureCharacters: 200,
 	},
 });
@@ -535,9 +533,6 @@ export class SpeculativeActionSettingsStore {
 	}
 	get scope(): SpeculativeSettingsScope {
 		return this.scopeValue;
-	}
-	setScope(scope: SpeculativeSettingsScope): void {
-		this.scopeValue = scope;
 	}
 	effective(): SpeculativeActionPackageSettings | undefined {
 		return this.editable("project");

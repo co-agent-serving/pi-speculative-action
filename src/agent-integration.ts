@@ -1591,17 +1591,34 @@ function assembleAgentExecutionHost(
 				const actorEffect = action && actionSemantics.effect(action);
 				const isUnboundedActor = actorEffect === "unbounded";
 				if (isUnboundedActor) activeActorUnbounded++;
-				const preActorCursor =
-					isUnboundedActor && local?.hasRunningExclusive()
-						? tryObserveResourceChanges(options.cwd)
-						: undefined;
+				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
+				const actorExecController =
+					isUnboundedActor && turn && action && currentSettings.enabled ? new AbortController() : undefined;
+				let lookaheadStarted = false;
+				const startLookahead = () => {
+					if (lookaheadStarted || !actorExecController || actorExecController.signal.aborted || !turn || !action) return;
+					lookaheadStarted = true;
+					for (const generator of generators)
+						if (generator.onActorExecuting)
+							void pending
+								.track(Promise.resolve(generator.onActorExecuting(turn, action, actorExecController.signal)))
+								.catch(() => {});
+				};
+				if (executor && actorExecController) {
+					state.executor = (op) => {
+						startLookahead();
+						return executor(op);
+					};
+				}
+				if (actorExecController && action && !local?.hasCompleted(action)) startLookahead();
 				let result: Awaited<ReturnType<typeof session.execute>>;
 				try {
 					result = await measured(call, () => session.execute(call, { signal }));
 				} finally {
+					actorExecController?.abort();
 					if (isUnboundedActor) activeActorUnbounded--;
 					let mutated = actorEffect === "workspace_mutation";
-					if (mutated) local?.evictExclusiveBefore(issued, false);
+					if (mutated) local?.evictExclusiveBefore(performance.now(), false);
 					if (preActorCursor) {
 						const delta = preActorCursor.manager.changesSince(preActorCursor);
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
@@ -1610,10 +1627,10 @@ function assembleAgentExecutionHost(
 							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
 						) {
 							mutated = true;
-							local?.evictExclusiveBefore(issued, false);
+							local?.evictExclusiveBefore(performance.now(), false);
 						}
 					} else if (isUnboundedActor && local?.hasRunningExclusive()) {
-						local.evictExclusiveBefore(issued, true);
+						local.evictExclusiveBefore(performance.now(), true);
 					}
 					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);
@@ -1764,11 +1781,11 @@ function assembleAgentExecutionHost(
 			finalizedOutputs.set(turn, finalizedActions);
 			const hasExclusive = finalizedActions.some((action) => actionSemantics.effect(action) !== "observation");
 			if (hasExclusive) finalizedHasExclusive.add(turn);
+			const turnSeq = turnSequences.get(turn);
 			for (const [id, p] of [...predictions]) {
 				if (
-					p.turnID === turnID &&
 					!p.after &&
-					(p.prediction.horizon ?? 0) === 0 &&
+					(p.turnID === turnID ? (p.prediction.horizon ?? 0) === 0 : turnSeq !== undefined && p.lastDecision <= turnSeq) &&
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.prediction.onRefuted?.();

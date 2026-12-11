@@ -1396,6 +1396,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		for (const entry of this.running) if (!entry.parent && entry.route.reuse === "exclusive_branch") return true;
 		return false;
 	}
+	hasCompleted(key: ActionKey): boolean {
+		return this.pool.lookup(key, false).some(({ entry }) => entry.work.execution.status === "succeeded");
+	}
 	evictRun(id: string): void {
 		this.release(id);
 		this.evictRunning((entry) => entry.id === id, 1);

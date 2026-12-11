@@ -25,15 +25,48 @@ const descriptorTypes = new Map([
  * readonly outputPipes?: readonly [boolean, boolean], readonly outputFlags?: readonly [number, number], readonly stackLimit?: string }} ProcessLaunchOptions */
 /** @typedef {Record<"dev" | "ino" | "mode" | "uid" | "gid" | "rdev", string>} RawStat */
 /**
+ * Verify that `/proc/<pid>/fd` holds only replayable stdio descriptors before any heavier inspection or store lookup.
+ * @param {number} pid
+ * @param {readonly string[]} [inheritedDescriptors]
+ * @returns {readonly string[]}
+ */
+export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdirSync(`/proc/${pid}/fd`)) {
+	if (
+		inheritedDescriptors.some((name) => !/^\d+$/.test(name) || Number(name) > 2) ||
+		!inheritedDescriptors.includes("1") ||
+		!inheritedDescriptors.includes("2")
+	)
+		throw new Error("held process has unmodeled inherited descriptors");
+	const root = `/proc/${pid}`;
+	const maxEndpoint = speculativeConfig().processReuse.endpointCharacters;
+	for (const fd of [0, 1, 2]) {
+		if (fd === 0 && !inheritedDescriptors.some((name) => Number(name) === 0)) continue;
+		const type = descriptorTypes.get(fs.statSync(`${root}/fd/${fd}`, { bigint: true }).mode & 0o170000n) ?? "other";
+		if (fd === 0) {
+			if (type !== "device") throw new Error("held process descriptors are not replayable");
+		} else {
+			const endpoint = fs.readlinkSync(`${root}/fd/${fd}`);
+			if (
+				endpoint.length > maxEndpoint ||
+				(type !== "pipe" && type !== "socket" && !(type === "device" && endpoint === "/dev/null"))
+			)
+				throw new Error("held process descriptors are not replayable");
+		}
+	}
+	return inheritedDescriptors;
+}
+/**
  * Read the kernel context while the Actor image is stopped or its dispatcher waits for the owner.
  * The caller owns the inherited table: ptrace observes it after exec. Endpoint aliases below describe
  * buffered stdio routing, not general open-file-description identity.
  * @param {number} pid
  * @param {readonly string[]} inheritedDescriptors
+ * @param {boolean} [requireReplayable]
  * @returns {Promise<ProcessExecutionContext>}
  */
-export async function captureProcessContext(pid, inheritedDescriptors) {
-	if (
+export async function captureProcessContext(pid, inheritedDescriptors, requireReplayable = false) {
+	if (requireReplayable) checkReplayableDescriptors(pid, inheritedDescriptors);
+	else if (
 		inheritedDescriptors.some((name) => !/^\d+$/.test(name) || Number(name) > 2) ||
 		!inheritedDescriptors.includes("1") ||
 		!inheritedDescriptors.includes("2")
@@ -41,6 +74,26 @@ export async function captureProcessContext(pid, inheritedDescriptors) {
 		throw new Error("held process has unmodeled inherited descriptors");
 	}
 	const root = `/proc/${pid}`;
+	/** @type {[string, string]} */
+	const outputEndpoints = ["", ""];
+	const descriptors = [0, 1, 2].map((fd) => {
+		if (fd === 0 && !inheritedDescriptors.some((name) => Number(name) === 0))
+			return { fd, type: /** @type {DescriptorType} */ ("closed"), flags: 0, alias: "closed:0" };
+		const metadata = fs.statSync(`${root}/fd/${fd}`, { bigint: true });
+		const endpoint = fs.readlinkSync(`${root}/fd/${fd}`);
+		const type = descriptorTypes.get(metadata.mode & 0o170000n) ?? "other";
+		const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
+		const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
+		if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
+		if (fd) outputEndpoints[fd - 1] = endpoint;
+		return {
+			fd,
+			type,
+			flags: Number.parseInt(flags, 8) & ~0o2000000,
+			alias: type === "device" && endpoint === "/dev/null" ? endpoint : `${metadata.dev}:${metadata.ino}`,
+			...(type === "device" ? { endpoint } : {}),
+		};
+	});
 	/** @param {import("node:fs").BigIntStats} metadata @returns {RawStat} */
 	const fields = (metadata) =>
 		/** @type {RawStat} */ (
@@ -51,31 +104,11 @@ export async function captureProcessContext(pid, inheritedDescriptors) {
 				]),
 			)
 		);
-	/** @type {[string, string]} */
-	const outputEndpoints = ["", ""];
 	const native = nativeFilesystem ?? (await ensureNativeFilesystem().catch(() => undefined));
 	const status = fs.readFileSync(`${root}/status`, "utf8");
 	const limits = fs.readFileSync(`${root}/limits`, "utf8");
 	const processStat = fs.readFileSync(`${root}/stat`, "utf8");
 	const shell = fs.statSync("/bin/sh", { bigint: true });
-	const descriptors = [0, 1, 2].map((fd) => {
-		if (fd === 0 && !inheritedDescriptors.some((name) => Number(name) === 0))
-			return { fd, type: /** @type {DescriptorType} */ ("closed"), flags: 0, alias: "closed:0" };
-		const metadata = fs.statSync(`${root}/fd/${fd}`, { bigint: true });
-		const endpoint = fs.readlinkSync(`${root}/fd/${fd}`);
-		const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
-		const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
-		if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
-		const type = descriptorTypes.get(metadata.mode & 0o170000n) ?? "other";
-		if (fd) outputEndpoints[fd - 1] = endpoint;
-		return {
-			fd,
-			type,
-			flags: Number.parseInt(flags, 8) & ~0o2000000,
-			alias: type === "device" && endpoint === "/dev/null" ? endpoint : `${metadata.dev}:${metadata.ino}`,
-			...(type === "device" ? { endpoint } : {}),
-		};
-	});
 	/** @param {string} name */
 	const field = (name) => {
 		const value = new RegExp(`^${name}:\\s*(.*)$`, "m").exec(status)?.[1];
